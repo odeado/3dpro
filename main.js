@@ -2986,7 +2986,7 @@ function updateSnapping() {
 if (snapToggleBtn) {
   snapToggleBtn.addEventListener('click', () => {
     snapEnabled = !snapEnabled;
-    snapToggleBtn.textContent = snapEnabled ? '🧲 Imán: ON' : '🧲 Imán: OFF';
+    snapToggleBtn.querySelector('span').textContent = snapEnabled ? 'Imán: ON' : 'Imán: OFF';
     snapToggleBtn.classList.toggle('active-cyan', snapEnabled);
     updateSnapping();
   });
