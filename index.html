@@ -1745,7 +1745,25 @@
             </div>
           </div>
           <div class="prop-group">
-            <h3 style="margin-top:0;">Mapa de Entorno (HDRI)</h3>
+            <h3 style="margin-top:0;">Estudio & Reflejos PBR</h3>
+            <div class="prop-row">
+              <label style="font-size:11px; color:#9a9a9a; font-weight:normal;">Iluminación de estudio para Cromo, Oro, Cristal y materiales brillantes.</label>
+            </div>
+            <div class="prop-row">
+              <label>Entorno de Reflejos</label>
+              <select id="studioEnvSelect" style="background:var(--bg-input); padding:5px 6px; border:1px solid #3f3f3f; border-radius:4px; color:var(--fg-main);"></select>
+            </div>
+            <div class="prop-row">
+              <label>Intensidad Reflejos: <span id="studioEnvIntensityVal">1.15</span></label>
+              <input id="studioEnvIntensityInput" type="range" min="0" max="2.5" step="0.05" value="1.15">
+            </div>
+            <div class="prop-row">
+              <label>Rotación de Reflejos: <span id="studioEnvRotVal">0</span>°</label>
+              <input id="studioEnvRotInput" type="range" min="0" max="360" step="5" value="0">
+            </div>
+          </div>
+          <div class="prop-group">
+            <h3 style="margin-top:0;">Mapa de Entorno (.HDR externo)</h3>
             <div class="prop-row">
               <label style="font-size:11px; color:#9a9a9a; font-weight:normal;">Iluminación y reflejos realistas a partir de una panorámica .hdr.</label>
             </div>

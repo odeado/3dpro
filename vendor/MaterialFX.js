@@ -415,7 +415,7 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
       const bump = Math.max(0, Math.min(1, entry.texBump != null ? entry.texBump : 0.35));
       if (bump > 0) {
         mat.bumpMap = tex;
-        mat.bumpScale = bump * 2.2;
+        mat.bumpScale = bump * 3.5;
       } else {
         mat.bumpMap = null;
         mat.bumpScale = 0;
@@ -432,7 +432,133 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
     }
   }
 
-  mat.transparent = !!mat.map || mat.opacity < 1.0 || (mat.transmission || 0) > 0;
+  mat.transparent = !!entry.textureDataUrl || mat.opacity < 1.0 || (mat.transmission || 0) > 0;
+  if ('envMapIntensity' in mat) {
+    mat.envMapIntensity = entry.matEnvIntensity != null ? entry.matEnvIntensity : 1.15;
+  }
   syncMaterialGradient(mat, entry);
   mat.needsUpdate = true;
+}
+
+export const STUDIO_ENVS = [
+  ['studio', 'Estudio (Contraste PBR)'],
+  ['studio_warm', 'Estudio Cálido (Oro / Cobre)'],
+  ['contrast_dark', 'Alto Contraste (Guitarra / Oscuro)'],
+  ['sunset', 'Atardecer Neón'],
+  ['daylight', 'Luz de Día'],
+  ['none', 'Sin Entorno (Solo Luces)']
+];
+
+/**
+ * Generates an equirectangular studio reflection map via PMREMGenerator so
+ * chrome, gold, glass, obsidian and clearcoat render with crisp studio highlights.
+ */
+export function createStudioEnvTexture(pmremGenerator, presetKey = 'studio') {
+  if (!pmremGenerator || !presetKey || presetKey === 'none') return null;
+
+  const W = 1024, H = 512;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const cx = cv.getContext('2d');
+
+  // Helper: draw glowing rectangular studio softbox with feathered falloff
+  const softbox = (x, y, w, h, color, glowRadius, alpha = 1) => {
+    cx.save();
+    cx.globalAlpha = alpha;
+    if (glowRadius > 0) {
+      const gx = x + w * 0.5, gy = y + h * 0.5;
+      const g = cx.createRadialGradient(gx, gy, Math.min(w, h) * 0.25, gx, gy, Math.max(w, h) * 0.65 + glowRadius);
+      g.addColorStop(0, color);
+      g.addColorStop(0.55, color);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = g;
+      cx.fillRect(x - glowRadius, y - glowRadius, w + glowRadius * 2, h + glowRadius * 2);
+    }
+    cx.fillStyle = color;
+    cx.fillRect(x, y, w, h);
+    cx.restore();
+  };
+
+  if (presetKey === 'daylight') {
+    const bg = cx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#3a7ce0');
+    bg.addColorStop(0.45, '#a8d5ff');
+    bg.addColorStop(0.51, '#f4f8ff');
+    bg.addColorStop(0.56, '#6e7682');
+    bg.addColorStop(1, '#262b33');
+    cx.fillStyle = bg;
+    cx.fillRect(0, 0, W, H);
+    softbox(W * 0.18, H * 0.12, 90, 90, '#fff9e6', 70, 1);
+    softbox(0, H * 0.47, W, 16, '#ffffff', 14, 0.5);
+  } else if (presetKey === 'sunset') {
+    const bg = cx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#140c2e');
+    bg.addColorStop(0.35, '#5a1e5c');
+    bg.addColorStop(0.5, '#ff6e48');
+    bg.addColorStop(0.56, '#3c1e38');
+    bg.addColorStop(1, '#090914');
+    cx.fillStyle = bg;
+    cx.fillRect(0, 0, W, H);
+    softbox(W * 0.2, H * 0.14, 240, 48, '#ffd27d', 45, 0.95);
+    softbox(W * 0.65, H * 0.16, 200, 42, '#4ce8ff', 45, 0.9);
+    softbox(0, H * 0.48, W, 14, '#ff8d5c', 18, 0.7);
+  } else if (presetKey === 'contrast_dark') {
+    const bg = cx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#07090e');
+    bg.addColorStop(0.47, '#161b24');
+    bg.addColorStop(0.52, '#2d3544');
+    bg.addColorStop(0.6, '#101318');
+    bg.addColorStop(1, '#050608');
+    cx.fillStyle = bg;
+    cx.fillRect(0, 0, W, H);
+    // Razor-sharp studio strip lights (ideal for dark obsidian/chrome guitars)
+    softbox(W * 0.08, H * 0.08, 220, 34, '#ffffff', 28, 1);
+    softbox(W * 0.42, H * 0.04, 260, 26, '#e8f4ff', 24, 0.95);
+    softbox(W * 0.78, H * 0.12, 160, 140, '#dceeff', 32, 0.9);
+    softbox(W * 0.25, H * 0.24, 38, 180, '#ffffff', 20, 0.95);
+    softbox(W * 0.62, H * 0.22, 34, 170, '#a8d5ff', 22, 0.85);
+    softbox(0, H * 0.495, W, 6, '#9cb8d9', 10, 0.55);
+  } else if (presetKey === 'studio_warm') {
+    const bg = cx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#1e1916');
+    bg.addColorStop(0.45, '#4c4138');
+    bg.addColorStop(0.5, '#a89682');
+    bg.addColorStop(0.57, '#342c26');
+    bg.addColorStop(1, '#120f0d');
+    cx.fillStyle = bg;
+    cx.fillRect(0, 0, W, H);
+    softbox(W * 0.06, H * 0.06, 280, 95, '#fff4e0', 55, 1);
+    softbox(W * 0.42, H * 0.10, 240, 120, '#ffe2b8', 50, 0.95);
+    softbox(W * 0.74, H * 0.16, 170, 145, '#cce4ff', 42, 0.85);
+    softbox(0, H * 0.48, W, 14, '#ffe8cb', 18, 0.6);
+  } else {
+    // 'studio' (default balanced high-contrast studio)
+    const bg = cx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#1a202c');
+    bg.addColorStop(0.38, '#3d4758');
+    bg.addColorStop(0.49, '#93a2b8');
+    bg.addColorStop(0.52, '#5c6678');
+    bg.addColorStop(0.65, '#252a34');
+    bg.addColorStop(1, '#12151a');
+    cx.fillStyle = bg;
+    cx.fillRect(0, 0, W, H);
+
+    // Overhead main canopy + 4 surround softboxes so all 6 cube faces catch clean metallic reflections
+    softbox(W * 0.15, H * 0.02, W * 0.70, 56, '#ffffff', 42, 0.95);
+    softbox(W * 0.04, H * 0.14, 195, 130, '#fffaf2', 46, 1);
+    softbox(W * 0.30, H * 0.17, 175, 125, '#e8f3ff', 40, 0.95);
+    softbox(W * 0.56, H * 0.15, 200, 135, '#ffffff', 45, 1);
+    softbox(W * 0.82, H * 0.18, 150, 120, '#cfe5ff', 38, 0.92);
+    // Subtle horizon studio strip + soft floor bounce
+    softbox(0, H * 0.48, W, 12, '#eef5ff', 16, 0.65);
+    softbox(W * 0.1, H * 0.74, W * 0.8, 60, '#5a6578', 40, 0.45);
+  }
+
+  const equirect = new THREE.CanvasTexture(cv);
+  equirect.mapping = THREE.EquirectangularReflectionMapping;
+  equirect.colorSpace = THREE.SRGBColorSpace;
+  const rt = pmremGenerator.fromEquirectangular(equirect);
+  equirect.dispose();
+  return rt;
 }

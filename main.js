@@ -12,7 +12,7 @@ import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
-import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, syncEntryMaterialFX } from './vendor/MaterialFX.js';
+import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -188,20 +188,22 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(wrap.clientWidth, wrap.clientHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
 wrap.appendChild(renderer.domElement);
 
 // Generador de mapas de entorno (HDRI) -- convierte la imagen panoramica
-// cargada por el usuario en algo que three.js puede usar tanto para
-// reflejos/iluminacion basada en imagen (scene.environment) como para fondo
-// (scene.background). Se arma una sola vez, reusando siempre el mismo
-// renderer, y se "precompila" el shader para que la PRIMERA carga de un
-// HDRI no se sienta con un salto (jank) al compilarlo recien en ese momento.
+// cargada por el usuario o los estudios procedurales en reflejos/iluminacion PBR.
 const pmremGenerator = new THREE.PMREMGenerator(renderer);
 pmremGenerator.compileEquirectangularShader();
-let currentEnvRenderTarget = null; // se libera antes de armar el siguiente, para no acumular memoria de video
+let currentEnvRenderTarget = null; // HDR externo cargado por el usuario
+let currentStudioRenderTarget = null; // Entorno de estudio PBR integrado
 
-const BASE_DIR_INTENSITY = 1.1;
-const BASE_AMBIENT_INTENSITY = 0.45;
+const BASE_DIR_INTENSITY = 1.5;
+const BASE_FILL_INTENSITY = 0.55;
+const BASE_HEMI_INTENSITY = 0.35;
+const BASE_AMBIENT_INTENSITY = 0.35;
 const dirLight = new THREE.DirectionalLight(0xffffff, BASE_DIR_INTENSITY);
 dirLight.position.set(120, 200, 150);
 dirLight.castShadow = true;
@@ -216,6 +218,13 @@ dirLight.shadow.camera.top = shadowDist;
 dirLight.shadow.camera.bottom = -shadowDist;
 dirLight.shadow.bias = -0.0005;
 scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight(0xbcd0ff, BASE_FILL_INTENSITY);
+fillLight.position.set(-140, 80, -130);
+scene.add(fillLight);
+
+const hemiLight = new THREE.HemisphereLight(0xe4eeff, 0x222630, BASE_HEMI_INTENSITY);
+scene.add(hemiLight);
 
 const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
 scene.add(ambientLight);
@@ -4768,14 +4777,75 @@ const hdriClearBtn = document.getElementById('hdriClearBtn');
 const hdriLoadingMsg = document.getElementById('hdriLoadingMsg');
 const hdriLoader = new HDRLoader();
 
+const studioEnvSelect = document.getElementById('studioEnvSelect');
+const studioEnvIntensityInput = document.getElementById('studioEnvIntensityInput');
+const studioEnvIntensityVal = document.getElementById('studioEnvIntensityVal');
+const studioEnvRotInput = document.getElementById('studioEnvRotInput');
+const studioEnvRotVal = document.getElementById('studioEnvRotVal');
+
+if (studioEnvSelect) {
+  STUDIO_ENVS.forEach(([key, label]) => {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = label;
+    studioEnvSelect.appendChild(opt);
+  });
+  studioEnvSelect.value = 'studio';
+}
+
+function applyStudioEnv(presetKey = 'studio') {
+  if (currentEnvRenderTarget) return; // Custom .hdr overrides studio until cleared
+  if (currentStudioRenderTarget) {
+    currentStudioRenderTarget.dispose();
+    currentStudioRenderTarget = null;
+  }
+  if (!presetKey || presetKey === 'none') {
+    scene.environment = null;
+    return;
+  }
+  const rt = createStudioEnvTexture(pmremGenerator, presetKey);
+  if (rt) {
+    currentStudioRenderTarget = rt;
+    scene.environment = rt.texture;
+    const inten = studioEnvIntensityInput ? parseFloat(studioEnvIntensityInput.value) : 1.15;
+    if ('environmentIntensity' in scene) scene.environmentIntensity = Number.isFinite(inten) ? inten : 1.15;
+    const deg = studioEnvRotInput ? parseFloat(studioEnvRotInput.value) || 0 : 0;
+    if ('environmentRotation' in scene) scene.environmentRotation.y = THREE.MathUtils.degToRad(deg);
+  }
+}
+
+if (studioEnvSelect) {
+  studioEnvSelect.addEventListener('change', () => {
+    if (currentEnvRenderTarget) clearHDRI();
+    applyStudioEnv(studioEnvSelect.value);
+  });
+}
+if (studioEnvIntensityInput) {
+  studioEnvIntensityInput.addEventListener('input', () => {
+    const val = parseFloat(studioEnvIntensityInput.value);
+    if (studioEnvIntensityVal) studioEnvIntensityVal.textContent = Number.isFinite(val) ? val.toFixed(2).replace(/\.00$/, '') : '1.15';
+    if (!currentEnvRenderTarget && 'environmentIntensity' in scene) scene.environmentIntensity = Number.isFinite(val) ? val : 1.15;
+  });
+}
+if (studioEnvRotInput) {
+  studioEnvRotInput.addEventListener('input', () => {
+    const deg = parseFloat(studioEnvRotInput.value) || 0;
+    if (studioEnvRotVal) studioEnvRotVal.textContent = deg;
+    if ('environmentRotation' in scene) scene.environmentRotation.y = THREE.MathUtils.degToRad(deg);
+  });
+}
+
+// Activate default studio PBR reflections on startup so metals, chrome, gold and glass never render black
+applyStudioEnv('studio');
+
 function clearHDRI() {
-  scene.environment = null;
-  scene.background = null; // vuelve al color de fondo de siempre (ver renderer.setClearColor mas abajo, si existe)
+  scene.background = null; // vuelve al color de fondo de siempre
   if (currentEnvRenderTarget) {
     currentEnvRenderTarget.dispose();
     currentEnvRenderTarget = null;
   }
   hdriControlsRow.style.display = 'none';
+  applyStudioEnv(studioEnvSelect ? studioEnvSelect.value : 'studio');
 }
 
 async function loadHDRIFile(file) {
@@ -5646,6 +5716,8 @@ function moveEntryTo(id, newParentId, referenceId, insertBefore) {
 lightRange.addEventListener('input', () => {
   const factor = parseFloat(lightRange.value) || 1;
   dirLight.intensity = BASE_DIR_INTENSITY * factor;
+  fillLight.intensity = BASE_FILL_INTENSITY * factor;
+  hemiLight.intensity = BASE_HEMI_INTENSITY * factor;
   ambientLight.intensity = BASE_AMBIENT_INTENSITY * factor;
 });
 
