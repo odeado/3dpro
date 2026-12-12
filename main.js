@@ -3925,6 +3925,30 @@ function updateClonerLive(clonerEntry) {
 
   const mode = clonerEntry.clonerMode || 'linear';
   const count = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
+
+  // Save/restore the Cloner anchor & base orientation in local Null space so
+  // switching between modes (Circular <-> Grid <-> Linear <-> Spline) or adjusting
+  // counts never drifts from src's previously displaced corner/rim slot.
+  clonerEntry.mesh.updateMatrixWorld(true);
+  if (!clonerEntry.clonerOriginLocal) {
+    if (clonerEntry.circleCenter) {
+      const lc = clonerEntry.mesh.worldToLocal(new THREE.Vector3(clonerEntry.circleCenter.x, clonerEntry.circleCenter.y, clonerEntry.circleCenter.z));
+      clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+    } else {
+      clonerEntry.clonerOriginLocal = { x: src.mesh.position.x, y: src.mesh.position.y, z: src.mesh.position.z };
+    }
+  }
+  if (!clonerEntry.clonerOriginQuat) {
+    clonerEntry.clonerOriginQuat = src.mesh.quaternion.toArray();
+  }
+  src.mesh.position.set(clonerEntry.clonerOriginLocal.x, clonerEntry.clonerOriginLocal.y, clonerEntry.clonerOriginLocal.z);
+  src.mesh.quaternion.set(
+    clonerEntry.clonerOriginQuat[0],
+    clonerEntry.clonerOriginQuat[1],
+    clonerEntry.clonerOriginQuat[2],
+    clonerEntry.clonerOriginQuat[3]
+  );
+  src.mesh.updateMatrixWorld(true);
   const srcPos = new THREE.Vector3();
   src.mesh.getWorldPosition(srcPos);
 
@@ -4002,10 +4026,8 @@ function updateClonerLive(clonerEntry) {
     // existiera `circleCenter` (diseños viejos): se toma la posicion actual
     // del original como centro esta primera vez y se guarda, para que de
     // ahi en mas ya no siga corriendose con cada edicion.
-    if (!clonerEntry.circleCenter) {
-      clonerEntry.circleCenter = { x: srcPos.x, y: srcPos.y, z: srcPos.z };
-    }
-    const center = new THREE.Vector3(clonerEntry.circleCenter.x, clonerEntry.circleCenter.y, clonerEntry.circleCenter.z);
+    const center = srcPos.clone();
+    clonerEntry.circleCenter = { x: center.x, y: center.y, z: center.z };
     const total = count + 1;
     const angleStep = (Math.PI * 2) / total;
 
@@ -4059,13 +4081,19 @@ function updateClonerLive(clonerEntry) {
     const startZ = srcPos.z - (gz - 1) * sz / 2;
     const maxSlots = gx * gy * gz - 1;
     const gridTotalCopies = Math.min(count, maxSlots); // respeta Cantidad de Copias al subir/bajar el slider
+    let slot0World = null;
     let first = true;
     let emitted = 0;
-    for (let iy = 0; iy < gy && emitted < gridTotalCopies; iy++) {
-      for (let iz = 0; iz < gz && emitted < gridTotalCopies; iz++) {
-        for (let ix = 0; ix < gx && emitted < gridTotalCopies; ix++) {
-          if (first) { first = false; continue; } // el primer casillero es el objeto original
+    for (let iy = 0; iy < gy; iy++) {
+      for (let iz = 0; iz < gz; iz++) {
+        for (let ix = 0; ix < gx; ix++) {
           const pos = new THREE.Vector3(startX + ix * sx, startY + iy * sy, startZ + iz * sz);
+          if (first) {
+            slot0World = pos;
+            first = false;
+            continue; // el casillero (0,0,0) lo ocupa el original, no un clon extra
+          }
+          if (emitted >= gridTotalCopies) break;
           if (rndPosAmt) {
             pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
             pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
@@ -4094,6 +4122,16 @@ function updateClonerLive(clonerEntry) {
             emitted++;
           }
         }
+        if (emitted >= gridTotalCopies && !first) break;
+      }
+      if (emitted >= gridTotalCopies && !first) break;
+    }
+    if (slot0World) {
+      src.mesh.position.copy(clonerEntry.mesh.worldToLocal(slot0World.clone()));
+      if (rotRad) {
+        if (rotAxis === 'x') src.mesh.rotation.x += rotRad;
+        else if (rotAxis === 'z') src.mesh.rotation.z += rotRad;
+        else src.mesh.rotation.y += rotRad;
       }
     }
   } else if (mode === 'spline') {
@@ -4279,20 +4317,45 @@ if (clonerModeSelect) {
     if (clonerGridRow) clonerGridRow.style.display = cloner.clonerMode === 'grid' ? 'flex' : 'none';
     if (clonerSplineRow) clonerSplineRow.style.display = cloner.clonerMode === 'spline' ? 'flex' : 'none';
     if (cloner.clonerMode === 'grid') {
-      if (clonerGridXInput) clonerGridXInput.value = cloner.gridX != null ? cloner.gridX : 3;
-      if (clonerGridYInput) clonerGridYInput.value = cloner.gridY != null ? cloner.gridY : 1;
-      if (clonerGridZInput) clonerGridZInput.value = cloner.gridZ != null ? cloner.gridZ : 3;
-      if (clonerGridSepXInput) clonerGridSepXInput.value = cloner.sepX != null ? cloner.sepX : 80;
-      if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.sepY != null ? cloner.sepY : 80;
-      if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.sepZ != null ? cloner.sepZ : 80;
-    }
-    if (cloner.clonerMode === 'spline' && cloner.clonerSplineId == null) {
+      if (cloner.gridX == null) cloner.gridX = 3;
+      if (cloner.gridY == null) cloner.gridY = 1;
+      if (cloner.gridZ == null) cloner.gridZ = 3;
+      if (cloner.sepX == null) cloner.sepX = 80;
+      if (cloner.sepY == null) cloner.sepY = 80;
+      if (cloner.sepZ == null) cloner.sepZ = 80;
+      cloner.clonerCount = Math.max(0, cloner.gridX * cloner.gridY * cloner.gridZ - 1);
+      if (clonerGridXInput) clonerGridXInput.value = cloner.gridX;
+      if (clonerGridYInput) clonerGridYInput.value = cloner.gridY;
+      if (clonerGridZInput) clonerGridZInput.value = cloner.gridZ;
+      if (clonerGridSepXInput) clonerGridSepXInput.value = cloner.sepX;
+      if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.sepY;
+      if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.sepZ;
+    } else if (cloner.clonerMode === 'linear') {
+      if (cloner.sepX == null) cloner.sepX = 80;
+      if (cloner.sepY == null) cloner.sepY = 0;
+      if (cloner.sepZ == null) cloner.sepZ = 0;
+      if (clonerSepX) clonerSepX.value = cloner.sepX;
+      if (clonerSepY) clonerSepY.value = cloner.sepY;
+      if (clonerSepZ) clonerSepZ.value = cloner.sepZ;
+    } else if (cloner.clonerMode === 'circular') {
+      if (cloner.radius == null) cloner.radius = 120;
+      if (clonerRadiusInput) clonerRadiusInput.value = cloner.radius;
+      if (clonerRadiusVal) clonerRadiusVal.textContent = cloner.radius;
+    } else if (cloner.clonerMode === 'spline' && cloner.clonerSplineId == null) {
       const firstCurve = Array.from(sceneObjects.values()).find(c => c.splinePoints && c.splinePoints.length >= 2);
       if (firstCurve) cloner.clonerSplineId = firstCurve.id;
       const sel = document.getElementById('clonerSplineSelect');
       if (sel && firstCurve) sel.value = String(firstCurve.id);
     }
+    if (clonerCountInput) {
+      if (cloner.clonerCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(cloner.clonerCount);
+      clonerCountInput.value = cloner.clonerCount != null ? cloner.clonerCount : 3;
+    }
+    if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount != null ? cloner.clonerCount : 3;
+    const modeLabel = cloner.clonerMode === 'grid' ? 'Cuadrícula' : cloner.clonerMode === 'circular' ? 'Circular' : cloner.clonerMode === 'spline' ? 'Sobre Curva' : 'Lineal';
+    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(Lineal|Circular|Cuadrícula|Sobre Curva)/, `🔁 ${modeLabel}`);
     updateClonerLive(cloner);
+    renderLayerList();
     pushHistory();
   });
 }
@@ -5781,6 +5844,8 @@ function snapshotEntry(e) {
       clonerAxis: e.clonerAxis || null,
       clonerRotAxis: e.clonerRotAxis || null,
       circleCenter: e.circleCenter ? { x: e.circleCenter.x, y: e.circleCenter.y, z: e.circleCenter.z } : null,
+      clonerOriginLocal: e.clonerOriginLocal ? { x: e.clonerOriginLocal.x, y: e.clonerOriginLocal.y, z: e.clonerOriginLocal.z } : null,
+      clonerOriginQuat: e.clonerOriginQuat ? [...e.clonerOriginQuat] : null,
       randomPos: e.randomPos || 0,
       randomRot: e.randomRot || 0,
       randomScale: e.randomScale || 0,
@@ -5965,6 +6030,8 @@ function buildEntryFromSnapshot(s) {
     clonerAxis: s.clonerAxis || null,
     clonerRotAxis: s.clonerRotAxis || null,
     circleCenter: s.circleCenter ? { x: s.circleCenter.x, y: s.circleCenter.y, z: s.circleCenter.z } : null,
+    clonerOriginLocal: s.clonerOriginLocal ? { x: s.clonerOriginLocal.x, y: s.clonerOriginLocal.y, z: s.clonerOriginLocal.z } : null,
+    clonerOriginQuat: s.clonerOriginQuat ? [...s.clonerOriginQuat] : null,
     randomPos: s.randomPos || 0,
     randomRot: s.randomRot || 0,
     randomScale: s.randomScale || 0,
@@ -9502,6 +9569,8 @@ if (arrayApplyBtn) {
       const ox = parseFloat(document.getElementById('arrayOffsetX').value) || 80;
       const oy = parseFloat(document.getElementById('arrayOffsetY').value) || 0;
       const oz = parseFloat(document.getElementById('arrayOffsetZ').value) || 0;
+      const origWorld = srcPos.clone();
+      const origQuat = src.mesh.quaternion.toArray();
       for (let i = 1; i <= count; i++) {
         const pos = srcPos.clone().add(new THREE.Vector3(ox * i, oy * i, oz * i));
         createdIds.push(cloneEntryAt(src, pos));
@@ -9515,6 +9584,12 @@ if (arrayApplyBtn) {
         sepY: oy,
         sepZ: oz
       });
+      const nullEntry = sceneObjects.get(nullId);
+      if (nullEntry) {
+        const lc = nullEntry.mesh.worldToLocal(origWorld);
+        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+        nullEntry.clonerOriginQuat = origQuat;
+      }
       renderLayerList();
       selectObject(nullId);
       pushHistory();
@@ -9523,24 +9598,13 @@ if (arrayApplyBtn) {
       const radius   = parseFloat(document.getElementById('arrayRadius').value) || 120;
       const axis     = document.getElementById('arrayAxis').value;
       const doRotate = document.getElementById('arrayRotateCopies').checked;
-      // Eje de giro de cada copia -- elegible aparte del eje del PLANO del
-      // circulo (`axis`, de arriba), para poder armar un "petalo" sin que
-      // el giro de cada figura tenga que coincidir con como esta acostado
-      // el circulo.
       const rotAxisEl = document.getElementById('arrayRotAxis');
       const rotAxis  = rotAxisEl ? rotAxisEl.value : axis;
       const total    = count + 1; // include original position
       const angleStep = (Math.PI * 2) / total;
 
-      // El centro de VERDAD del circulo es donde estaba el original ANTES
-      // de repositionarlo (srcPos, todavia sin tocar aca abajo) -- se
-      // guarda tal cual en el clonador (`circleCenter`, mundo) junto con el
-      // eje elegido (`clonerAxis`) para que updateClonerLive() pueda volver
-      // a armar el mismo circulo mas adelante (al tocar cantidad/radio en
-      // Atributos) sin perder de referencia donde esta el centro real --
-      // ver el comentario largo en updateClonerLive sobre el bug de "queda
-      // una al medio" que pasaba antes de guardar esto.
       const circleCenter = srcPos.clone();
+      const origQuat = src.mesh.quaternion.toArray();
 
       // Reposition the original to first slot on the circle
       src.mesh.position.copy(circularSlotPosition(circleCenter, axis, radius, 0));
@@ -9570,6 +9634,12 @@ if (arrayApplyBtn) {
         clonerRotAxis: rotAxis,
         circleCenter: { x: circleCenter.x, y: circleCenter.y, z: circleCenter.z }
       });
+      const nullEntry = sceneObjects.get(nullId);
+      if (nullEntry) {
+        const lc = nullEntry.mesh.worldToLocal(circleCenter.clone());
+        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+        nullEntry.clonerOriginQuat = origQuat;
+      }
       renderLayerList();
       selectObject(nullId);
       pushHistory();
@@ -9581,23 +9651,23 @@ if (arrayApplyBtn) {
       const sx = parseFloat(document.getElementById('arrayGridSepX').value) || 80;
       const sz = parseFloat(document.getElementById('arrayGridSepZ').value) || 80;
       const sy = parseFloat(document.getElementById('arrayGridSepY').value) || 80;
-      // Girar cada copia de la cuadricula un mismo angulo fijo (como
-      // petalos) -- se aplica igual a todas, nunca progresivo/en espiral.
       const gridRotDegEl = document.getElementById('arrayGridRotDeg');
       const gridRotAxisEl = document.getElementById('arrayGridRotAxis');
       const gridRotDeg = gridRotDegEl ? (parseFloat(gridRotDegEl.value) || 0) : 0;
       const gridRotAxis = gridRotAxisEl ? gridRotAxisEl.value : 'y';
       const gridRotRad = gridRotDeg * Math.PI / 180;
-      // Center the grid around the original
+      const gridCenter = srcPos.clone();
+      const origQuat = src.mesh.quaternion.toArray();
       const startX = srcPos.x - (gx - 1) * sx / 2;
       const startY = srcPos.y;
       const startZ = srcPos.z - (gz - 1) * sz / 2;
+      let slot0World = null;
       let first = true;
       for (let iy = 0; iy < gy; iy++) {
         for (let iz = 0; iz < gz; iz++) {
           for (let ix = 0; ix < gx; ix++) {
             const pos = new THREE.Vector3(startX + ix * sx, startY + iy * sy, startZ + iz * sz);
-            if (first) { src.mesh.position.copy(pos); first = false; continue; }
+            if (first) { slot0World = pos; first = false; continue; }
             const newId = cloneEntryAt(src, pos);
             if (gridRotRad) {
               const e = sceneObjects.get(newId);
@@ -9609,6 +9679,14 @@ if (arrayApplyBtn) {
             }
             createdIds.push(newId);
           }
+        }
+      }
+      if (slot0World) {
+        src.mesh.position.copy(slot0World);
+        if (gridRotRad) {
+          if (gridRotAxis === 'x') src.mesh.rotation.x += gridRotRad;
+          else if (gridRotAxis === 'z') src.mesh.rotation.z += gridRotRad;
+          else src.mesh.rotation.y += gridRotRad;
         }
       }
       const nullId = groupIds(createdIds, `🔁 Cuadrícula (${srcLabel})`, {
@@ -9625,6 +9703,12 @@ if (arrayApplyBtn) {
         gridRotDeg: gridRotDeg,
         gridRotAxis: gridRotAxis
       });
+      const nullEntry = sceneObjects.get(nullId);
+      if (nullEntry) {
+        const lc = nullEntry.mesh.worldToLocal(gridCenter);
+        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+        nullEntry.clonerOriginQuat = origQuat;
+      }
       renderLayerList();
       selectObject(nullId);
       pushHistory();
@@ -9637,6 +9721,8 @@ if (arrayApplyBtn) {
         return;
       }
       const align = arraySplineAlign ? arraySplineAlign.checked : true;
+      const origWorld = srcPos.clone();
+      const origQuat = src.mesh.quaternion.toArray();
       const nullId = groupIds([selectedId], `🔁 Sobre Curva (${srcLabel})`, {
         clonerMode: 'spline',
         clonerCount: count,
@@ -9646,6 +9732,11 @@ if (arrayApplyBtn) {
         clonerSplineAlign: align
       });
       const clonerEntry = sceneObjects.get(nullId);
+      if (clonerEntry) {
+        const lc = clonerEntry.mesh.worldToLocal(origWorld);
+        clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+        clonerEntry.clonerOriginQuat = origQuat;
+      }
       updateClonerLive(clonerEntry);
       renderLayerList();
       selectObject(nullId);
