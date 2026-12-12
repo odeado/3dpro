@@ -2276,9 +2276,9 @@ function selectObject(id) {
         if (clonerGridXInput) clonerGridXInput.value = clonerEntry.gridX != null ? clonerEntry.gridX : 3;
         if (clonerGridYInput) clonerGridYInput.value = clonerEntry.gridY != null ? clonerEntry.gridY : 1;
         if (clonerGridZInput) clonerGridZInput.value = clonerEntry.gridZ != null ? clonerEntry.gridZ : 3;
-        if (clonerGridSepXInput) clonerGridSepXInput.value = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
-        if (clonerGridSepYInput) clonerGridSepYInput.value = clonerEntry.sepY != null ? clonerEntry.sepY : 80;
-        if (clonerGridSepZInput) clonerGridSepZInput.value = clonerEntry.sepZ != null ? clonerEntry.sepZ : 80;
+        if (clonerGridSepXInput) clonerGridSepXInput.value = clonerEntry.gridSepX != null ? clonerEntry.gridSepX : (clonerEntry.sepX > 0 ? clonerEntry.sepX : 80);
+        if (clonerGridSepYInput) clonerGridSepYInput.value = clonerEntry.gridSepY != null ? clonerEntry.gridSepY : (clonerEntry.sepY > 0 ? clonerEntry.sepY : 80);
+        if (clonerGridSepZInput) clonerGridSepZInput.value = clonerEntry.gridSepZ != null ? clonerEntry.gridSepZ : (clonerEntry.sepZ > 0 ? clonerEntry.sepZ : 80);
         if (clonerGridRotInput) clonerGridRotInput.value = clonerEntry.gridRotDeg || 0;
         if (clonerGridRotVal) clonerGridRotVal.textContent = clonerEntry.gridRotDeg || 0;
         if (clonerGridRotAxisSelect) clonerGridRotAxisSelect.value = clonerEntry.gridRotAxis || 'y';
@@ -4070,9 +4070,9 @@ function updateClonerLive(clonerEntry) {
     const gx = clonerEntry.gridX || 3;
     const gy = clonerEntry.gridY || 1;
     const gz = clonerEntry.gridZ || 3;
-    const sx = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
-    const sy = clonerEntry.sepY != null ? clonerEntry.sepY : 80;
-    const sz = clonerEntry.sepZ != null ? clonerEntry.sepZ : 80;
+    const sx = clonerEntry.gridSepX != null ? clonerEntry.gridSepX : (clonerEntry.sepX > 0 ? clonerEntry.sepX : 80);
+    const sy = clonerEntry.gridSepY != null ? clonerEntry.gridSepY : (clonerEntry.sepY > 0 ? clonerEntry.sepY : 80);
+    const sz = clonerEntry.gridSepZ != null ? clonerEntry.gridSepZ : (clonerEntry.sepZ > 0 ? clonerEntry.sepZ : 80);
     const rotDeg = clonerEntry.gridRotDeg || 0;
     const rotAxis = clonerEntry.gridRotAxis || 'y';
     const rotRad = rotDeg * Math.PI / 180;
@@ -4320,16 +4320,16 @@ if (clonerModeSelect) {
       if (cloner.gridX == null) cloner.gridX = 3;
       if (cloner.gridY == null) cloner.gridY = 1;
       if (cloner.gridZ == null) cloner.gridZ = 3;
-      if (cloner.sepX == null) cloner.sepX = 80;
-      if (cloner.sepY == null) cloner.sepY = 80;
-      if (cloner.sepZ == null) cloner.sepZ = 80;
+      if (cloner.gridSepX == null) cloner.gridSepX = (cloner.sepX > 0 ? cloner.sepX : 80);
+      if (cloner.gridSepY == null) cloner.gridSepY = (cloner.sepY > 0 ? cloner.sepY : 80);
+      if (cloner.gridSepZ == null) cloner.gridSepZ = (cloner.sepZ > 0 ? cloner.sepZ : 80);
       cloner.clonerCount = Math.max(0, cloner.gridX * cloner.gridY * cloner.gridZ - 1);
       if (clonerGridXInput) clonerGridXInput.value = cloner.gridX;
       if (clonerGridYInput) clonerGridYInput.value = cloner.gridY;
       if (clonerGridZInput) clonerGridZInput.value = cloner.gridZ;
-      if (clonerGridSepXInput) clonerGridSepXInput.value = cloner.sepX;
-      if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.sepY;
-      if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.sepZ;
+      if (clonerGridSepXInput) clonerGridSepXInput.value = cloner.gridSepX;
+      if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.gridSepY;
+      if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.gridSepZ;
     } else if (cloner.clonerMode === 'linear') {
       if (cloner.sepX == null) cloner.sepX = 80;
       if (cloner.sepY == null) cloner.sepY = 0;
@@ -4447,7 +4447,7 @@ if (loftApplyBtn) {
 
 [clonerGridSepXInput, clonerGridSepYInput, clonerGridSepZInput].forEach((inp, idx) => {
   if (!inp) return;
-  const keys = ['sepX', 'sepY', 'sepZ'];
+  const keys = ['gridSepX', 'gridSepY', 'gridSepZ'];
   inp.addEventListener('input', () => {
     const cloner = getActiveCloner();
     if (!cloner) return;
@@ -5866,6 +5866,9 @@ function snapshotEntry(e) {
       gridX: e.gridX != null ? e.gridX : null,
       gridY: e.gridY != null ? e.gridY : null,
       gridZ: e.gridZ != null ? e.gridZ : null,
+      gridSepX: e.gridSepX != null ? e.gridSepX : null,
+      gridSepY: e.gridSepY != null ? e.gridSepY : null,
+      gridSepZ: e.gridSepZ != null ? e.gridSepZ : null,
       gridRotDeg: e.gridRotDeg != null ? e.gridRotDeg : null,
       gridRotAxis: e.gridRotAxis || null,
       clonerSplineId: e.clonerSplineId != null ? e.clonerSplineId : null,
@@ -6043,6 +6046,9 @@ function buildEntryFromSnapshot(s) {
     gridX: s.gridX != null ? s.gridX : null,
     gridY: s.gridY != null ? s.gridY : null,
     gridZ: s.gridZ != null ? s.gridZ : null,
+    gridSepX: s.gridSepX != null ? s.gridSepX : null,
+    gridSepY: s.gridSepY != null ? s.gridSepY : null,
+    gridSepZ: s.gridSepZ != null ? s.gridSepZ : null,
     gridRotDeg: s.gridRotDeg != null ? s.gridRotDeg : null,
     gridRotAxis: s.gridRotAxis || null,
     clonerSplineId: s.clonerSplineId != null ? s.clonerSplineId : null,
@@ -9694,9 +9700,12 @@ if (arrayApplyBtn) {
         clonerCount: Math.max(0, gx * gy * gz - 1),
         clonerSourceId: selectedId,
         clonerChildIds: createdIds.filter(id => id !== selectedId),
-        sepX: sx,
-        sepY: sy,
-        sepZ: sz,
+        sepX: 80,
+        sepY: 0,
+        sepZ: 0,
+        gridSepX: sx,
+        gridSepY: sy,
+        gridSepZ: sz,
         gridX: gx,
         gridY: gy,
         gridZ: gz,
