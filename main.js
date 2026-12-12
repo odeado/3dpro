@@ -8306,21 +8306,36 @@ function renderFourView() {
   if (maximizedQuadrant) {
     // Un cuadrante "maximizado" dibuja solo, a pantalla completa -- las
     // otras 3 camaras ni se renderizan (no hace falta scissor de sobra).
+    const cam = GRID_CAMS[maximizedQuadrant];
+    transform.camera = cam;
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, w, h);
-    renderer.render(scene, GRID_CAMS[maximizedQuadrant]);
+    renderer.render(scene, cam);
+    if (transform.camera !== activeCamera) {
+      transform.camera = activeCamera;
+      transformHelper.updateMatrixWorld();
+    }
     return;
   }
   renderer.setScissorTest(true);
   ['tl', 'tr', 'bl', 'br'].forEach(q => {
     const r = quadrantGLRect(q, w, h);
     const cam = GRID_CAMS[q];
+    // Calibra el gizmo para la camara de ESTE cuadrante al dibujarlo, asi
+    // ningun cuadrante hereda ejes ocultos o escala de otro (ej. X oculto
+    // en Izquierda desapareciendo tambien en 3D, Frente y Arriba).
+    transform.camera = cam;
     renderer.setViewport(r.x, r.y, r.w, r.h);
     renderer.setScissor(r.x, r.y, r.w, r.h);
     renderer.render(scene, cam);
   });
   renderer.setScissorTest(false);
   renderer.setViewport(0, 0, w, h);
+  // Restaura inmediatamente la camara del cuadrante activo y sus matrices
+  // antes de que termine el cuadro, para que el arrastre/picking siga
+  // calibrado solo al cuadrante activo.
+  transform.camera = activeCamera;
+  transformHelper.updateMatrixWorld();
 }
 
 function animate() {
