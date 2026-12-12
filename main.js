@@ -10,6 +10,7 @@ import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
+import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -67,6 +68,7 @@ const alignOriginBtn = document.getElementById('alignOriginBtn');
 const alignGroundBtn = document.getElementById('alignGroundBtn');
 const focusCamBtn = document.getElementById('focusCamBtn');
 const exportObjBtn = document.getElementById('exportObjBtn');
+const exportFbxBtn = document.getElementById('exportFbxBtn');
 const exportJsonBtn = document.getElementById('exportJsonBtn');
 const importJsonBtn = document.getElementById('importJsonBtn');
 const importJsonInput = document.getElementById('importJsonInput');
@@ -5630,6 +5632,29 @@ function exportToOBJ() {
 
 exportObjBtn.addEventListener('click', exportToOBJ);
 
+function exportToFBX() {
+  const { bytes, exportedCount } = exportSceneToFBXBinary(sceneObjects, {
+    getLabel: (e) => getOutlinerDisplayName(e),
+    isLightKind
+  });
+  if (!exportedCount) {
+    showToast('No hay objetos visibles para exportar a FBX.', 'info');
+    return;
+  }
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `mi-modelo-3d-${Date.now()}.fbx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('Modelo exportado en FBX binario (listo para Blender / Unity / C4D).', 'success');
+}
+
+if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
+
 exportJsonBtn.addEventListener('click', () => {
   const jsonStr = JSON.stringify({ version: '3dpro-1.0', savedAt: Date.now(), data: snapshotScene() }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
@@ -8954,6 +8979,8 @@ window.__dbg = {
   moveEntryTo,
   isDescendantOf,
   renderLayerList,
+  exportToFBX,
+  exportSceneToFBXBinary,
   get multiSelectedIds() { return multiSelectedIds; },
   sculptRayLocalPoint,
   renderer,
