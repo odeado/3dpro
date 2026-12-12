@@ -1,0 +1,438 @@
+import * as THREE from './three.module.js';
+
+/**
+ * Material presets ported from Explorador/renderer/scene3d.js (MATS).
+ */
+export const MATERIAL_PRESETS = {
+  custom:  { label: 'Personalizado' },
+  gold:    { label: 'Oro',               color: '#ffc35a', metalness: 1.0, roughness: 0.18, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  chrome:  { label: 'Cromo',             color: '#ffffff', metalness: 1.0, roughness: 0.03, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  silver:  { label: 'Plata',             color: '#e8e8ee', metalness: 1.0, roughness: 0.12, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  copper:  { label: 'Cobre',             color: '#d98a5f', metalness: 1.0, roughness: 0.20, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  metal:   { label: 'Metal difuso',      color: '#bfc3c9', metalness: 1.0, roughness: 0.45, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  glass:   { label: 'Vidrio / Cristal',  color: '#ffffff', metalness: 0.0, roughness: 0.03, clearcoat: 0.2, transmission: 1.0, ior: 1.5, glow: 0, wireframe: false },
+  plastic: { label: 'Plástico brillante', color: '#f2f2f2', metalness: 0.0, roughness: 0.35, clearcoat: 1.0, transmission: 0,   glow: 0,   wireframe: false },
+  matte:   { label: 'Plástico mate',     color: '#cfcfcf', metalness: 0.0, roughness: 0.70, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  carpaint:{ label: 'Pintura automotriz', color: '#c4151c', metalness: 0.1, roughness: 0.22, clearcoat: 1.0, transmission: 0,   glow: 0,   wireframe: false },
+  obsidian:{ label: 'Negro brillante',   color: '#111114', metalness: 0.0, roughness: 0.10, clearcoat: 1.0, transmission: 0,   glow: 0,   wireframe: false },
+  neon_w:  { label: 'Luz / Neón blanco', color: '#ffffff', metalness: 0.0, roughness: 0.40, clearcoat: 0,   transmission: 0,   glow: 0.7, glowColor: '#ffffff', wireframe: false },
+  neon_g:  { label: 'Luz / Neón verde',  color: '#3aff6a', metalness: 0.0, roughness: 0.40, clearcoat: 0,   transmission: 0,   glow: 0.65, glowColor: '#3aff6a', wireframe: false }
+};
+
+/**
+ * 18 seamless 512px procedural textures ported from Explorador/renderer/scene3d.js (LIBTEX).
+ */
+export const PROCEDURAL_TEXTURES = [
+  ['', 'Ninguna (sólido)'],
+  ['piedra', 'Piedra tallada'],
+  ['piedraRugosa', 'Piedra rugosa'],
+  ['ladrillo', 'Ladrillo'],
+  ['concreto', 'Concreto'],
+  ['marmol', 'Mármol'],
+  ['madera', 'Madera'],
+  ['arena', 'Arena'],
+  ['tierra', 'Tierra'],
+  ['pasto', 'Pasto'],
+  ['metal', 'Metal cepillado'],
+  ['tela', 'Tela'],
+  ['p_olas', 'Pintado: olas'],
+  ['p_espirales', 'Pintado: espirales'],
+  ['p_zigzag', 'Pintado: zigzag'],
+  ['p_maya', 'Pintado: maya'],
+  ['p_rayas', 'Pintado: rayas'],
+  ['p_puntos', 'Pintado: lunares'],
+  ['p_remolinos', 'Pintado: remolinos']
+];
+
+const libCanvasCache = new Map();
+const grayTexCache = new Map();
+const paintedTexCache = new Map();
+
+function makePaintedCanvas(kind, baseHex, inkHex) {
+  const N = 512;
+  const c = document.createElement('canvas');
+  c.width = c.height = N;
+  const g = c.getContext('2d');
+  if (baseHex !== 'none') {
+    g.fillStyle = baseHex || '#e0762f';
+    g.fillRect(0, 0, N, N);
+  }
+  const INK = inkHex || '#281810';
+  g.lineCap = 'round';
+  g.lineJoin = 'round';
+  const tile = (fn) => {
+    for (let ox = -N; ox <= N; ox += N) {
+      for (let oy = -N; oy <= N; oy += N) {
+        g.save();
+        g.translate(ox, oy);
+        fn();
+        g.restore();
+      }
+    }
+  };
+  if (kind === 'p_olas') {
+    g.strokeStyle = INK;
+    g.lineWidth = 16;
+    tile(() => {
+      for (let k = 0; k < 8; k++) {
+        const y0 = k * N / 8 + N / 16;
+        g.beginPath();
+        for (let x = 0; x <= N; x += 4) {
+          const y = y0 + Math.sin(x / N * Math.PI * 4) * 18;
+          if (x) g.lineTo(x, y); else g.moveTo(x, y);
+        }
+        g.stroke();
+      }
+    });
+  } else if (kind === 'p_espirales') {
+    g.strokeStyle = INK;
+    g.lineWidth = 11;
+    tile(() => {
+      const n = 3, cell = N / n;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+        const cx = (i + 0.5) * cell, cy = (j + 0.5) * cell;
+        g.beginPath();
+        for (let t = 0; t <= 3.4 * Math.PI * 2; t += 0.08) {
+          const r = 4 + t * 4.3;
+          const x = cx + Math.cos(t + i) * r, y = cy + Math.sin(t + i) * r;
+          if (t) g.lineTo(x, y); else g.moveTo(x, y);
+        }
+        g.stroke();
+      }
+    });
+  } else if (kind === 'p_zigzag') {
+    g.strokeStyle = INK;
+    g.lineWidth = 14;
+    tile(() => {
+      for (let k = 0; k < 6; k++) {
+        const y0 = k * N / 6 + 18;
+        g.beginPath();
+        for (let x = 0; x <= N; x += N / 16) {
+          const y = y0 + ((x / (N / 16)) % 2 ? 34 : 0);
+          if (x) g.lineTo(x, y); else g.moveTo(x, y);
+        }
+        g.stroke();
+      }
+    });
+  } else if (kind === 'p_maya') {
+    g.strokeStyle = INK;
+    g.lineWidth = 13;
+    g.lineJoin = 'miter';
+    g.lineCap = 'butt';
+    tile(() => {
+      const n = 4, cell = N / n;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+        const x = i * cell + 14, y = j * cell + 14, s = cell - 28;
+        g.beginPath();
+        g.moveTo(x, y + s);
+        g.lineTo(x, y);
+        g.lineTo(x + s, y);
+        g.lineTo(x + s, y + s * 0.7);
+        g.lineTo(x + s * 0.3, y + s * 0.7);
+        g.lineTo(x + s * 0.3, y + s * 0.35);
+        g.lineTo(x + s * 0.65, y + s * 0.35);
+        g.stroke();
+      }
+    });
+  } else if (kind === 'p_rayas') {
+    g.fillStyle = INK;
+    tile(() => {
+      for (let k = -N; k < N * 2; k += 64) {
+        g.beginPath();
+        g.moveTo(k, 0);
+        g.lineTo(k + 32, 0);
+        g.lineTo(k + 32 + N, N);
+        g.lineTo(k + N, N);
+        g.closePath();
+        g.fill();
+      }
+    });
+  } else if (kind === 'p_puntos') {
+    g.fillStyle = INK;
+    tile(() => {
+      const n = 8, cell = N / n;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+        g.beginPath();
+        g.arc((i + (j % 2 ? 1 : 0.5)) * cell, (j + 0.5) * cell, 11, 0, Math.PI * 2);
+        g.fill();
+      }
+    });
+  } else {
+    g.strokeStyle = INK;
+    g.lineWidth = 12;
+    tile(() => {
+      const n = 2, cell = N / n;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+        const cx = (i + 0.5) * cell, cy = (j + 0.5) * cell;
+        for (let r = 24; r < cell * 0.46; r += 26) {
+          g.beginPath();
+          g.arc(cx, cy, r, 0.2 * (r / 20), Math.PI * 1.6 + 0.2 * (r / 20));
+          g.stroke();
+        }
+      }
+    });
+  }
+  return c;
+}
+
+function makeLibCanvas(kind) {
+  if (libCanvasCache.has(kind)) return libCanvasCache.get(kind);
+  const N = 512;
+  const c = document.createElement('canvas');
+  c.width = c.height = N;
+  const cx = c.getContext('2d');
+  const img = cx.createImageData(N, N);
+  const d = img.data;
+  const hash = (i, j, s2) => {
+    let h = (i * 374761393 + j * 668265263 + s2 * 1442695041) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h = h ^ (h >>> 16);
+    return (h >>> 0) / 4294967295;
+  };
+  const sm = (t) => t * t * (3 - 2 * t);
+  const vn = (u, v, p, s2) => {
+    const x = u * p, y = v * p, i = Math.floor(x), j = Math.floor(y);
+    const fx = sm(x - i), fy = sm(y - j);
+    const g = (a, b) => hash(((a % p) + p) % p, ((b % p) + p) % p, s2);
+    return (g(i, j) * (1 - fx) + g(i + 1, j) * fx) * (1 - fy) + (g(i, j + 1) * (1 - fx) + g(i + 1, j + 1) * fx) * fy;
+  };
+  const fbm = (u, v, p, o, s2) => {
+    let a = 0, amp = 0.5, tot = 0;
+    for (let k = 0; k < o; k++) { a += vn(u, v, p << k, s2 + k) * amp; tot += amp; amp *= 0.5; }
+    return a / tot;
+  };
+  const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const blocks = (u, v, cols, rows, base1, base2, mortar, rough) => {
+    const row = Math.floor(v * rows), off = (row % 2) ? 0.5 / cols : 0;
+    const uu = ((u + off) % 1 + 1) % 1, col = Math.floor(uu * cols);
+    const lu = uu * cols - col, lv = v * rows - row;
+    const id = hash(col, row, 7), n = fbm(u, v, 16, 5, 3), n2 = fbm(u, v, 64, 3, 9);
+    let col3 = mixc(base1, base2, id * 0.6 + n * 0.5);
+    const sh = 0.78 + n2 * 0.4 + (rough ? (n - 0.5) * 0.5 : 0);
+    col3 = col3.map(q => q * sh);
+    const m = Math.max(0, 1 - Math.min(lu * cols, (1 - lu) * cols, lv * rows, (1 - lv) * rows) / 0.06);
+    return mixc(col3, mortar.map(q => q * (0.7 + n2 * 0.5)), Math.min(1, m * 0.95)).map(q => Math.max(0, Math.min(255, q)));
+  };
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const u = x / N, v = y / N;
+      let col;
+      if (kind === 'piedra') col = blocks(u, v, 4, 8, [190, 150, 105], [150, 110, 70], [60, 45, 32], true);
+      else if (kind === 'ladrillo') col = blocks(u, v, 6, 16, [170, 70, 50], [120, 45, 35], [150, 140, 125], false);
+      else if (kind === 'piedraRugosa') { const n = fbm(u, v, 8, 6, 2), sp = hash(x, y, 5); col = mixc([95, 85, 72], [200, 185, 160], n).map(q => q * (0.82 + sp * 0.3)); }
+      else if (kind === 'concreto') { const n = fbm(u, v, 8, 6, 4), sp = hash(x, y, 6); col = [150, 150, 148].map(q => q * (0.7 + n * 0.6) * (0.9 + sp * 0.2)); }
+      else if (kind === 'marmol') { const w = fbm(u, v, 4, 5, 11), vein = Math.abs(Math.sin((u * 3 + w * 5) * Math.PI)); const t = Math.pow(1 - vein, 6); col = mixc([238, 236, 232], [90, 92, 100], t * 0.8 + fbm(u, v, 16, 3, 5) * 0.12); }
+      else if (kind === 'madera') { const w = fbm(u, v * 0.15 + 0.5, 4, 4, 13); const ring = Math.sin((u * 14 + w * 9) * Math.PI * 2) * 0.5 + 0.5; col = mixc([120, 78, 40], [190, 135, 80], ring * 0.8 + fbm(u * 6, v * 0.4, 12, 3, 8) * 0.3); }
+      else if (kind === 'arena') { const n = fbm(u, v, 12, 4, 1), sp = hash(x, y, 3); col = [222, 196, 150].map(q => q * (0.82 + n * 0.3) * (0.92 + sp * 0.16)); }
+      else if (kind === 'tierra') { const n = fbm(u, v, 10, 6, 21), sp = hash(x, y, 4); col = mixc([70, 48, 30], [140, 102, 66], n).map(q => q * (0.85 + sp * 0.25)); }
+      else if (kind === 'pasto') { const n = fbm(u * 2, v * 0.5, 24, 4, 31), sp = hash(x, y, 8); col = mixc([30, 80, 28], [120, 170, 55], n).map(q => q * (0.8 + sp * 0.35)); }
+      else if (kind === 'metal') { const n = fbm(u * 0.1 + 0.3, v, 32, 3, 17), sp = hash(0, y, 12); col = [172, 176, 184].map(q => q * (0.82 + n * 0.25 + sp * 0.12)); }
+      else { const wv = (Math.floor(u * 64) + Math.floor(v * 64)) % 2, a = Math.sin(u * 64 * Math.PI) * 0.5 + 0.5, b = Math.sin(v * 64 * Math.PI) * 0.5 + 0.5, th = wv ? a : b, n = fbm(u, v, 40, 3, 19); col = [195, 180, 150].map(q => q * (0.55 + th * 0.4 + n * 0.15)); }
+      const k = (y * N + x) * 4;
+      d[k] = col[0]; d[k + 1] = col[1]; d[k + 2] = col[2]; d[k + 3] = 255;
+    }
+  }
+  cx.putImageData(img, 0, 0);
+  libCanvasCache.set(kind, c);
+  return c;
+}
+
+function getGrayscaleCanvas(srcCanvas) {
+  const w = srcCanvas.width, h = srcCanvas.height;
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  cx.drawImage(srcCanvas, 0, 0, w, h);
+  const id = cx.getImageData(0, 0, w, h);
+  const px = id.data;
+  let sum = 0;
+  for (let i = 0; i < px.length; i += 4) sum += px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+  const mean = Math.max(1, sum / (px.length / 4));
+  for (let i = 0; i < px.length; i += 4) {
+    const v = Math.max(0, Math.min(255, (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) / mean * 235));
+    px[i] = px[i + 1] = px[i + 2] = v;
+    px[i + 3] = 255;
+  }
+  cx.putImageData(id, 0, 0);
+  return cv;
+}
+
+export function getProceduralTexture(kind, options = {}) {
+  if (!kind) return null;
+  const isPainted = kind.indexOf('p_') === 0;
+  const tiles = Math.max(1, Math.min(20, options.tiles || 1));
+  const tint = !!options.tint;
+  const baseHex = options.baseColor || '#ffffff';
+  const inkHex = options.inkColor || '#281810';
+
+  if (isPainted) {
+    const key = `${kind}|${baseHex}|${inkHex}|${tiles}`;
+    if (paintedTexCache.has(key)) return paintedTexCache.get(key);
+    const canvas = makePaintedCanvas(kind, baseHex, inkHex);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(tiles, tiles);
+    tex.anisotropy = 8;
+    if (paintedTexCache.size > 64) paintedTexCache.clear();
+    paintedTexCache.set(key, tex);
+    return tex;
+  }
+
+  const key = `${kind}|${tint ? 'gray' : 'color'}|${tiles}`;
+  if (grayTexCache.has(key)) return grayTexCache.get(key);
+  const baseCanvas = makeLibCanvas(kind);
+  const finalCanvas = tint ? getGrayscaleCanvas(baseCanvas) : baseCanvas;
+  const tex = new THREE.CanvasTexture(finalCanvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(tiles, tiles);
+  tex.anisotropy = 8;
+  if (grayTexCache.size > 64) grayTexCache.clear();
+  grayTexCache.set(key, tex);
+  return tex;
+}
+
+/**
+ * Applies Explorador's world-space/local-box 2-color shader gradient onto a MeshPhysicalMaterial.
+ */
+export function syncMaterialGradient(mat, entry) {
+  const enabled = !!entry.gradEnabled;
+  if (!enabled) {
+    if (mat.userData._gradActive) {
+      mat.onBeforeCompile = () => {};
+      mat.customProgramCacheKey = () => '';
+      mat.userData._gradActive = false;
+      mat.needsUpdate = true;
+    }
+    return;
+  }
+
+  const colA = new THREE.Color(entry.gradA || '#ff4fd8');
+  const colB = new THREE.Color(entry.gradB || '#ffd34f');
+  const ang = ((entry.gradAng != null ? entry.gradAng : 90) * Math.PI) / 180;
+  const dir = new THREE.Vector2(Math.cos(ang), -Math.sin(ang));
+  const amt = Math.max(0, Math.min(1, entry.gradAmt != null ? entry.gradAmt : 1));
+
+  // Compute local bounding box in entry's mesh space
+  const minV = new THREE.Vector3(-40, -40, -40);
+  const maxV = new THREE.Vector3(40, 40, 40);
+  if (entry.mesh && entry.mesh.geometry) {
+    if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+    if (entry.mesh.geometry.boundingBox) {
+      minV.copy(entry.mesh.geometry.boundingBox.min);
+      maxV.copy(entry.mesh.geometry.boundingBox.max);
+    }
+  }
+
+  if (!mat.userData._gradUniforms) {
+    mat.userData._gradUniforms = {
+      uGA: { value: colA },
+      uGB: { value: colB },
+      uGDir: { value: dir },
+      uGAmt: { value: amt },
+      uGMin: { value: minV },
+      uGMax: { value: maxV }
+    };
+  } else {
+    const U = mat.userData._gradUniforms;
+    U.uGA.value.copy(colA);
+    U.uGB.value.copy(colB);
+    U.uGDir.value.copy(dir);
+    U.uGAmt.value = amt;
+    U.uGMin.value.copy(minV);
+    U.uGMax.value.copy(maxV);
+  }
+
+  if (!mat.userData._gradActive) {
+    const U = mat.userData._gradUniforms;
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, U);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGradLocal = transformed;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;\nuniform vec3 uGA, uGB, uGMin, uGMax;\nuniform vec2 uGDir;\nuniform float uGAmt;')
+        .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          vec2 hf = max((uGMax.xy - uGMin.xy) * 0.5, vec2(1e-4));
+          vec2 gc = (uGMax.xy + uGMin.xy) * 0.5;
+          float ext = abs(hf.x * uGDir.x) + abs(hf.y * uGDir.y);
+          float gt = clamp(dot(vGradLocal.xy - gc, uGDir) / (2.0 * max(ext, 1e-4)) + 0.5, 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, mix(uGA, uGB, gt), uGAmt);
+        }`);
+    };
+    mat.customProgramCacheKey = () => '3dpro_grad';
+    mat.userData._gradActive = true;
+    mat.needsUpdate = true;
+  }
+}
+
+/**
+ * Syncs all Explorador-inspired material effects (procedural texture, bump,
+ * clearcoat, transmission/IOR, glow/emissive, and 2-color gradient) onto an entry's material.
+ */
+export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
+  if (!entry || !entry.mesh || !entry.mesh.material) return;
+  const mat = getFrontMaterialFn ? getFrontMaterialFn(entry) : (Array.isArray(entry.mesh.material) ? entry.mesh.material[0] : entry.mesh.material);
+  if (!mat) return;
+
+  // Clearcoat & Glass Transmission / IOR
+  if ('clearcoat' in mat) {
+    mat.clearcoat = Math.max(0, Math.min(1, entry.matClearcoat != null ? entry.matClearcoat : 0));
+    mat.clearcoatRoughness = 0.08;
+  }
+  if ('transmission' in mat) {
+    const tr = Math.max(0, Math.min(1, entry.matTransmission != null ? entry.matTransmission : 0));
+    mat.transmission = tr;
+    mat.ior = Math.max(1.0, Math.min(2.3, entry.matIor != null ? entry.matIor : 1.5));
+    mat.thickness = tr > 0 ? 18 : 0;
+  }
+
+  // Glow / Emissive
+  const glow = Math.max(0, Math.min(1, entry.matGlow != null ? entry.matGlow : 0));
+  if (glow > 0) {
+    mat.emissive.set(entry.matGlowColor || ('#' + mat.color.getHexString()));
+    mat.emissiveIntensity = glow * glow * 3.5;
+  } else {
+    mat.emissive.setHex(0x000000);
+    mat.emissiveIntensity = 0;
+  }
+
+  // Procedural Texture & Bump (only when no custom PNG image texture is loaded)
+  if (!entry.textureDataUrl) {
+    if (entry.texLib) {
+      const isPainted = entry.texLib.indexOf('p_') === 0;
+      const tex = getProceduralTexture(entry.texLib, {
+        tiles: entry.texTiles || 2,
+        tint: !isPainted && entry.texTint !== false,
+        baseColor: '#' + mat.color.getHexString(),
+        inkColor: entry.texInk || '#281810'
+      });
+      const prevMap = mat.map;
+      mat.map = tex;
+      const bump = Math.max(0, Math.min(1, entry.texBump != null ? entry.texBump : 0.35));
+      if (bump > 0) {
+        mat.bumpMap = tex;
+        mat.bumpScale = bump * 2.2;
+      } else {
+        mat.bumpMap = null;
+        mat.bumpScale = 0;
+      }
+      if (prevMap !== tex) mat.needsUpdate = true;
+    } else if (mat.map && mat.map.isCanvasTexture) {
+      mat.map = null;
+      mat.bumpMap = null;
+      mat.bumpScale = 0;
+      mat.needsUpdate = true;
+    } else {
+      mat.bumpMap = null;
+      mat.bumpScale = 0;
+    }
+  }
+
+  mat.transparent = !!mat.map || mat.opacity < 1.0 || (mat.transmission || 0) > 0;
+  syncMaterialGradient(mat, entry);
+  mat.needsUpdate = true;
+}

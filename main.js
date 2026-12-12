@@ -12,6 +12,7 @@ import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
+import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, syncEntryMaterialFX } from './vendor/MaterialFX.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -776,7 +777,7 @@ function buildObject(kind, colorHex, extra) {
   if (isCustomGeomKind(kind)) {
     const geo = extra && extra.geometryData ? geometryFromSerialized(extra.geometryData) : new THREE.BufferGeometry();
     const defaultColor = kind === 'hair' ? HAIR_DEFAULT_COLOR : (kind === 'spline' ? SPLINE_DEFAULT_COLOR : DEFAULT_COLOR);
-    const mat = new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshPhysicalMaterial({
       color: colorHex != null ? colorHex : defaultColor,
       roughness, metalness, opacity,
       transparent: opacity < 1,
@@ -792,7 +793,7 @@ function buildObject(kind, colorHex, extra) {
   const primParams = extra && extra.primParams ? { ...extra.primParams } : undefined;
   const geo = geometryFor(kind, primParams);
   const openSurface = kind === 'plane' || kind === 'decal' || kind === 'disc' || !!(primParams && primParams.openEnded);
-  const mat = new THREE.MeshStandardMaterial({
+  const mat = new THREE.MeshPhysicalMaterial({
     color: colorHex != null ? colorHex : DEFAULT_COLOR,
     roughness, metalness, opacity,
     transparent: opacity < 1,
@@ -1930,6 +1931,10 @@ function rebuildPrimitiveGeometry(entry) {
   }
   updateTransformInputs();
   updateHandles(entry.id);
+  if (entry.parentId != null) {
+    const p = sceneObjects.get(entry.parentId);
+    if (p && p.clonerMode) updateClonerLive(p);
+  }
 }
 
 function renderPrimParamsSection(entry) {
@@ -2132,7 +2137,7 @@ function selectObject(id) {
     updateTransformInputs();
     renderPrimParamsSection(entry);
 
-    // Material properties
+    // Material properties + Explorador Material FX
     if (entry.mesh.material) {
       if (matSection) matSection.style.display = 'block';
       const frontMat = getFrontMaterial(entry);
@@ -2142,6 +2147,7 @@ function selectObject(id) {
       propsOpacity.value = frontMat.opacity != null ? frontMat.opacity : 1.0;
       propsWireframe.checked = !!frontMat.wireframe;
       if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
+      if (typeof syncMaterialFXUI === 'function') syncMaterialFXUI(entry);
     } else {
       if (matSection) matSection.style.display = 'none';
     }
@@ -2234,8 +2240,12 @@ function selectObject(id) {
         const clonerGridRotAxisSelect = document.getElementById('clonerGridRotAxisSelect');
 
         if (clonerModeSelect) clonerModeSelect.value = clonerEntry.clonerMode || 'linear';
-        if (clonerCountInput) clonerCountInput.value = clonerEntry.clonerCount || 3;
-        if (clonerCountVal) clonerCountVal.textContent = clonerEntry.clonerCount || 3;
+        const curCount = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
+        if (clonerCountInput) {
+          if (curCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(curCount);
+          clonerCountInput.value = curCount;
+        }
+        if (clonerCountVal) clonerCountVal.textContent = curCount;
         if (clonerSepX) clonerSepX.value = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
         if (clonerSepY) clonerSepY.value = clonerEntry.sepY != null ? clonerEntry.sepY : 0;
         if (clonerSepZ) clonerSepZ.value = clonerEntry.sepZ != null ? clonerEntry.sepZ : 0;
@@ -2534,15 +2544,144 @@ function focusCameraOnSelection() {
   orbit.update();
 }
 
+const propsRoughnessVal = document.getElementById('propsRoughnessVal');
+const propsMetalnessVal = document.getElementById('propsMetalnessVal');
+const propsOpacityVal = document.getElementById('propsOpacityVal');
+const matPresetSelect = document.getElementById('matPresetSelect');
+const matClearcoatInput = document.getElementById('matClearcoatInput');
+const matClearcoatVal = document.getElementById('matClearcoatVal');
+const matTransmissionInput = document.getElementById('matTransmissionInput');
+const matTransmissionVal = document.getElementById('matTransmissionVal');
+const matIorRow = document.getElementById('matIorRow');
+const matIorInput = document.getElementById('matIorInput');
+const matIorVal = document.getElementById('matIorVal');
+const matGlowInput = document.getElementById('matGlowInput');
+const matGlowVal = document.getElementById('matGlowVal');
+const matGlowColorRow = document.getElementById('matGlowColorRow');
+const matGlowColorInput = document.getElementById('matGlowColorInput');
+const matGradCheck = document.getElementById('matGradCheck');
+const matGradRows = document.getElementById('matGradRows');
+const matGradAInput = document.getElementById('matGradAInput');
+const matGradBInput = document.getElementById('matGradBInput');
+const matGradAngInput = document.getElementById('matGradAngInput');
+const matGradAngVal = document.getElementById('matGradAngVal');
+const matGradAmtInput = document.getElementById('matGradAmtInput');
+const matGradAmtVal = document.getElementById('matGradAmtVal');
+const matTexLibSelect = document.getElementById('matTexLibSelect');
+const matTexLibOpts = document.getElementById('matTexLibOpts');
+const matTexInkRow = document.getElementById('matTexInkRow');
+const matTexInkInput = document.getElementById('matTexInkInput');
+const matTexTilesInput = document.getElementById('matTexTilesInput');
+const matTexTilesVal = document.getElementById('matTexTilesVal');
+const matTexBumpInput = document.getElementById('matTexBumpInput');
+const matTexBumpVal = document.getElementById('matTexBumpVal');
+
+if (matTexLibSelect) {
+  matTexLibSelect.innerHTML = '';
+  PROCEDURAL_TEXTURES.forEach(([val, label]) => {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = label;
+    matTexLibSelect.appendChild(o);
+  });
+}
+
+function syncMaterialFXUI(entry) {
+  if (!entry || !entry.mesh || !entry.mesh.material) return;
+  const fm = getFrontMaterial(entry);
+  if (propsRoughnessVal) propsRoughnessVal.textContent = (fm.roughness != null ? fm.roughness : 0.5).toFixed(2).replace(/\.?0+$/, '') || '0';
+  if (propsMetalnessVal) propsMetalnessVal.textContent = (fm.metalness != null ? fm.metalness : 0.05).toFixed(2).replace(/\.?0+$/, '') || '0';
+  if (propsOpacityVal) propsOpacityVal.textContent = (fm.opacity != null ? fm.opacity : 1).toFixed(2).replace(/\.?0+$/, '') || '1';
+  if (matPresetSelect) matPresetSelect.value = entry.matPreset || 'custom';
+  const cc = Math.round((entry.matClearcoat || 0) * 100);
+  if (matClearcoatInput) matClearcoatInput.value = cc;
+  if (matClearcoatVal) matClearcoatVal.textContent = cc;
+  const tr = Math.round((entry.matTransmission || 0) * 100);
+  if (matTransmissionInput) matTransmissionInput.value = tr;
+  if (matTransmissionVal) matTransmissionVal.textContent = tr;
+  if (matIorRow) matIorRow.style.display = tr > 0 ? 'flex' : 'none';
+  const ior = entry.matIor != null ? entry.matIor : 1.5;
+  if (matIorInput) matIorInput.value = ior;
+  if (matIorVal) matIorVal.textContent = ior;
+  const gw = Math.round((entry.matGlow || 0) * 100);
+  if (matGlowInput) matGlowInput.value = gw;
+  if (matGlowVal) matGlowVal.textContent = gw;
+  if (matGlowColorRow) matGlowColorRow.style.display = gw > 0 ? 'flex' : 'none';
+  if (matGlowColorInput) matGlowColorInput.value = entry.matGlowColor || ('#' + fm.color.getHexString());
+
+  const gradOn = !!entry.gradEnabled;
+  if (matGradCheck) matGradCheck.checked = gradOn;
+  if (matGradRows) matGradRows.style.display = gradOn ? 'flex' : 'none';
+  if (matGradAInput) matGradAInput.value = entry.gradA || '#ff4fd8';
+  if (matGradBInput) matGradBInput.value = entry.gradB || '#ffd34f';
+  const gAng = entry.gradAng != null ? entry.gradAng : 90;
+  if (matGradAngInput) matGradAngInput.value = gAng;
+  if (matGradAngVal) matGradAngVal.textContent = gAng;
+  const gAmt = Math.round((entry.gradAmt != null ? entry.gradAmt : 1) * 100);
+  if (matGradAmtInput) matGradAmtInput.value = gAmt;
+  if (matGradAmtVal) matGradAmtVal.textContent = gAmt;
+
+  const tl = entry.texLib || '';
+  if (matTexLibSelect) matTexLibSelect.value = tl;
+  if (matTexLibOpts) matTexLibOpts.style.display = tl ? 'flex' : 'none';
+  if (matTexInkRow) matTexInkRow.style.display = (tl && tl.indexOf('p_') === 0) ? 'flex' : 'none';
+  if (matTexInkInput) matTexInkInput.value = entry.texInk || '#281810';
+  const tiles = entry.texTiles || 2;
+  if (matTexTilesInput) matTexTilesInput.value = tiles;
+  if (matTexTilesVal) matTexTilesVal.textContent = tiles;
+  const bump = Math.round((entry.texBump != null ? entry.texBump : 0.35) * 100);
+  if (matTexBumpInput) matTexBumpInput.value = bump;
+  if (matTexBumpVal) matTexBumpVal.textContent = bump;
+}
+
+if (matPresetSelect) {
+  matPresetSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    const key = matPresetSelect.value;
+    entry.matPreset = key;
+    const p = MATERIAL_PRESETS[key];
+    if (p && key !== 'custom') {
+      const fm = getFrontMaterial(entry);
+      if (p.color) { fm.color.set(p.color); propsColor.value = p.color; }
+      fm.roughness = p.roughness; propsRoughness.value = p.roughness;
+      fm.metalness = p.metalness; propsMetalness.value = p.metalness;
+      fm.wireframe = !!p.wireframe; propsWireframe.checked = !!p.wireframe;
+      entry.matClearcoat = p.clearcoat || 0;
+      entry.matTransmission = p.transmission || 0;
+      entry.matIor = p.ior || 1.5;
+      entry.matGlow = p.glow || 0;
+      entry.matGlowColor = p.glowColor || p.color || ('#' + fm.color.getHexString());
+      syncEntryMaterialFX(entry, getFrontMaterial);
+      syncMaterialFXUI(entry);
+      pushHistory();
+    }
+  });
+}
+
 propsColor.addEventListener('input', () => {
-  if (selectedId != null) setColor(selectedId, propsColor.value);
+  if (selectedId == null) return;
+  setColor(selectedId, propsColor.value);
+  const entry = sceneObjects.get(selectedId);
+  if (entry) {
+    entry.matPreset = 'custom';
+    if (entry.texLib) syncEntryMaterialFX(entry, getFrontMaterial);
+    if (matPresetSelect) matPresetSelect.value = 'custom';
+  }
 });
 propsColor.addEventListener('change', () => { pushHistory(); });
 
 propsRoughness.addEventListener('input', () => {
   if (selectedId != null) {
     const entry = sceneObjects.get(selectedId);
-    if (entry && entry.mesh.material) forEachMaterial(entry, m => { m.roughness = parseFloat(propsRoughness.value); });
+    if (entry && entry.mesh.material) {
+      const v = parseFloat(propsRoughness.value);
+      forEachMaterial(entry, m => { m.roughness = v; });
+      if (propsRoughnessVal) propsRoughnessVal.textContent = v;
+      entry.matPreset = 'custom';
+      if (matPresetSelect) matPresetSelect.value = 'custom';
+    }
   }
 });
 propsRoughness.addEventListener('change', () => { pushHistory(); });
@@ -2550,7 +2689,13 @@ propsRoughness.addEventListener('change', () => { pushHistory(); });
 propsMetalness.addEventListener('input', () => {
   if (selectedId != null) {
     const entry = sceneObjects.get(selectedId);
-    if (entry && entry.mesh.material) forEachMaterial(entry, m => { m.metalness = parseFloat(propsMetalness.value); });
+    if (entry && entry.mesh.material) {
+      const v = parseFloat(propsMetalness.value);
+      forEachMaterial(entry, m => { m.metalness = v; });
+      if (propsMetalnessVal) propsMetalnessVal.textContent = v;
+      entry.matPreset = 'custom';
+      if (matPresetSelect) matPresetSelect.value = 'custom';
+    }
   }
 });
 propsMetalness.addEventListener('change', () => { pushHistory(); });
@@ -2560,17 +2705,12 @@ propsOpacity.addEventListener('input', () => {
     const entry = sceneObjects.get(selectedId);
     if (entry && entry.mesh) {
       const val = parseFloat(propsOpacity.value);
+      if (propsOpacityVal) propsOpacityVal.textContent = val;
       entry.mesh.traverse(child => {
         if (!child.material) return;
         (Array.isArray(child.material) ? child.material : [child.material]).forEach(mat => {
           mat.opacity = val;
-          // Si el material tiene una textura con alpha, "transparent" queda
-          // SIEMPRE prendido (el canal alpha del PNG puede necesitarlo
-          // aunque la Opacidad este en 1.0) -- de lo contrario, subir la
-          // Opacidad de vuelta a 1.0 apagaria "transparent" y el fondo del
-          // PNG dejaria de recortarse. Un material sin mapa (p.ej. los
-          // LADOS de una Calcomania extruida) solo depende de la Opacidad.
-          mat.transparent = !!mat.map || val < 1.0;
+          mat.transparent = !!mat.map || val < 1.0 || (mat.transmission || 0) > 0;
           mat.depthWrite = true;
           mat.needsUpdate = true;
         });
@@ -2589,6 +2729,74 @@ propsWireframe.addEventListener('change', () => {
     }
   }
 });
+
+// Clearcoat, Transmission, IOR, Glow, Gradient & Procedural Textures listeners
+[
+  [matClearcoatInput, (e, v) => { e.matClearcoat = v / 100; if (matClearcoatVal) matClearcoatVal.textContent = v; }],
+  [matTransmissionInput, (e, v) => { e.matTransmission = v / 100; if (matTransmissionVal) matTransmissionVal.textContent = v; if (matIorRow) matIorRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matIorInput, (e, v) => { e.matIor = v; if (matIorVal) matIorVal.textContent = v; }],
+  [matGlowInput, (e, v) => { e.matGlow = v / 100; if (matGlowVal) matGlowVal.textContent = v; if (matGlowColorRow) matGlowColorRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matGradAngInput, (e, v) => { e.gradAng = v; if (matGradAngVal) matGradAngVal.textContent = v; }],
+  [matGradAmtInput, (e, v) => { e.gradAmt = v / 100; if (matGradAmtVal) matGradAmtVal.textContent = v; }],
+  [matTexTilesInput, (e, v) => { e.texTiles = v; if (matTexTilesVal) matTexTilesVal.textContent = v; }],
+  [matTexBumpInput, (e, v) => { e.texBump = v / 100; if (matTexBumpVal) matTexBumpVal.textContent = v; }]
+].forEach(([inp, setter]) => {
+  if (!inp) return;
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    setter(entry, parseFloat(inp.value) || 0);
+    entry.matPreset = 'custom';
+    if (matPresetSelect) matPresetSelect.value = 'custom';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+[
+  [matGlowColorInput, 'matGlowColor'],
+  [matGradAInput, 'gradA'],
+  [matGradBInput, 'gradB'],
+  [matTexInkInput, 'texInk']
+].forEach(([inp, key]) => {
+  if (!inp) return;
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry[key] = inp.value;
+    syncEntryMaterialFX(entry, getFrontMaterial);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+if (matGradCheck) {
+  matGradCheck.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry.gradEnabled = matGradCheck.checked;
+    if (matGradRows) matGradRows.style.display = entry.gradEnabled ? 'flex' : 'none';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+    pushHistory();
+  });
+}
+
+if (matTexLibSelect) {
+  matTexLibSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry.texLib = matTexLibSelect.value || '';
+    if (entry.texLib) entry.textureDataUrl = null;
+    if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
+    if (matTexLibOpts) matTexLibOpts.style.display = entry.texLib ? 'flex' : 'none';
+    if (matTexInkRow) matTexInkRow.style.display = (entry.texLib && entry.texLib.indexOf('p_') === 0) ? 'flex' : 'none';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+    pushHistory();
+  });
+}
 
 // --- Textura de imagen (PNG) sobre el material de la figura seleccionada ---
 if (materialTextureInput) {
@@ -3707,7 +3915,7 @@ function updateClonerLive(clonerEntry) {
   clonerEntry._lastSrcRot = null;
 
   const mode = clonerEntry.clonerMode || 'linear';
-  const count = clonerEntry.clonerCount || 3;
+  const count = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
   const srcPos = new THREE.Vector3();
   src.mesh.getWorldPosition(srcPos);
 
@@ -3834,21 +4042,19 @@ function updateClonerLive(clonerEntry) {
     const sx = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
     const sy = clonerEntry.sepY != null ? clonerEntry.sepY : 80;
     const sz = clonerEntry.sepZ != null ? clonerEntry.sepZ : 80;
-    // Reporte de Andres: tambien pidio poder girar las copias de la
-    // Cuadricula, pero con UN SOLO giro fijo igual para todas (no un giro
-    // progresivo/espiral) -- por eso se suma el mismo `rotRad` a cada copia,
-    // nunca multiplicado por su indice.
     const rotDeg = clonerEntry.gridRotDeg || 0;
     const rotAxis = clonerEntry.gridRotAxis || 'y';
     const rotRad = rotDeg * Math.PI / 180;
     const startX = srcPos.x - (gx - 1) * sx / 2;
     const startY = srcPos.y;
     const startZ = srcPos.z - (gz - 1) * sz / 2;
-    const gridTotalCopies = gx * gy * gz - 1; // sin contar el original -- para la Escala Progresiva
+    const maxSlots = gx * gy * gz - 1;
+    const gridTotalCopies = Math.min(count, maxSlots); // respeta Cantidad de Copias al subir/bajar el slider
     let first = true;
-    for (let iy = 0; iy < gy; iy++) {
-      for (let iz = 0; iz < gz; iz++) {
-        for (let ix = 0; ix < gx; ix++) {
+    let emitted = 0;
+    for (let iy = 0; iy < gy && emitted < gridTotalCopies; iy++) {
+      for (let iz = 0; iz < gz && emitted < gridTotalCopies; iz++) {
+        for (let ix = 0; ix < gx && emitted < gridTotalCopies; ix++) {
           if (first) { first = false; continue; } // el primer casillero es el objeto original
           const pos = new THREE.Vector3(startX + ix * sx, startY + iy * sy, startZ + iz * sz);
           if (rndPosAmt) {
@@ -3865,7 +4071,7 @@ function updateClonerLive(clonerEntry) {
               else e.mesh.rotation.y = src.mesh.rotation.y + rotRad;
             }
             e.clonerCloneIndex = rndIdx;
-            e.clonerCloneTotal = gridTotalCopies; // para la Escala Progresiva -- ver clonerChildScaleFactor
+            e.clonerCloneTotal = gridTotalCopies;
             if (rndRotAmt) {
               e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
               e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
@@ -3876,6 +4082,7 @@ function updateClonerLive(clonerEntry) {
             e.parentId = clonerEntry.id;
             clonerEntry.clonerChildIds.push(newId);
             rndIdx++;
+            emitted++;
           }
         }
       }
@@ -3998,7 +4205,19 @@ function syncClonerChildrenLive(clonerEntry) {
       dm.roughness = sm.roughness;
       dm.metalness = sm.metalness;
       dm.opacity = sm.opacity;
-      dm.transparent = !!sm.map || sm.opacity < 1.0;
+      if ('clearcoat' in dm && 'clearcoat' in sm) dm.clearcoat = sm.clearcoat;
+      if ('transmission' in dm && 'transmission' in sm) {
+        dm.transmission = sm.transmission;
+        dm.ior = sm.ior;
+        dm.thickness = sm.thickness;
+      }
+      if (dm.emissive && sm.emissive) {
+        dm.emissive.copy(sm.emissive);
+        dm.emissiveIntensity = sm.emissiveIntensity;
+      }
+      if (dm.map !== sm.map) { dm.map = sm.map; dm.needsUpdate = true; }
+      if (dm.bumpMap !== sm.bumpMap) { dm.bumpMap = sm.bumpMap; dm.bumpScale = sm.bumpScale; dm.needsUpdate = true; }
+      dm.transparent = !!sm.map || sm.opacity < 1.0 || (sm.transmission || 0) > 0;
       dm.wireframe = sm.wireframe;
     }
   });
@@ -4142,6 +4361,13 @@ if (loftApplyBtn) {
     const cloner = getActiveCloner();
     if (!cloner) return;
     cloner[keys[idx]] = Math.max(mins[idx], parseInt(inp.value) || mins[idx]);
+    const gx = cloner.gridX || 3, gy = cloner.gridY || 1, gz = cloner.gridZ || 3;
+    cloner.clonerCount = Math.max(0, gx * gy * gz - 1);
+    if (clonerCountInput) {
+      if (cloner.clonerCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(cloner.clonerCount);
+      clonerCountInput.value = cloner.clonerCount;
+    }
+    if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount;
     updateClonerLive(cloner);
   });
   inp.addEventListener('change', () => pushHistory());
@@ -4163,8 +4389,23 @@ if (clonerCountInput) {
   clonerCountInput.addEventListener('input', () => {
     const cloner = getActiveCloner();
     if (!cloner) return;
-    cloner.clonerCount = parseInt(clonerCountInput.value) || 3;
-    if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount;
+    const raw = parseInt(clonerCountInput.value, 10);
+    const val = isNaN(raw) ? 3 : Math.max(0, raw);
+    cloner.clonerCount = val;
+    if (clonerCountVal) clonerCountVal.textContent = val;
+    if (cloner.clonerMode === 'grid') {
+      let gx = cloner.gridX || 3, gy = cloner.gridY || 1, gz = cloner.gridZ || 3;
+      if (val > gx * gy * gz - 1) {
+        // Expande X y Z automáticamente si se sube la cantidad más allá del tamaño actual de la grilla
+        const perFloor = Math.ceil((val + 1) / gy);
+        gx = Math.max(gx, Math.ceil(Math.sqrt(perFloor)));
+        gz = Math.max(gz, Math.ceil(perFloor / gx));
+        cloner.gridX = gx;
+        cloner.gridZ = gz;
+        if (clonerGridXInput) clonerGridXInput.value = gx;
+        if (clonerGridZInput) clonerGridZInput.value = gz;
+      }
+    }
     updateClonerLive(cloner);
   });
   clonerCountInput.addEventListener('change', () => pushHistory());
@@ -5401,12 +5642,6 @@ function moveEntryTo(id, newParentId, referenceId, insertBefore) {
   rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
 }
 
-// --- Color del objeto seleccionado ---
-propsColor.addEventListener('input', () => {
-  if (selectedId != null) setColor(selectedId, propsColor.value);
-});
-propsColor.addEventListener('change', () => { pushHistory(); });
-
 // --- Luz (un solo slider, sin azimuth/elevación manual) ---
 lightRange.addEventListener('input', () => {
   const factor = parseFloat(lightRange.value) || 1;
@@ -5443,6 +5678,21 @@ function snapshotEntry(e) {
       metalness: e.mesh.material ? getFrontMaterial(e).metalness : null,
       opacity: e.mesh.material ? getFrontMaterial(e).opacity : null,
       wireframe: e.mesh.material ? !!getFrontMaterial(e).wireframe : null,
+      matPreset: e.matPreset || null,
+      matClearcoat: e.matClearcoat || 0,
+      matTransmission: e.matTransmission || 0,
+      matIor: e.matIor != null ? e.matIor : null,
+      matGlow: e.matGlow || 0,
+      matGlowColor: e.matGlowColor || null,
+      gradEnabled: !!e.gradEnabled,
+      gradA: e.gradA || null,
+      gradB: e.gradB || null,
+      gradAng: e.gradAng != null ? e.gradAng : null,
+      gradAmt: e.gradAmt != null ? e.gradAmt : null,
+      texLib: e.texLib || null,
+      texInk: e.texInk || null,
+      texTiles: e.texTiles != null ? e.texTiles : null,
+      texBump: e.texBump != null ? e.texBump : null,
       textureDataUrl: e.textureDataUrl || null,
       textureAspect: e.textureAspect || null,
       decalExtrusion: e.decalExtrusion || null,
@@ -5616,6 +5866,21 @@ function buildEntryFromSnapshot(s) {
     visible: s.visible, parentId: s.parentId != null ? s.parentId : null,
     sculpted, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
     textureDataUrl: s.textureDataUrl || null,
+    matPreset: s.matPreset || null,
+    matClearcoat: s.matClearcoat || 0,
+    matTransmission: s.matTransmission || 0,
+    matIor: s.matIor != null ? s.matIor : 1.5,
+    matGlow: s.matGlow || 0,
+    matGlowColor: s.matGlowColor || null,
+    gradEnabled: !!s.gradEnabled,
+    gradA: s.gradA || '#ff4fd8',
+    gradB: s.gradB || '#ffd34f',
+    gradAng: s.gradAng != null ? s.gradAng : 90,
+    gradAmt: s.gradAmt != null ? s.gradAmt : 1,
+    texLib: s.texLib || '',
+    texInk: s.texInk || '#281810',
+    texTiles: s.texTiles != null ? s.texTiles : 2,
+    texBump: s.texBump != null ? s.texBump : 0.35,
     textureAspect: s.textureAspect || null,
     decalExtrusion: s.decalExtrusion || null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
@@ -5694,7 +5959,10 @@ function buildEntryFromSnapshot(s) {
     loadTextureFromDataUrl(s.textureDataUrl).then(tex => {
       applyTextureToMaterial(getFrontMaterial(entry), tex);
       if (entry.decalExtrusion) applyDecalExtrusion(entry, entry.decalExtrusion);
+      syncEntryMaterialFX(entry, getFrontMaterial);
     }).catch(err => console.error('No se pudo restaurar una textura guardada:', err));
+  } else if (built.node.material) {
+    syncEntryMaterialFX(entry, getFrontMaterial);
   }
   return entry;
 }
@@ -5703,37 +5971,30 @@ function rebuildSceneFrom(snap) {
   transform.detach();
   sceneObjects.forEach(e => { scene.remove(e.mesh); disposeEntry(e); });
   sceneObjects.clear();
-  // El cache del Nulo compartido de Pelo y las marcas de seleccion multiple
-  // apuntan a ids que van a dejar de existir en un instante -- se resetean
-  // aca para que, despues de reconstruir, getOrCreateHairGroup() vuelva a
-  // buscar por `isHairGroup` en vez de arrastrar un id de la escena vieja.
   hairGroupId = null;
   multiSelectedIds.clear();
   let maxId = 0;
-  // Primera pasada: crear todo suelto (a nivel raiz) con su transform local
-  // ya cargado.
   snap.forEach(s => {
     const entry = buildEntryFromSnapshot(s);
     scene.add(entry.mesh);
     sceneObjects.set(s.id, entry);
     if (s.id > maxId) maxId = s.id;
   });
-  // Segunda pasada: aplicar quien esta adentro de que grupo -- usa .add()
-  // (no .attach()) porque el transform local ya es el correcto, guardado
-  // tal cual en el paso anterior.
   sceneObjects.forEach(e => {
     if (e.parentId != null && sceneObjects.has(e.parentId)) {
       sceneObjects.get(e.parentId).mesh.add(e.mesh);
     }
   });
   objIdCounter = maxId + 1;
-  selectedId = null;
-  propsPanel.classList.remove('show');
-  renderLayerList();
+  selectObject(null);
 }
 
 function restoreSnapshot(snap) {
+  const prevSelectedId = selectedId;
   rebuildSceneFrom(snap);
+  if (prevSelectedId != null && sceneObjects.has(prevSelectedId)) {
+    selectObject(prevSelectedId);
+  }
   updateHistoryButtons();
 }
 
@@ -5898,8 +6159,17 @@ function mirrorEntrySubtreeInPlace(rootId) {
 }
 
 function pushHistory() {
+  const nextSnap = snapshotScene();
+  if (historyIndex >= 0 && history[historyIndex]) {
+    try {
+      if (JSON.stringify(nextSnap) === JSON.stringify(history[historyIndex])) {
+        updateHistoryButtons();
+        return;
+      }
+    } catch (_) {}
+  }
   history = history.slice(0, historyIndex + 1);
-  history.push(snapshotScene());
+  history.push(nextSnap);
   if (history.length > 60) history.shift();
   historyIndex = history.length - 1;
   updateHistoryButtons();
@@ -9271,7 +9541,7 @@ if (arrayApplyBtn) {
       }
       const nullId = groupIds(createdIds, `🔁 Cuadrícula (${srcLabel})`, {
         clonerMode: 'grid',
-        clonerCount: count,
+        clonerCount: Math.max(0, gx * gy * gz - 1),
         clonerSourceId: selectedId,
         clonerChildIds: createdIds.filter(id => id !== selectedId),
         sepX: sx,
