@@ -969,6 +969,11 @@
           <button class="abtn" data-add="cone">🔺 Cono</button>
           <button class="abtn" data-add="plane">▭ Plano</button>
           <button class="abtn" data-add="torus">🍩 Toroide</button>
+          <button class="abtn" data-add="capsule">💊 Cápsula</button>
+          <button class="abtn" data-add="pipe">⭕ Tubo Hueco</button>
+          <button class="abtn" data-add="pyramid">📐 Pirámide</button>
+          <button class="abtn" data-add="disc">💿 Disco / Anillo</button>
+          <button class="abtn" data-add="platonic">💎 Platónico</button>
           <div class="dropdown-divider"></div>
           <button class="abtn" data-add="text">🔤 Texto 3D</button>
           <div class="dropdown-divider"></div>
@@ -1113,6 +1118,11 @@
       <button class="qa-item" data-qa-add="cone"><span class="qa-dot" style="background:#e8944a"></span>Cono</button>
       <button class="qa-item" data-qa-add="plane"><span class="qa-dot" style="background:#e8944a"></span>Plano</button>
       <button class="qa-item" data-qa-add="torus"><span class="qa-dot" style="background:#e8944a"></span>Toroide</button>
+      <button class="qa-item" data-qa-add="capsule"><span class="qa-dot" style="background:#e8944a"></span>Cápsula</button>
+      <button class="qa-item" data-qa-add="pipe"><span class="qa-dot" style="background:#e8944a"></span>Tubo Hueco</button>
+      <button class="qa-item" data-qa-add="pyramid"><span class="qa-dot" style="background:#e8944a"></span>Pirámide</button>
+      <button class="qa-item" data-qa-add="disc"><span class="qa-dot" style="background:#e8944a"></span>Disco / Anillo</button>
+      <button class="qa-item" data-qa-add="platonic"><span class="qa-dot" style="background:#e8944a"></span>Platónico</button>
       <div class="dropdown-divider"></div>
       <button class="qa-item" data-qa-add="text"><span class="qa-dot" style="background:#5cc8ff"></span>Texto 3D</button>
       <button class="qa-item" data-qa-add="light-point"><span class="qa-dot" style="background:#f5c542"></span>Luz Puntual</button>
@@ -1184,7 +1194,9 @@
 
       <div id="multiSelectToolbar">
         <span id="multiSelectCount">0 seleccionados</span>
-        <div style="display:flex; gap:6px; align-items:center;">
+        <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+          <button id="multiBoolSubBtn" style="display:none; background:#6d2d2d; color:#fff; border:none; border-radius:3px; padding:3px 7px; font-size:10.5px; font-weight:600; cursor:pointer;" title="Restar segundo objeto al primero (Booleano A - B)">Restar (Bool)</button>
+          <button id="multiLoftBtn" style="display:none; background:#255c4a; color:#fff; border:none; border-radius:3px; padding:3px 7px; font-size:10.5px; font-weight:600; cursor:pointer;" title="Crear superficie Loft entre las curvas seleccionadas">Loft</button>
           <button id="groupSelectedBtn">Agrupar</button>
           <button id="clearMultiSelectBtn">Cancelar</button>
         </div>
@@ -1272,6 +1284,15 @@
               </div>
             </div>
 
+            <!-- 1b. Parámetros de Primitiva (En vivo) -->
+            <div id="primParamsSection" class="prop-section-block prop-cat-object" style="display:none;">
+              <div class="prop-section-header">
+                <span id="primParamsTitle">Parámetros de Figura</span>
+                <span class="prop-section-caret">▼</span>
+              </div>
+              <div class="prop-group" id="primParamsBody"></div>
+            </div>
+
             <!-- 2. Parámetros de Modificador Simetría -->
             <div id="symPropsSection" class="prop-section-block prop-cat-modifiers" style="display:none;">
               <div class="prop-section-header">
@@ -1308,6 +1329,7 @@
                     <option value="linear">Lineal</option>
                     <option value="circular">Circular</option>
                     <option value="grid">Cuadrícula 3D</option>
+                    <option value="spline">Sobre una Curva</option>
                   </select>
                 </div>
                 <div class="prop-row">
@@ -1355,8 +1377,18 @@
                     <option value="z">Z</option>
                   </select>
                 </div>
+                <div class="prop-row" id="clonerSplineRow" style="display:none;">
+                  <label>Curva de recorrido</label>
+                  <select id="clonerSplineSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                    <option value="">Elegir curva...</option>
+                  </select>
+                  <label style="margin-top:6px;"><input id="clonerSplineAlignCheck" type="checkbox" checked> Orientar copias según la curva</label>
+                </div>
                 <div class="cloner-effector-block">
-                  <div class="cloner-effector-title">Efector Aleatorio / Progresivo</div>
+                  <div class="cloner-effector-title" style="display:flex; justify-content:space-between; align-items:center;">
+                    <span>Efector Aleatorio / Progresivo</span>
+                    <button id="clonerReseedBtn" class="context-btn" style="padding:1px 6px; min-height:20px; font-size:10px;" title="Generar otra combinación aleatoria">🎲 Variar</button>
+                  </div>
                   <div class="prop-row">
                     <label>Posición Aleatoria: <span id="clonerRandomPosVal">0</span> mm</label>
                     <input id="clonerRandomPosInput" type="range" min="0" max="150" step="1" value="0">
@@ -1502,6 +1534,33 @@
               <div class="prop-group">
                 <button id="cloneSymBtn" class="context-btn btn-mirror" style="justify-content:center;">+ Modificador Simetría</button>
                 <button id="arrayCloneBtn" class="context-btn" style="justify-content:center; background:#1f3224; border-color:#34603d; color:#8ee8a4;">+ Modificador Clonador</button>
+                <button id="subdivApplyBtn" class="context-btn" style="display:none; justify-content:center; background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Suaviza y subdivide la malla (Subdivision Surface)">✨ Subdividir / Suavizar (Subsurf)</button>
+
+                <div id="boolPropsSection" style="display:none; border-top:1px dashed #3e3e3e; padding-top:8px; margin-top:2px;">
+                  <div class="prop-row">
+                    <label style="color:#f5a623;">Operación Booleana (CSG con objeto B)</label>
+                    <select id="boolTargetSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                      <option value="">Elegir segundo objeto...</option>
+                    </select>
+                  </div>
+                  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px; margin-top:6px;">
+                    <button id="boolUnionBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px;" title="Unir A + B">Unión</button>
+                    <button id="boolSubBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px; background:#3d2424; border-color:#6d3535; color:#ff9d9d;" title="Restar B de A (agujerear)">Restar</button>
+                    <button id="boolIntBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px;" title="Conservar solo intersección">Intersec.</button>
+                  </div>
+                  <label class="context-slider" style="margin-top:6px;"><input id="boolHideCutterCheck" type="checkbox" checked> Ocultar objeto B al aplicar</label>
+                </div>
+
+                <div id="loftPropsRow" style="display:none; border-top:1px dashed #3e3e3e; padding-top:8px; margin-top:2px;">
+                  <div class="prop-row">
+                    <label style="color:#6cd48c;">Loft (puente entre curvas)</label>
+                    <select id="loftTargetSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                      <option value="">Elegir otra curva...</option>
+                    </select>
+                  </div>
+                  <button id="loftApplyBtn" class="context-btn" style="margin-top:6px; width:100%; justify-content:center; background:#1e332c; border-color:#2d6150; color:#85e8c8;">Aplicar Loft entre Curvas</button>
+                </div>
+
                 <button id="latheApplyBtn" class="context-btn" style="display:none; justify-content:center; background:#312134; border-color:#613669; color:#e4a1f0;">Aplicar Revolución 360°</button>
                 <div id="latheSegmentsRow" style="display:none;">
                   <label class="context-slider" style="display:flex; justify-content:space-between;">Segmentos <span id="latheSegmentsVal">32</span></label>
@@ -1659,6 +1718,7 @@
           <option value="linear">Lineal (fila)</option>
           <option value="circular">Circular (corona)</option>
           <option value="grid">Cuadrícula (3D)</option>
+          <option value="spline">Sobre una Curva</option>
         </select>
       </div>
 
@@ -1717,6 +1777,16 @@
               <option value="z">Z</option>
             </select>
           </div>
+        </div>
+      </div>
+
+      <div id="arraySplineOpts" style="display:none; flex-direction:column; gap:10px;">
+        <div class="modal-field">
+          <label>Curva destino</label>
+          <select id="arraySplineTarget"></select>
+        </div>
+        <div class="modal-field">
+          <label><input id="arraySplineAlign" type="checkbox" checked style="width:auto;"> Orientar copias según la curva</label>
         </div>
       </div>
 

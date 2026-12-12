@@ -11,6 +11,7 @@ import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
+import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -272,8 +273,12 @@ let rowDrag = null;
 
 const KIND_LABEL = {
   cube: '🧊 Cubo', sphere: '⚪ Esfera', cylinder: '🥫 Cilindro',
-  cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide', null: '🗂️ Grupo (Nulo)',
-  hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo', extrude: '📐 Extrusión', text: '🔤 Texto 3D',
+  cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide',
+  capsule: '💊 Cápsula', pipe: '⭕ Tubo Hueco', pyramid: '📐 Pirámide',
+  disc: '💿 Disco', platonic: '💎 Platónico', null: '🗂️ Grupo (Nulo)',
+  hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo',
+  extrude: '📐 Extrusión', text: '🔤 Texto 3D',
+  boolean: '✂️ Booleano', subdiv: '✨ Subdividido', loft: '⛵ Loft',
   'light-point': '💡 Luz Puntual', 'light-spot': '🔦 Luz Foco', decal: '🏷️ Calcomanía'
 };
 
@@ -314,7 +319,7 @@ const LIGHT_INTENSITY_SCALE = 50;
 // tipos ('lathe' y 'tube', ambos generados a partir de una curva). Funcion
 // centralizada para no repetir la lista en cada lugar.
 function isCustomGeomKind(kind) {
-  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'text';
+  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft';
 }
 
 // "let" (no "const"): los deslizadores de grosor en la barra de contexto
@@ -534,20 +539,145 @@ function geometryFromSerialized(data) {
   return geo;
 }
 
-function geometryFor(kind) {
-  switch (kind) {
-    case 'sphere': return new THREE.SphereGeometry(42, 48, 36);
-    case 'cylinder': return new THREE.CylinderGeometry(36, 36, 78, 32, 16);
-    case 'cone': return new THREE.ConeGeometry(42, 78, 32, 16);
-    case 'plane': return new THREE.PlaneGeometry(90, 90, 24, 24);
-    case 'torus': return new THREE.TorusGeometry(42, 15, 24, 64);
-    // Un plano simple (sin subdivisiones -- no hace falta esculpirlo) que
-    // nace precargado con una imagen PNG (ver addDecalWithFile): sirve para
-    // "pegar" un logo u otra imagen con fondo transparente sobre la escena.
-    case 'decal': return new THREE.PlaneGeometry(100, 100, 1, 1);
-    case 'cube':
-    default: return new THREE.BoxGeometry(66, 66, 66, 12, 12, 12);
+const PRIM_SPECS = {
+  cube: {
+    defaults: { segX: 12, segY: 12, segZ: 12 },
+    build: (p) => new THREE.BoxGeometry(66, 66, 66, p.segX, p.segY, p.segZ),
+    fields: [
+      { key: 'segX', label: 'Segmentos X', min: 1, max: 32, step: 1 },
+      { key: 'segY', label: 'Segmentos Y', min: 1, max: 32, step: 1 },
+      { key: 'segZ', label: 'Segmentos Z', min: 1, max: 32, step: 1 }
+    ]
+  },
+  sphere: {
+    defaults: { radius: 42, widthSegs: 48, heightSegs: 36 },
+    build: (p) => new THREE.SphereGeometry(p.radius, p.widthSegs, p.heightSegs),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 4, max: 200, step: 1 },
+      { key: 'widthSegs', label: 'Seg. Ancho', min: 6, max: 64, step: 1 },
+      { key: 'heightSegs', label: 'Seg. Alto', min: 4, max: 48, step: 1 }
+    ]
+  },
+  cylinder: {
+    defaults: { radiusTop: 36, radiusBottom: 36, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    build: (p) => new THREE.CylinderGeometry(p.radiusTop, p.radiusBottom, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
+    fields: [
+      { key: 'radiusTop', label: 'Radio Sup. (mm)', min: 0, max: 200, step: 1 },
+      { key: 'radiusBottom', label: 'Radio Inf. (mm)', min: 0, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'openEnded', label: 'Hueco (sin tapas)', type: 'checkbox' }
+    ]
+  },
+  cone: {
+    defaults: { radius: 42, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    build: (p) => new THREE.ConeGeometry(p.radius, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 2, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'openEnded', label: 'Sin base', type: 'checkbox' }
+    ]
+  },
+  torus: {
+    defaults: { radius: 42, tube: 15, radialSegs: 24, tubularSegs: 64 },
+    build: (p) => new THREE.TorusGeometry(p.radius, p.tube, p.radialSegs, p.tubularSegs),
+    fields: [
+      { key: 'radius', label: 'Radio Mayor (mm)', min: 6, max: 200, step: 1 },
+      { key: 'tube', label: 'Grosor Aro (mm)', min: 1, max: 80, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Sección', min: 4, max: 48, step: 1 },
+      { key: 'tubularSegs', label: 'Seg. Aro', min: 8, max: 96, step: 1 }
+    ]
+  },
+  plane: {
+    defaults: { segW: 24, segH: 24 },
+    build: (p) => new THREE.PlaneGeometry(90, 90, p.segW, p.segH),
+    fields: [
+      { key: 'segW', label: 'Subdiv. X', min: 1, max: 64, step: 1 },
+      { key: 'segH', label: 'Subdiv. Y', min: 1, max: 64, step: 1 }
+    ]
+  },
+  capsule: {
+    defaults: { radius: 22, length: 44, capSegs: 8, radialSegs: 24 },
+    build: (p) => new THREE.CapsuleGeometry(p.radius, p.length, p.capSegs, p.radialSegs),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 2, max: 150, step: 1 },
+      { key: 'length', label: 'Largo Cuerpo (mm)', min: 0, max: 250, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 6, max: 48, step: 1 }
+    ]
+  },
+  pipe: {
+    defaults: { outerRadius: 42, innerRadius: 24, height: 70, radialSegs: 32 },
+    build: (p) => buildPipeGeometry(p.outerRadius, p.innerRadius, p.height, p.radialSegs),
+    fields: [
+      { key: 'outerRadius', label: 'Radio Exterior (mm)', min: 4, max: 200, step: 1 },
+      { key: 'innerRadius', label: 'Radio Interior (mm)', min: 1, max: 190, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 }
+    ]
+  },
+  pyramid: {
+    defaults: { radius: 44, height: 78, sides: 4 },
+    build: (p) => {
+      const s = Math.max(3, Math.round(p.sides));
+      const g = new THREE.ConeGeometry(p.radius, p.height, s, 1);
+      if (s === 4) g.rotateY(Math.PI / 4);
+      return g;
+    },
+    fields: [
+      { key: 'radius', label: 'Radio Base (mm)', min: 4, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'sides', label: 'Lados', min: 3, max: 12, step: 1 }
+    ]
+  },
+  disc: {
+    defaults: { outerRadius: 45, innerRadius: 0, segs: 32 },
+    build: (p) => {
+      const segs = Math.max(3, Math.round(p.segs));
+      const g = p.innerRadius > 0
+        ? new THREE.RingGeometry(Math.min(p.innerRadius, p.outerRadius - 1), p.outerRadius, segs)
+        : new THREE.CircleGeometry(p.outerRadius, segs);
+      g.rotateX(-Math.PI / 2);
+      return g;
+    },
+    fields: [
+      { key: 'outerRadius', label: 'Radio Ext. (mm)', min: 4, max: 250, step: 1 },
+      { key: 'innerRadius', label: 'Hueco Int. (0=lleno)', min: 0, max: 200, step: 1 },
+      { key: 'segs', label: 'Segmentos', min: 3, max: 64, step: 1 }
+    ]
+  },
+  platonic: {
+    defaults: { shape: 'icosa', radius: 42, detail: 0 },
+    build: (p) => {
+      const d = Math.max(0, Math.min(3, Math.round(p.detail)));
+      if (p.shape === 'tetra') return new THREE.TetrahedronGeometry(p.radius, d);
+      if (p.shape === 'octa') return new THREE.OctahedronGeometry(p.radius, d);
+      if (p.shape === 'dodeca') return new THREE.DodecahedronGeometry(p.radius, d);
+      return new THREE.IcosahedronGeometry(p.radius, d);
+    },
+    fields: [
+      { key: 'shape', label: 'Poliedro', type: 'select', options: [
+        { value: 'tetra', label: 'Tetraedro (4 caras)' },
+        { value: 'octa', label: 'Octaedro (8 caras)' },
+        { value: 'dodeca', label: 'Dodecaedro (12 caras)' },
+        { value: 'icosa', label: 'Icosaedro (20 caras)' }
+      ]},
+      { key: 'radius', label: 'Radio (mm)', min: 4, max: 200, step: 1 },
+      { key: 'detail', label: 'Subdivisión', min: 0, max: 3, step: 1 }
+    ]
   }
+};
+
+function resolvePrimParams(kind, primParams) {
+  const spec = PRIM_SPECS[kind];
+  if (!spec) return null;
+  return { ...spec.defaults, ...(primParams || {}) };
+}
+
+function geometryFor(kind, primParams) {
+  if (kind === 'decal') return new THREE.PlaneGeometry(100, 100, 1, 1);
+  const spec = PRIM_SPECS[kind] || PRIM_SPECS.cube;
+  return spec.build(resolvePrimParams(kind in PRIM_SPECS ? kind : 'cube', primParams));
 }
 
 // Crea el Object3D (o Mesh) de una figura, mas el objeto que de verdad se
@@ -659,16 +789,15 @@ function buildObject(kind, colorHex, extra) {
     return { node: mesh, pickMesh: mesh };
   }
 
-  const geo = geometryFor(kind);
+  const primParams = extra && extra.primParams ? { ...extra.primParams } : undefined;
+  const geo = geometryFor(kind, primParams);
+  const openSurface = kind === 'plane' || kind === 'decal' || kind === 'disc' || !!(primParams && primParams.openEnded);
   const mat = new THREE.MeshStandardMaterial({
     color: colorHex != null ? colorHex : DEFAULT_COLOR,
     roughness, metalness, opacity,
     transparent: opacity < 1,
     wireframe,
-    // Una Calcomania es, para efectos de material, igual a un Plano -- se
-    // ve por ambos lados (de otro modo desaparecería si se la mira desde
-    // "atrás" al rotarla).
-    side: (kind === 'plane' || kind === 'decal') ? THREE.DoubleSide : THREE.FrontSide
+    side: openSurface ? THREE.DoubleSide : THREE.FrontSide
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = true;
@@ -690,13 +819,14 @@ function nextPlacement() {
 function addPrimitive(kind) {
   if (kind === 'text') { addTextPrimitive(); return; }
   if (kind === 'light-point' || kind === 'light-spot') { addLight(kind); return; }
-  const built = buildObject(kind);
+  const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
+  const built = buildObject(kind, undefined, { primParams });
   const pos = nextPlacement();
   built.node.position.set(pos.x, pos.y, pos.z);
   scene.add(built.node);
   const id = objIdCounter++;
   built.pickMesh.userData.ownerId = id;
-  sceneObjects.set(id, { id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false });
+  sceneObjects.set(id, { id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, primParams });
   renderLayerList();
   selectObject(id);
   pushHistory();
@@ -1773,6 +1903,210 @@ transform.addEventListener('objectChange', () => {
 // gizmo clasico mostrar (o ninguno) segun el modo actual; se usa en vez de
 // repetir "transform.attach(...)" suelto en cada lugar que puede cambiar
 // la seleccion o el modo.
+const primParamsSection = document.getElementById('primParamsSection');
+const primParamsTitle = document.getElementById('primParamsTitle');
+const primParamsBody = document.getElementById('primParamsBody');
+const subdivApplyBtn = document.getElementById('subdivApplyBtn');
+const boolPropsSection = document.getElementById('boolPropsSection');
+const boolTargetSelect = document.getElementById('boolTargetSelect');
+const boolUnionBtn = document.getElementById('boolUnionBtn');
+const boolSubBtn = document.getElementById('boolSubBtn');
+const boolIntBtn = document.getElementById('boolIntBtn');
+const boolHideCutterCheck = document.getElementById('boolHideCutterCheck');
+const loftPropsRow = document.getElementById('loftPropsRow');
+const loftTargetSelect = document.getElementById('loftTargetSelect');
+const loftApplyBtn = document.getElementById('loftApplyBtn');
+
+function rebuildPrimitiveGeometry(entry) {
+  if (!entry || !PRIM_SPECS[entry.kind] || entry.sculpted) return;
+  const params = resolvePrimParams(entry.kind, entry.primParams);
+  entry.primParams = params;
+  const nextGeo = geometryFor(entry.kind, params);
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = nextGeo;
+  if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
+    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!params.openEnded;
+    entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
+  }
+  updateTransformInputs();
+  updateHandles(entry.id);
+}
+
+function renderPrimParamsSection(entry) {
+  if (!primParamsSection || !primParamsBody) return;
+  const spec = PRIM_SPECS[entry.kind];
+  if (!spec) {
+    primParamsSection.style.display = 'none';
+    primParamsBody.innerHTML = '';
+    return;
+  }
+  primParamsSection.style.display = 'flex';
+  if (primParamsTitle) primParamsTitle.textContent = 'Parámetros · ' + getOutlinerDisplayName(entry);
+  primParamsBody.innerHTML = '';
+
+  if (entry.sculpted) {
+    const note = document.createElement('div');
+    note.style.cssText = 'font-size:11px; color:#9e9e9e; line-height:1.35;';
+    note.textContent = 'Esta figura fue esculpida o modificada a mano; sus parámetros de primitiva están bloqueados para no perder los cambios.';
+    primParamsBody.appendChild(note);
+    return;
+  }
+
+  const params = resolvePrimParams(entry.kind, entry.primParams);
+  entry.primParams = params;
+
+  spec.fields.forEach(f => {
+    if (f.type === 'checkbox') {
+      const row = document.createElement('div');
+      row.className = 'prop-row-inline';
+      const lbl = document.createElement('label');
+      lbl.textContent = f.label;
+      const inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.checked = !!params[f.key];
+      inp.addEventListener('change', () => {
+        entry.primParams[f.key] = inp.checked;
+        rebuildPrimitiveGeometry(entry);
+        pushHistory();
+      });
+      row.appendChild(lbl);
+      row.appendChild(inp);
+      primParamsBody.appendChild(row);
+    } else if (f.type === 'select') {
+      const row = document.createElement('div');
+      row.className = 'prop-row';
+      const lbl = document.createElement('label');
+      lbl.textContent = f.label;
+      const sel = document.createElement('select');
+      sel.className = 'axis-input';
+      sel.style.cssText = 'background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;';
+      f.options.forEach(opt => {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sel.appendChild(o);
+      });
+      sel.value = params[f.key];
+      sel.addEventListener('change', () => {
+        entry.primParams[f.key] = sel.value;
+        rebuildPrimitiveGeometry(entry);
+        pushHistory();
+      });
+      row.appendChild(lbl);
+      row.appendChild(sel);
+      primParamsBody.appendChild(row);
+    } else {
+      const row = document.createElement('div');
+      row.className = 'prop-row';
+      const lbl = document.createElement('label');
+      const valSpan = document.createElement('span');
+      valSpan.textContent = String(params[f.key]);
+      lbl.textContent = f.label + ': ';
+      lbl.appendChild(valSpan);
+      const inp = document.createElement('input');
+      inp.type = 'range';
+      inp.min = String(f.min);
+      inp.max = String(f.max);
+      inp.step = String(f.step);
+      inp.value = String(params[f.key]);
+      inp.addEventListener('input', () => {
+        const v = parseFloat(inp.value);
+        entry.primParams[f.key] = v;
+        valSpan.textContent = String(v);
+        rebuildPrimitiveGeometry(entry);
+      });
+      inp.addEventListener('change', () => pushHistory());
+      row.appendChild(lbl);
+      row.appendChild(inp);
+      primParamsBody.appendChild(row);
+    }
+  });
+}
+
+function isSolidBooleanCandidate(entry) {
+  return !!(entry && entry.mesh && entry.mesh.geometry && entry.kind !== 'null' && !isLightKind(entry.kind) && entry.kind !== 'spline' && entry.kind !== 'hair');
+}
+
+function applyBooleanOp(entryA, entryB, op, hideCutter = true) {
+  if (!isSolidBooleanCandidate(entryA) || !isSolidBooleanCandidate(entryB) || entryA.id === entryB.id) {
+    showToast('Elegí dos figuras sólidas distintas para aplicar el Booleano.', 'error');
+    return false;
+  }
+  const resultGeo = performBooleanCSG(entryA.mesh, entryB.mesh, op);
+  if (!resultGeo || !resultGeo.attributes.position || resultGeo.attributes.position.count < 3) {
+    showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
+    return false;
+  }
+  entryA.mesh.geometry.dispose();
+  entryA.mesh.geometry = resultGeo;
+  entryA.kind = 'boolean';
+  entryA.sculpted = false;
+  entryA.primParams = undefined;
+  if (entryA.mesh.material && !Array.isArray(entryA.mesh.material)) {
+    entryA.mesh.material.side = THREE.FrontSide;
+  }
+  if (hideCutter) {
+    entryB.visible = false;
+    entryB.mesh.visible = false;
+  }
+  renderLayerList();
+  selectObject(entryA.id);
+  pushHistory();
+  const labels = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección' };
+  showToast(`Booleano (${labels[op] || op}) aplicado correctamente.`, 'success');
+  return true;
+}
+
+function applySubdivisionSurface(entry) {
+  if (!isSolidBooleanCandidate(entry)) return false;
+  const subGeo = subdivideSurfaceGeometry(entry.mesh.geometry);
+  if (!subGeo) {
+    showToast('No se pudo subdividir (la malla ya tiene demasiados polígonos).', 'info');
+    return false;
+  }
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = subGeo;
+  entry.kind = 'subdiv';
+  entry.sculpted = false;
+  entry.primParams = undefined;
+  renderLayerList();
+  selectObject(entry.id);
+  pushHistory();
+  showToast('Subdivisión suave (Subdivision Surface) aplicada.', 'success');
+  return true;
+}
+
+function applyLoftFromEntries(splineEntries) {
+  const valid = (splineEntries || []).filter(e => e && e.kind === 'spline' && e.splinePoints && e.splinePoints.length >= 2);
+  if (valid.length < 2) {
+    showToast('Hacen falta al menos 2 Curvas para crear un Loft.', 'error');
+    return null;
+  }
+  const worldProfiles = valid.map(e => {
+    e.mesh.updateMatrixWorld(true);
+    return e.splinePoints.map(p => p.clone().applyMatrix4(e.mesh.matrixWorld));
+  });
+  const closedProf = valid.every(e => !!e.closed);
+  const loftGeo = buildLoftGeometry(worldProfiles, closedProf, 32);
+  if (!loftGeo) return null;
+
+  const built = buildObject('loft', DEFAULT_COLOR, { geometryData: serializeGeometry(loftGeo) });
+  loftGeo.dispose();
+  built.node.material.side = THREE.DoubleSide;
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'loft', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: null, sculpted: false, name: '⛵ Loft', collapsed: false
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+  showToast('Superficie Loft creada entre las curvas.', 'success');
+  return id;
+}
+
 function syncTransformGizmo(entry) {
   // En modo Curva el gizmo clasico (flechas de mover) no tiene sentido --
   // ahi se arrastran las bolitas de los puntos, no el objeto entero -- y
@@ -1796,6 +2130,7 @@ function selectObject(id) {
 
     // Update Transform & Dimensions
     updateTransformInputs();
+    renderPrimParamsSection(entry);
 
     // Material properties
     if (entry.mesh.material) {
@@ -1885,6 +2220,9 @@ function selectObject(id) {
         const clonerLinearRow = document.getElementById('clonerLinearRow');
         const clonerCircularRow = document.getElementById('clonerCircularRow');
         const clonerGridRow = document.getElementById('clonerGridRow');
+        const clonerSplineRow = document.getElementById('clonerSplineRow');
+        const clonerSplineSelect = document.getElementById('clonerSplineSelect');
+        const clonerSplineAlignCheck = document.getElementById('clonerSplineAlignCheck');
         const clonerGridXInput = document.getElementById('clonerGridXInput');
         const clonerGridYInput = document.getElementById('clonerGridYInput');
         const clonerGridZInput = document.getElementById('clonerGridZInput');
@@ -1954,10 +2292,61 @@ function selectObject(id) {
         if (clonerScaleInvertLabel) clonerScaleInvertLabel.style.display = clonerEntry.scaleProgressive ? 'flex' : 'none';
         if (clonerScaleLabelText) clonerScaleLabelText.textContent = clonerEntry.scaleProgressive ? 'Rango de Escala (Progresivo)' : 'Escala Aleatoria';
 
+        if (clonerSplineSelect) {
+          clonerSplineSelect.innerHTML = '<option value="">Elegir curva...</option>';
+          sceneObjects.forEach(cand => {
+            if (!cand.splinePoints || cand.splinePoints.length < 2) return;
+            const opt = document.createElement('option');
+            opt.value = String(cand.id);
+            opt.textContent = getOutlinerDisplayName(cand);
+            clonerSplineSelect.appendChild(opt);
+          });
+          clonerSplineSelect.value = clonerEntry.clonerSplineId != null ? String(clonerEntry.clonerSplineId) : '';
+        }
+        if (clonerSplineAlignCheck) clonerSplineAlignCheck.checked = clonerEntry.clonerSplineAlign !== false;
+
         const modeNow = clonerEntry.clonerMode || 'linear';
         if (clonerLinearRow) clonerLinearRow.style.display = modeNow === 'linear' ? 'flex' : 'none';
         if (clonerCircularRow) clonerCircularRow.style.display = modeNow === 'circular' ? 'flex' : 'none';
         if (clonerGridRow) clonerGridRow.style.display = modeNow === 'grid' ? 'flex' : 'none';
+        if (clonerSplineRow) clonerSplineRow.style.display = modeNow === 'spline' ? 'flex' : 'none';
+      }
+    }
+
+    // Subdivision Surface, Booleano CSG y Loft
+    if (subdivApplyBtn) {
+      subdivApplyBtn.style.display = isSolidBooleanCandidate(entry) ? 'flex' : 'none';
+    }
+    if (boolPropsSection) {
+      const canBool = isSolidBooleanCandidate(entry);
+      boolPropsSection.style.display = canBool ? 'block' : 'none';
+      if (canBool && boolTargetSelect) {
+        const prev = boolTargetSelect.value;
+        boolTargetSelect.innerHTML = '<option value="">Elegir segundo objeto...</option>';
+        sceneObjects.forEach(cand => {
+          if (cand.id === entry.id || !cand.visible || !isSolidBooleanCandidate(cand)) return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          boolTargetSelect.appendChild(opt);
+        });
+        if (prev && Array.from(boolTargetSelect.options).some(o => o.value === prev)) boolTargetSelect.value = prev;
+      }
+    }
+    if (loftPropsRow) {
+      const isSpline = entry.kind === 'spline';
+      loftPropsRow.style.display = isSpline ? 'block' : 'none';
+      if (isSpline && loftTargetSelect) {
+        const prev = loftTargetSelect.value;
+        loftTargetSelect.innerHTML = '<option value="">Elegir otra curva...</option>';
+        sceneObjects.forEach(cand => {
+          if (cand.id === entry.id || cand.kind !== 'spline') return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          loftTargetSelect.appendChild(opt);
+        });
+        if (prev && Array.from(loftTargetSelect.options).some(o => o.value === prev)) loftTargetSelect.value = prev;
       }
     }
 
@@ -3491,6 +3880,54 @@ function updateClonerLive(clonerEntry) {
         }
       }
     }
+  } else if (mode === 'spline') {
+    const targetSpline = clonerEntry.clonerSplineId != null ? sceneObjects.get(clonerEntry.clonerSplineId) : null;
+    if (targetSpline && targetSpline.splinePoints && targetSpline.splinePoints.length >= 2) {
+      targetSpline.mesh.updateMatrixWorld(true);
+      const worldPts = targetSpline.splinePoints.map(p => p.clone().applyMatrix4(targetSpline.mesh.matrixWorld));
+      const curve = new THREE.CatmullRomCurve3(worldPts, !!targetSpline.closed);
+      const total = count + 1;
+      const align = clonerEntry.clonerSplineAlign !== false;
+      const upRef = new THREE.Vector3(0, 1, 0);
+      const slot0 = curve.getPointAt(0);
+      src.mesh.position.copy(clonerEntry.mesh.worldToLocal(slot0.clone()));
+      if (align) {
+        const tan0 = curve.getTangentAt(0).normalize();
+        const q0 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan0);
+        src.mesh.quaternion.copy(q0);
+      }
+      for (let i = 1; i < total; i++) {
+        const t = targetSpline.closed ? i / total : i / (total - 1);
+        const pos = curve.getPointAt(Math.min(1, Math.max(0, t)));
+        if (rndPosAmt) {
+          pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+          pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+          pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+        }
+        const newId = cloneEntryAt(src, pos);
+        const e = sceneObjects.get(newId);
+        if (e) {
+          if (align) {
+            const tan = curve.getTangentAt(Math.min(1, Math.max(0, t))).normalize();
+            if (Math.abs(tan.dot(upRef)) < 0.999) {
+              e.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan);
+            }
+          }
+          e.clonerCloneIndex = rndIdx;
+          e.clonerCloneTotal = count;
+          if (rndRotAmt) {
+            e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+            e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+            e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+          }
+          if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+          clonerEntry.mesh.attach(e.mesh);
+          e.parentId = clonerEntry.id;
+          clonerEntry.clonerChildIds.push(newId);
+          rndIdx++;
+        }
+      }
+    }
   }
 
   renderLayerList();
@@ -3608,13 +4045,11 @@ if (clonerModeSelect) {
     const clonerLinearRow = document.getElementById('clonerLinearRow');
     const clonerCircularRow = document.getElementById('clonerCircularRow');
     const clonerGridRow = document.getElementById('clonerGridRow');
+    const clonerSplineRow = document.getElementById('clonerSplineRow');
     if (clonerLinearRow) clonerLinearRow.style.display = cloner.clonerMode === 'linear' ? 'flex' : 'none';
     if (clonerCircularRow) clonerCircularRow.style.display = cloner.clonerMode === 'circular' ? 'flex' : 'none';
     if (clonerGridRow) clonerGridRow.style.display = cloner.clonerMode === 'grid' ? 'flex' : 'none';
-    // Al pasar a Cuadricula desde otro modo, refresca los campos propios de
-    // grilla con lo que ya tenga guardado el cloner (o el default de
-    // siempre) -- si no se refrescan aca, quedaban mostrando lo que hubiera
-    // en el HTML desde la ultima vez que se abrio este panel.
+    if (clonerSplineRow) clonerSplineRow.style.display = cloner.clonerMode === 'spline' ? 'flex' : 'none';
     if (cloner.clonerMode === 'grid') {
       if (clonerGridXInput) clonerGridXInput.value = cloner.gridX != null ? cloner.gridX : 3;
       if (clonerGridYInput) clonerGridYInput.value = cloner.gridY != null ? cloner.gridY : 1;
@@ -3623,8 +4058,76 @@ if (clonerModeSelect) {
       if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.sepY != null ? cloner.sepY : 80;
       if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.sepZ != null ? cloner.sepZ : 80;
     }
+    if (cloner.clonerMode === 'spline' && cloner.clonerSplineId == null) {
+      const firstCurve = Array.from(sceneObjects.values()).find(c => c.splinePoints && c.splinePoints.length >= 2);
+      if (firstCurve) cloner.clonerSplineId = firstCurve.id;
+      const sel = document.getElementById('clonerSplineSelect');
+      if (sel && firstCurve) sel.value = String(firstCurve.id);
+    }
     updateClonerLive(cloner);
     pushHistory();
+  });
+}
+
+const clonerSplineSelectEl = document.getElementById('clonerSplineSelect');
+const clonerSplineAlignEl = document.getElementById('clonerSplineAlignCheck');
+const clonerReseedBtn = document.getElementById('clonerReseedBtn');
+if (clonerSplineSelectEl) {
+  clonerSplineSelectEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerSplineId = clonerSplineSelectEl.value ? parseInt(clonerSplineSelectEl.value, 10) : null;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerSplineAlignEl) {
+  clonerSplineAlignEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerSplineAlign = clonerSplineAlignEl.checked;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerReseedBtn) {
+  clonerReseedBtn.addEventListener('click', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.randomSeed = Math.floor(Math.random() * 1e9);
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+if (subdivApplyBtn) {
+  subdivApplyBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    applySubdivisionSurface(sceneObjects.get(selectedId));
+  });
+}
+[
+  [boolUnionBtn, 'union'],
+  [boolSubBtn, 'subtract'],
+  [boolIntBtn, 'intersect']
+].forEach(([btn, op]) => {
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entryA = sceneObjects.get(selectedId);
+    const targetId = boolTargetSelect && boolTargetSelect.value ? parseInt(boolTargetSelect.value, 10) : null;
+    const entryB = targetId != null ? sceneObjects.get(targetId) : null;
+    const hide = boolHideCutterCheck ? boolHideCutterCheck.checked : true;
+    applyBooleanOp(entryA, entryB, op, hide);
+  });
+});
+if (loftApplyBtn) {
+  loftApplyBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entryA = sceneObjects.get(selectedId);
+    const targetId = loftTargetSelect && loftTargetSelect.value ? parseInt(loftTargetSelect.value, 10) : null;
+    const entryB = targetId != null ? sceneObjects.get(targetId) : null;
+    applyLoftFromEntries([entryA, entryB]);
   });
 }
 
@@ -4193,10 +4696,12 @@ let inlineRenameId = null;
 
 const OUTLINER_CLEAN_NAMES = {
   cube: 'Cubo', sphere: 'Esfera', cylinder: 'Cilindro', cone: 'Cono',
-  plane: 'Plano', torus: 'Toroide', null: 'Grupo (Nulo)', hair: 'Pelo',
-  spline: 'Curva', lathe: 'Revolución', tube: 'Tubo', extrude: 'Extrusión',
-  text: 'Texto 3D', 'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco',
-  decal: 'Calcomanía'
+  plane: 'Plano', torus: 'Toroide', capsule: 'Cápsula', pipe: 'Tubo Hueco',
+  pyramid: 'Pirámide', disc: 'Disco', platonic: 'Platónico',
+  null: 'Grupo (Nulo)', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
+  tube: 'Tubo', extrude: 'Extrusión', text: 'Texto 3D',
+  boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft',
+  'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', decal: 'Calcomanía'
 };
 
 function getOutlinerDisplayName(entry) {
@@ -4208,9 +4713,13 @@ function getOutlinerTypeMeta(entry) {
   switch (entry.kind) {
     case 'null':        return { icon: 'i-type-null', cls: 'icon-null' };
     case 'sphere':      return { icon: 'i-type-sphere', cls: 'icon-mesh' };
-    case 'cylinder':    return { icon: 'i-type-cylinder', cls: 'icon-mesh' };
-    case 'cone':        return { icon: 'i-type-cone', cls: 'icon-mesh' };
-    case 'plane':       return { icon: 'i-type-plane', cls: 'icon-mesh' };
+    case 'cylinder':
+    case 'capsule':
+    case 'pipe':        return { icon: 'i-type-cylinder', cls: 'icon-mesh' };
+    case 'cone':
+    case 'pyramid':     return { icon: 'i-type-cone', cls: 'icon-mesh' };
+    case 'plane':
+    case 'disc':        return { icon: 'i-type-plane', cls: 'icon-mesh' };
     case 'torus':       return { icon: 'i-type-torus', cls: 'icon-mesh' };
     case 'spline':      return { icon: 'i-type-spline', cls: 'icon-spline' };
     case 'text':        return { icon: 'i-type-text', cls: 'icon-text' };
@@ -4679,11 +5188,39 @@ function renderLayerList() {
   }
 }
 
+const multiBoolSubBtn = document.getElementById('multiBoolSubBtn');
+const multiLoftBtn = document.getElementById('multiLoftBtn');
+if (multiBoolSubBtn) {
+  multiBoolSubBtn.addEventListener('click', () => {
+    const entries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(isSolidBooleanCandidate);
+    if (entries.length === 2) {
+      multiSelectedIds.clear();
+      applyBooleanOp(entries[0], entries[1], 'subtract', true);
+    }
+  });
+}
+if (multiLoftBtn) {
+  multiLoftBtn.addEventListener('click', () => {
+    const curves = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(e => e && e.kind === 'spline');
+    if (curves.length >= 2) {
+      multiSelectedIds.clear();
+      applyLoftFromEntries(curves);
+    }
+  });
+}
+
 function updateMultiSelectToolbar() {
   if (!multiSelectToolbar) return;
   const n = multiSelectedIds.size;
   multiSelectToolbar.classList.toggle('visible', n > 0);
   if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 marcado' : (n + ' marcados');
+  const selEntries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(Boolean);
+  if (multiBoolSubBtn) {
+    multiBoolSubBtn.style.display = (selEntries.length === 2 && selEntries.every(isSolidBooleanCandidate)) ? 'inline-block' : 'none';
+  }
+  if (multiLoftBtn) {
+    multiLoftBtn.style.display = (selEntries.length >= 2 && selEntries.every(e => e.kind === 'spline')) ? 'inline-block' : 'none';
+  }
 }
 
 function createGroupFromIds(ids) {
@@ -4944,6 +5481,9 @@ function snapshotEntry(e) {
       gridZ: e.gridZ != null ? e.gridZ : null,
       gridRotDeg: e.gridRotDeg != null ? e.gridRotDeg : null,
       gridRotAxis: e.gridRotAxis || null,
+      clonerSplineId: e.clonerSplineId != null ? e.clonerSplineId : null,
+      clonerSplineAlign: e.clonerSplineAlign !== false,
+      primParams: e.primParams ? { ...e.primParams } : null,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
       symOffset: e.symOffset != null ? e.symOffset : null,
@@ -5021,6 +5561,7 @@ function buildEntryFromSnapshot(s) {
     metalness: s.metalness,
     opacity: s.opacity,
     wireframe: s.wireframe,
+    primParams: s.primParams || undefined,
     geometryData: s.hairGeometry,
     closed: !!s.closed,
     lightColor: s.lightColor != null ? s.lightColor : undefined,
@@ -5100,6 +5641,9 @@ function buildEntryFromSnapshot(s) {
     gridZ: s.gridZ != null ? s.gridZ : null,
     gridRotDeg: s.gridRotDeg != null ? s.gridRotDeg : null,
     gridRotAxis: s.gridRotAxis || null,
+    clonerSplineId: s.clonerSplineId != null ? s.clonerSplineId : null,
+    clonerSplineAlign: s.clonerSplineAlign !== false,
+    primParams: s.primParams ? { ...s.primParams } : undefined,
     symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
     symAxis: s.symAxis, symOffset: s.symOffset,
     isMirrorOf: s.isMirrorOf != null ? s.isMirrorOf : null,
@@ -5280,6 +5824,7 @@ function deepCloneSubtree(rootId) {
     }
     dst.clonerSourceId = remap(dst.clonerSourceId);
     if (Array.isArray(dst.clonerChildIds)) dst.clonerChildIds = dst.clonerChildIds.map(remap).filter(v => v != null);
+    dst.clonerSplineId = remap(dst.clonerSplineId) || dst.clonerSplineId;
     dst.symmetrySourceId = remap(dst.symmetrySourceId);
     dst.isMirrorOf = remap(dst.isMirrorOf);
     dst.textSplineTargetId = remap(dst.textSplineTargetId);
@@ -8492,6 +9037,9 @@ const arrayCount   = document.getElementById('arrayCount');
 const arrayLinearOpts   = document.getElementById('arrayLinearOpts');
 const arrayCircularOpts = document.getElementById('arrayCircularOpts');
 const arrayGridOpts     = document.getElementById('arrayGridOpts');
+const arraySplineOpts   = document.getElementById('arraySplineOpts');
+const arraySplineTarget = document.getElementById('arraySplineTarget');
+const arraySplineAlign  = document.getElementById('arraySplineAlign');
 const arrayApplyBtn  = document.getElementById('arrayApplyBtn');
 const arrayCancelBtn = document.getElementById('arrayCancelBtn');
 const arrayCloneBtn  = document.getElementById('arrayCloneBtn');
@@ -8502,17 +9050,13 @@ if (arrayMode) {
     arrayLinearOpts.style.display   = arrayMode.value === 'linear'   ? 'flex' : 'none';
     arrayCircularOpts.style.display = arrayMode.value === 'circular' ? 'flex' : 'none';
     arrayGridOpts.style.display     = arrayMode.value === 'grid'     ? 'flex' : 'none';
+    if (arraySplineOpts) arraySplineOpts.style.display = arrayMode.value === 'spline' ? 'flex' : 'none';
   });
 }
 
 if (arrayCloneBtn) {
   arrayCloneBtn.addEventListener('click', () => {
     if (selectedId == null) return;
-    // Si la figura elegida ya es el Clonador, su original, o una de sus
-    // copias, NO hay que crear un Clonador nuevo encima (quedaria uno
-    // anidado adentro del otro, duplicando figuras sin querer) -- hay que
-    // llevar al usuario al que YA existe, que se edita en vivo (cantidad,
-    // separacion, radio, modo) desde la pestaña Atributos.
     const existing = getActiveCloner();
     if (existing) {
       if (existing.id !== selectedId) selectObject(existing.id);
@@ -8520,6 +9064,24 @@ if (arrayCloneBtn) {
       activateRightMobileTab('tabAttributes');
       showToast('Esta figura ya tiene un Clonador aplicado. Editá sus parámetros en Modificadores.', 'info');
       return;
+    }
+    if (arraySplineTarget) {
+      arraySplineTarget.innerHTML = '';
+      let hasCurve = false;
+      sceneObjects.forEach(cand => {
+        if (!cand.splinePoints || cand.splinePoints.length < 2) return;
+        hasCurve = true;
+        const opt = document.createElement('option');
+        opt.value = String(cand.id);
+        opt.textContent = getOutlinerDisplayName(cand);
+        arraySplineTarget.appendChild(opt);
+      });
+      if (!hasCurve) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No hay curvas en la escena';
+        arraySplineTarget.appendChild(opt);
+      }
     }
     arrayModal.classList.add('show');
   });
@@ -8721,6 +9283,28 @@ if (arrayApplyBtn) {
         gridRotDeg: gridRotDeg,
         gridRotAxis: gridRotAxis
       });
+      renderLayerList();
+      selectObject(nullId);
+      pushHistory();
+    } else if (mode === 'spline') {
+      const targetId = arraySplineTarget && arraySplineTarget.value ? parseInt(arraySplineTarget.value, 10) : null;
+      const targetSpline = targetId != null ? sceneObjects.get(targetId) : null;
+      if (!targetSpline || !targetSpline.splinePoints || targetSpline.splinePoints.length < 2) {
+        showToast('Dibujá primero una Curva para clonar sobre ella.', 'error');
+        arrayModal.classList.remove('show');
+        return;
+      }
+      const align = arraySplineAlign ? arraySplineAlign.checked : true;
+      const nullId = groupIds([selectedId], `🔁 Sobre Curva (${srcLabel})`, {
+        clonerMode: 'spline',
+        clonerCount: count,
+        clonerSourceId: selectedId,
+        clonerChildIds: [],
+        clonerSplineId: targetId,
+        clonerSplineAlign: align
+      });
+      const clonerEntry = sceneObjects.get(nullId);
+      updateClonerLive(clonerEntry);
       renderLayerList();
       selectObject(nullId);
       pushHistory();
