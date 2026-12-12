@@ -95,34 +95,63 @@ const hairRow = document.getElementById('hairRow');
 const hairRootRadiusInput = document.getElementById('hairRootRadius');
 const hairTipRadiusInput = document.getElementById('hairTipRadius');
 
-// Tab switcher for right inspector panel
-document.querySelectorAll('.tab-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-    btn.classList.add('active');
-    const tabId = btn.getAttribute('data-tab');
-    if (tabId) {
-      const target = document.getElementById(tabId);
-      if (target) target.classList.add('active');
+// Tab switcher for right inspector panel (mobile) + Blender Properties icon rail
+const propIconRailBtns = document.querySelectorAll('.prop-rail-btn');
+const propsPanelEl = document.getElementById('propsPanel');
+const tabAttributesEl = document.getElementById('tabAttributes');
+const tabEnvironmentEl = document.getElementById('tabEnvironment');
+let activePropCategory = 'all';
+
+function setPropCategory(cat) {
+  activePropCategory = cat || 'all';
+  propIconRailBtns.forEach(b => b.classList.toggle('active', b.dataset.propCat === activePropCategory));
+  if (activePropCategory === 'environment') {
+    if (tabAttributesEl) tabAttributesEl.classList.remove('active');
+    if (tabEnvironmentEl) tabEnvironmentEl.classList.add('active');
+  } else {
+    if (tabEnvironmentEl) tabEnvironmentEl.classList.remove('active');
+    if (tabAttributesEl) tabAttributesEl.classList.add('active');
+    if (propsPanelEl) {
+      propsPanelEl.classList.remove('cat-object', 'cat-modifiers', 'cat-material');
+      if (activePropCategory !== 'all') propsPanelEl.classList.add('cat-' + activePropCategory);
     }
+  }
+}
+
+propIconRailBtns.forEach(btn => {
+  btn.addEventListener('click', () => setPropCategory(btn.dataset.propCat));
+});
+
+// Collapsible Blender property section headers
+document.querySelectorAll('.prop-section-header').forEach(hdr => {
+  hdr.addEventListener('click', () => {
+    const block = hdr.closest('.prop-section-block');
+    if (block) block.classList.toggle('collapsed');
   });
 });
 
-// Dropdown click handler (for touch/click)
+// Unified dropdown click handler (hover on desktop, click on touch/desktop)
 document.querySelectorAll('.dropbtn').forEach(btn => {
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const dropdown = btn.closest('.dropdown');
+    const wasOpen = dropdown && (dropdown.classList.contains('active') || dropdown.classList.contains('show'));
     document.querySelectorAll('.dropdown').forEach(d => {
-      if (d !== dropdown) d.classList.remove('active');
+      d.classList.remove('active');
+      d.classList.remove('show');
     });
-    if (dropdown) dropdown.classList.toggle('active');
+    if (dropdown && !wasOpen) {
+      dropdown.classList.add('active');
+      dropdown.classList.add('show');
+    }
   });
 });
 
 window.addEventListener('click', () => {
-  document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('active'));
+  document.querySelectorAll('.dropdown').forEach(d => {
+    d.classList.remove('active');
+    d.classList.remove('show');
+  });
 });
 
 const scene = new THREE.Scene();
@@ -1758,6 +1787,7 @@ function selectObject(id) {
   selectedId = id;
   const entry = id != null ? sceneObjects.get(id) : null;
   if (entry) {
+    expandAncestorsOf(id);
     syncTransformGizmo(entry);
     propsPanel.style.display = 'flex';
     if (noSelectionMsg) noSelectionMsg.style.display = 'none';
@@ -2986,7 +3016,7 @@ function updateSnapping() {
 if (snapToggleBtn) {
   snapToggleBtn.addEventListener('click', () => {
     snapEnabled = !snapEnabled;
-    snapToggleBtn.textContent = snapEnabled ? '🧲 Imán: ON' : '🧲 Imán: OFF';
+    snapToggleBtn.querySelector('span').textContent = snapEnabled ? 'Imán: ON' : 'Imán: OFF';
     snapToggleBtn.classList.toggle('active-cyan', snapEnabled);
     updateSnapping();
   });
@@ -4061,267 +4091,603 @@ if (window.ResizeObserver) {
 }
 window.addEventListener('resize', updateCanvasDimensions);
 
+const headerToggleDockBtn = document.getElementById('headerToggleDockBtn');
+function syncPanelToggleUI(collapsed) {
+  toggleSidePanelBtn.textContent = collapsed ? '◀' : '▶';
+  if (headerToggleDockBtn) headerToggleDockBtn.classList.toggle('active', !collapsed);
+}
+
 toggleSidePanelBtn.addEventListener('click', () => {
   const collapsed = rightPanel.classList.toggle('collapsed');
   document.body.classList.toggle('side-collapsed', collapsed);
-  toggleSidePanelBtn.textContent = collapsed ? '◀' : '▶';
+  syncPanelToggleUI(collapsed);
   updateCanvasDimensions();
   setTimeout(updateCanvasDimensions, 220);
 });
+if (headerToggleDockBtn) {
+  headerToggleDockBtn.addEventListener('click', () => toggleSidePanelBtn.click());
+}
 
 // --- Version comoda para celular ---
-// En pantalla angosta, el panel derecho (pensado para tablet/escritorio)
-// se convierte en una bandeja que se desliza ENCIMA del visor 3D en vez de
-// empujarlo a una tira angosta (ver CSS "@media (max-width: 720px)" en
-// index.html). Tocar el fondo oscuro detras del panel lo cierra, igual que
-// tocar el boton ▶/◀ de siempre.
 const panelBackdrop = document.getElementById('panelBackdrop');
 if (panelBackdrop) {
   panelBackdrop.addEventListener('click', () => toggleSidePanelBtn.click());
 }
-// Al abrir la app en un celular, arranca con el panel cerrado para ver el
-// 3D de entrada -- se abre tocando el boton ▶ cuando hace falta.
 if (window.innerWidth <= 720 && !rightPanel.classList.contains('collapsed')) {
   toggleSidePanelBtn.click();
 }
-
-// --- Lógica de Menús Desplegables Header ---
-document.querySelectorAll('.dropdown .dropbtn').forEach(btn => {
-  btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const dropdown = btn.parentElement;
-    const isShow = dropdown.classList.contains('show');
-    document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('show'));
-    if (!isShow) dropdown.classList.add('show');
-  });
-});
-window.addEventListener('click', () => {
-  document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('show'));
-});
 
 const menuUndoBtn = document.getElementById('menuUndoBtn');
 const menuRedoBtn = document.getElementById('menuRedoBtn');
 if (menuUndoBtn) menuUndoBtn.addEventListener('click', () => undoBtn.click());
 if (menuRedoBtn) menuRedoBtn.addEventListener('click', () => redoBtn.click());
 
-// --- Lógica de Pestañas del Panel Derecho ---
+// --- Lógica de Pestañas Móviles + Splitter Escritorio ---
 const tabBtns = document.querySelectorAll('.tab-btn');
-const tabContents = document.querySelectorAll('.tab-content');
+const outlinerPaneEl = document.getElementById('tabObjects');
+const propertiesDockEl = document.getElementById('propertiesDock');
+
+function activateRightMobileTab(targetId) {
+  tabBtns.forEach(b => b.classList.toggle('active', b.dataset.tab === targetId));
+  if (targetId === 'tabObjects') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.add('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.remove('mobile-active');
+  } else if (targetId === 'tabAttributes') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
+    if (activePropCategory === 'environment') setPropCategory('all');
+  } else if (targetId === 'tabEnvironment') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
+    setPropCategory('environment');
+  }
+}
 
 tabBtns.forEach(btn => {
-  btn.addEventListener('click', () => {
-    tabBtns.forEach(b => b.classList.remove('active'));
-    tabContents.forEach(c => c.classList.remove('active'));
-    btn.classList.add('active');
-    const targetId = btn.dataset.tab;
-    const targetContent = document.getElementById(targetId);
-    if (targetContent) targetContent.classList.add('active');
-  });
+  btn.addEventListener('click', () => activateRightMobileTab(btn.dataset.tab));
 });
+
+// Resizable splitter between Outliner and Properties
+const panelSplitter = document.getElementById('panelSplitter');
+if (panelSplitter && outlinerPaneEl && rightPanel) {
+  panelSplitter.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    panelSplitter.setPointerCapture(e.pointerId);
+    panelSplitter.classList.add('dragging');
+    const panelRect = rightPanel.getBoundingClientRect();
+    const onMove = (ev) => {
+      const relY = ev.clientY - panelRect.top;
+      const clamped = Math.max(150, Math.min(panelRect.height - 160, relY));
+      outlinerPaneEl.style.height = clamped + 'px';
+    };
+    const onUp = () => {
+      panelSplitter.classList.remove('dragging');
+      panelSplitter.removeEventListener('pointermove', onMove);
+      panelSplitter.removeEventListener('pointerup', onUp);
+      panelSplitter.removeEventListener('pointercancel', onUp);
+    };
+    panelSplitter.addEventListener('pointermove', onMove);
+    panelSplitter.addEventListener('pointerup', onUp);
+    panelSplitter.addEventListener('pointercancel', onUp);
+  });
+  panelSplitter.addEventListener('dblclick', () => {
+    outlinerPaneEl.style.height = '';
+  });
+}
+
+// --- Blender Outliner Helpers ---
+const outlinerCountEl = document.getElementById('outlinerCount');
+const outlinerSearchInput = document.getElementById('outlinerSearchInput');
+const outlinerSearchClear = document.getElementById('outlinerSearchClear');
+const outlinerMultiBtn = document.getElementById('outlinerMultiBtn');
+const outlinerNewGroupBtn = document.getElementById('outlinerNewGroupBtn');
+const outlinerCollapseAllBtn = document.getElementById('outlinerCollapseAllBtn');
+const outlinerRootDrop = document.getElementById('outlinerRootDrop');
+const outlinerContextMenu = document.getElementById('outlinerContextMenu');
+
+let outlinerSearchQuery = '';
+let lastOutlinerClickId = null;
+let inlineRenameId = null;
+
+const OUTLINER_CLEAN_NAMES = {
+  cube: 'Cubo', sphere: 'Esfera', cylinder: 'Cilindro', cone: 'Cono',
+  plane: 'Plano', torus: 'Toroide', null: 'Grupo (Nulo)', hair: 'Pelo',
+  spline: 'Curva', lathe: 'Revolución', tube: 'Tubo', extrude: 'Extrusión',
+  text: 'Texto 3D', 'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco',
+  decal: 'Calcomanía'
+};
+
+function getOutlinerDisplayName(entry) {
+  if (entry.name) return entry.name;
+  return OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
+}
+
+function getOutlinerTypeMeta(entry) {
+  switch (entry.kind) {
+    case 'null':        return { icon: 'i-type-null', cls: 'icon-null' };
+    case 'sphere':      return { icon: 'i-type-sphere', cls: 'icon-mesh' };
+    case 'cylinder':    return { icon: 'i-type-cylinder', cls: 'icon-mesh' };
+    case 'cone':        return { icon: 'i-type-cone', cls: 'icon-mesh' };
+    case 'plane':       return { icon: 'i-type-plane', cls: 'icon-mesh' };
+    case 'torus':       return { icon: 'i-type-torus', cls: 'icon-mesh' };
+    case 'spline':      return { icon: 'i-type-spline', cls: 'icon-spline' };
+    case 'text':        return { icon: 'i-type-text', cls: 'icon-text' };
+    case 'hair':        return { icon: 'i-hair', cls: 'icon-hair' };
+    case 'light-point':
+    case 'light-spot':  return { icon: 'i-type-light', cls: 'icon-light' };
+    case 'decal':       return { icon: 'i-type-decal', cls: 'icon-decal' };
+    default:            return { icon: 'i-type-mesh', cls: 'icon-mesh' };
+  }
+}
+
+function isAncestorHidden(entry) {
+  let cur = entry;
+  let guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (!p.visible) return true;
+    cur = p;
+  }
+  return false;
+}
+
+function expandAncestorsOf(id) {
+  let cur = sceneObjects.get(id);
+  let changed = false;
+  let guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.collapsed) { p.collapsed = false; changed = true; }
+    cur = p;
+  }
+  return changed;
+}
+
+function makeSvgIcon(symbolId) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#' + symbolId);
+  svg.appendChild(use);
+  return svg;
+}
+
+function startInlineRename(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  inlineRenameId = id;
+  renderLayerList();
+}
+
+function toggleObjectLock(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  entry.locked = !entry.locked;
+  if (selectedId === id) {
+    if (entry.locked) {
+      transform.detach();
+      handleGroup.visible = false;
+    } else {
+      syncTransformGizmo(entry);
+      updateHandles(id);
+    }
+    updateLockBtn(id);
+  }
+  renderLayerList();
+  pushHistory();
+}
+
+function closeOutlinerContextMenu() {
+  if (outlinerContextMenu) outlinerContextMenu.classList.remove('open');
+}
+
+function openOutlinerContextMenu(x, y, id) {
+  if (!outlinerContextMenu) return;
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  if (selectedId !== id) selectObject(id);
+
+  outlinerContextMenu.innerHTML = '';
+  const addItem = (label, kbd, onClick, isDanger = false) => {
+    const btn = document.createElement('button');
+    btn.className = 'ctx-item' + (isDanger ? ' danger' : '');
+    const spanL = document.createElement('span');
+    spanL.textContent = label;
+    btn.appendChild(spanL);
+    if (kbd) {
+      const spanK = document.createElement('span');
+      spanK.className = 'ctx-kbd';
+      spanK.textContent = kbd;
+      btn.appendChild(spanK);
+    }
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeOutlinerContextMenu();
+      onClick();
+    });
+    outlinerContextMenu.appendChild(btn);
+  };
+  const addSep = () => {
+    const d = document.createElement('div');
+    d.className = 'ctx-sep';
+    outlinerContextMenu.appendChild(d);
+  };
+
+  addItem('Renombrar', 'F2', () => startInlineRename(id));
+  addItem('Duplicar', 'Shift+D', () => cloneObject(id));
+  addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
+  addSep();
+  if (multiSelectedIds.size > 0) {
+    addItem('Agrupar marcados (' + multiSelectedIds.size + ')', '', () => {
+      const gid = createGroupFromIds(Array.from(multiSelectedIds));
+      multiSelectedIds.clear();
+      renderLayerList();
+      if (gid != null) { selectObject(gid); pushHistory(); }
+    });
+  }
+  if (entry.parentId != null) {
+    addItem('Sacar a raíz (Desagrupar)', '', () => ungroup(id));
+  }
+  addItem('Subir en lista', '', () => moveObject(id, -1));
+  addItem('Bajar en lista', '', () => moveObject(id, 1));
+  addSep();
+  addItem('Aplicar Simetría', '', () => { selectObject(id); cloneObjectSymmetry(id); });
+  addItem('Aplicar Clonador', '', () => { selectObject(id); if (arrayCloneBtn) arrayCloneBtn.click(); });
+  addItem(entry.locked ? 'Desbloquear' : 'Bloquear edición', '', () => toggleObjectLock(id));
+  addSep();
+  addItem('Eliminar', 'Del', () => removeObject(id), true);
+
+  outlinerContextMenu.classList.add('open');
+  const rect = outlinerContextMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  outlinerContextMenu.style.left = Math.max(8, left) + 'px';
+  outlinerContextMenu.style.top = Math.max(8, top) + 'px';
+}
+
+window.addEventListener('click', closeOutlinerContextMenu);
+
+if (outlinerSearchInput) {
+  outlinerSearchInput.addEventListener('input', () => {
+    outlinerSearchQuery = outlinerSearchInput.value.trim().toLowerCase();
+    if (outlinerSearchClear) outlinerSearchClear.classList.toggle('visible', outlinerSearchQuery.length > 0);
+    renderLayerList();
+  });
+}
+if (outlinerSearchClear) {
+  outlinerSearchClear.addEventListener('click', () => {
+    outlinerSearchInput.value = '';
+    outlinerSearchQuery = '';
+    outlinerSearchClear.classList.remove('visible');
+    renderLayerList();
+  });
+}
+if (outlinerMultiBtn) {
+  outlinerMultiBtn.addEventListener('click', () => {
+    const active = document.body.classList.toggle('outliner-multi-mode');
+    outlinerMultiBtn.classList.toggle('active', active);
+    if (!active && multiSelectedIds.size === 0) updateMultiSelectToolbar();
+  });
+}
+if (outlinerNewGroupBtn) {
+  outlinerNewGroupBtn.addEventListener('click', () => {
+    if (multiSelectedIds.size > 0) {
+      const gid = createGroupFromIds(Array.from(multiSelectedIds));
+      multiSelectedIds.clear();
+      renderLayerList();
+      if (gid != null) { selectObject(gid); pushHistory(); }
+    } else {
+      addPrimitive('null');
+    }
+  });
+}
+if (outlinerCollapseAllBtn) {
+  outlinerCollapseAllBtn.addEventListener('click', () => {
+    const { childrenOf } = buildTree();
+    const groups = Array.from(sceneObjects.values()).filter(e => e.kind === 'null' || (childrenOf.get(e.id)?.length > 0));
+    if (!groups.length) return;
+    const anyOpen = groups.some(g => !g.collapsed);
+    groups.forEach(g => { g.collapsed = anyOpen; });
+    outlinerCollapseAllBtn.textContent = anyOpen ? '▸' : '▾';
+    renderLayerList();
+  });
+}
 
 function renderLayerList() {
   layerList.innerHTML = '';
-  // Poda ids que ya no existen (figura borrada, deshacer, etc.) antes de
-  // dibujar nada -- asi el contador de la barra de "Agrupar seleccionadas"
-  // nunca cuenta una figura fantasma.
   Array.from(multiSelectedIds).forEach(id => { if (!sceneObjects.has(id)) multiSelectedIds.delete(id); });
   const items = Array.from(sceneObjects.values());
+  if (outlinerCountEl) outlinerCountEl.textContent = String(items.length);
   layerEmpty.style.display = items.length ? 'none' : 'block';
-  const selectedEntry = selectedId != null ? sceneObjects.get(selectedId) : null;
-  const selectedIsGroup = !!(selectedEntry && selectedEntry.kind === 'null');
   const { rootIds, childrenOf } = buildTree();
 
-  // Recorre el arbol en profundidad (cada figura sale justo debajo de su
-  // grupo) en vez de la lista plana de antes -- asi el acordeon (cerrar un
-  // grupo esconde de verdad lo de adentro) tiene sentido.
-  function renderRow(id) {
+  // Compute flat visible order for Shift+Click range selection
+  const visibleOrder = [];
+  function collectOrder(id) {
     const entry = sceneObjects.get(id);
     if (!entry) return;
+    visibleOrder.push(id);
+    const kids = childrenOf.get(id) || [];
+    if ((entry.kind === 'null' || kids.length > 0) && !entry.collapsed) {
+      kids.forEach(collectOrder);
+    }
+  }
+  rootIds.forEach(collectOrder);
+
+  // Filter visibility if search query is active
+  const matchesSearch = new Set();
+  if (outlinerSearchQuery) {
+    const hasMatchInSubtree = (id) => {
+      const entry = sceneObjects.get(id);
+      if (!entry) return false;
+      const text = (getOutlinerDisplayName(entry) + ' ' + entry.kind).toLowerCase();
+      let hit = text.includes(outlinerSearchQuery);
+      const kids = childrenOf.get(id) || [];
+      kids.forEach(kid => { if (hasMatchInSubtree(kid)) hit = true; });
+      if (hit) matchesSearch.add(id);
+      return hit;
+    };
+    rootIds.forEach(hasMatchInSubtree);
+  }
+
+  function renderRow(id, ancestorMore, isLastChild) {
+    if (outlinerSearchQuery && !matchesSearch.has(id)) return;
+    const entry = sceneObjects.get(id);
+    if (!entry) return;
+    const kids = (childrenOf.get(entry.id) || []).filter(k => !outlinerSearchQuery || matchesSearch.has(k));
+    const isContainer = entry.kind === 'null' || kids.length > 0;
+    const isHidden = !entry.visible || isAncestorHidden(entry);
+
     const row = document.createElement('div');
-    row.className = 'layer-row' + (entry.id === selectedId ? ' active' : '') + (entry.kind === 'null' ? ' is-group' : '');
-    row.style.marginLeft = (depthOf(entry) * 14) + 'px';
-    row.dataset.rowId = String(entry.id); // lo lee updateDragTarget() con elementFromPoint()
+    row.className = 'layer-row'
+      + (entry.id === selectedId ? ' active' : '')
+      + (multiSelectedIds.has(entry.id) ? ' multi-selected' : '')
+      + (entry.kind === 'null' ? ' is-group' : '')
+      + (isHidden ? ' is-hidden-inherited' : '');
+    row.dataset.rowId = String(entry.id);
 
-    const top = document.createElement('div');
-    top.className = 'layer-top';
-
-    // Checkbox de seleccion multiple (independiente de tocar la fila, que
-    // sigue siendo la seleccion "de edicion" de siempre) -- pedido de
-    // Andres: marcar varias figuras sueltas (por ejemplo varios "Pelo") y
-    // agruparlas de un solo toque con el boton de la barra de arriba. Solo
-    // en filas de la RAIZ (sin padre): una fila ya agrupada (con sangria)
-    // tiene mucho menos ancho disponible -- agregar un control mas ahi
-    // dejaba el nombre practicamente ilegible (recortado a 1-2 letras). El
-    // caso real que pidio Andres (varios "Pelo"/figuras sueltas juntas) es
-    // siempre a nivel raiz; para regrupar algo que ya esta adentro de un
-    // grupo, primero se lo saca con 🔓 (que ya lo deja en la raiz).
-    if (entry.parentId == null) {
-      const checkBox = document.createElement('input');
-      checkBox.type = 'checkbox';
-      checkBox.className = 'layer-check';
-      checkBox.checked = multiSelectedIds.has(entry.id);
-      checkBox.title = 'Marcar para agrupar';
-      checkBox.addEventListener('click', (e) => { e.stopPropagation(); });
-      checkBox.addEventListener('change', () => {
-        if (checkBox.checked) multiSelectedIds.add(entry.id); else multiSelectedIds.delete(entry.id);
-        updateMultiSelectToolbar();
-      });
-      top.appendChild(checkBox);
+    // Tree guide lines
+    if (ancestorMore.length > 0) {
+      const guides = document.createElement('div');
+      guides.className = 'tree-guides';
+      for (let i = 0; i < ancestorMore.length; i++) {
+        const seg = document.createElement('span');
+        const isCurrentElbow = (i === ancestorMore.length - 1);
+        if (isCurrentElbow) {
+          seg.className = 'tree-guide-seg is-elbow' + (isLastChild ? ' is-last' : '');
+          const h = document.createElement('span');
+          h.className = 'tree-elbow-h';
+          seg.appendChild(h);
+        } else {
+          seg.className = 'tree-guide-seg' + (ancestorMore[i] ? ' has-line' : '');
+        }
+        guides.appendChild(seg);
+      }
+      row.appendChild(guides);
     }
 
-    if (entry.kind === 'null') {
+    // Multi-select checkbox (visible when multi-select mode toggled on, or if items are checked)
+    const checkBox = document.createElement('input');
+    checkBox.type = 'checkbox';
+    checkBox.className = 'layer-check';
+    checkBox.checked = multiSelectedIds.has(entry.id);
+    checkBox.title = 'Marcar para agrupar';
+    checkBox.addEventListener('click', (e) => e.stopPropagation());
+    checkBox.addEventListener('change', () => {
+      if (checkBox.checked) multiSelectedIds.add(entry.id);
+      else multiSelectedIds.delete(entry.id);
+      row.classList.toggle('multi-selected', checkBox.checked);
+      updateMultiSelectToolbar();
+    });
+    row.appendChild(checkBox);
+
+    // Collapse/expand caret
+    if (isContainer) {
       const collapseBtn = document.createElement('button');
       collapseBtn.className = 'collapse-btn';
-      collapseBtn.textContent = entry.collapsed ? '▶' : '▼';
-      collapseBtn.title = entry.collapsed ? 'Mostrar lo de adentro del grupo' : 'Cerrar el grupo (ocultar lo de adentro)';
+      collapseBtn.appendChild(makeSvgIcon((entry.collapsed && !outlinerSearchQuery) ? 'i-chevron-right' : 'i-chevron-down'));
+      collapseBtn.title = entry.collapsed ? 'Expandir' : 'Contraer';
       collapseBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCollapse(entry.id); });
-      top.appendChild(collapseBtn);
+      row.appendChild(collapseBtn);
+    } else {
+      const sp = document.createElement('span');
+      sp.className = 'collapse-spacer';
+      row.appendChild(sp);
     }
 
-    const label = document.createElement('span');
-    label.className = 'layer-label';
-    label.textContent = (entry.parentId != null ? '↳ ' : '') + (entry.name || KIND_LABEL[entry.kind] || entry.kind);
-    top.appendChild(label);
+    // Type icon
+    const meta = getOutlinerTypeMeta(entry);
+    const typeIcon = document.createElement('span');
+    typeIcon.className = 'outliner-type-icon ' + meta.cls;
+    typeIcon.appendChild(makeSvgIcon(meta.icon));
+    row.appendChild(typeIcon);
 
-    // Medallitas: a simple vista, que modificador tiene esta figura/grupo
-    // (Clonador o Simetria) sin tener que seleccionarla primero para
-    // revisar Atributos -- inspirado en las medallitas del arbol de escena
-    // del proyecto de referencia Cinema 4D Web que compartio Andres.
+    // Label or Inline Rename Input
+    if (inlineRenameId === entry.id) {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'inline-rename-input';
+      inp.value = getOutlinerDisplayName(entry);
+      let committed = false;
+      const commit = (save) => {
+        if (committed) return;
+        committed = true;
+        inlineRenameId = null;
+        if (save) {
+          const val = inp.value.trim();
+          const defaultLabel = OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
+          entry.name = (val && val !== defaultLabel) ? val : (val === '' ? null : entry.name);
+          if (val && val !== defaultLabel) entry.name = val;
+          pushHistory();
+        }
+        renderLayerList();
+      };
+      inp.addEventListener('click', (e) => e.stopPropagation());
+      inp.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') commit(true);
+        else if (e.key === 'Escape') commit(false);
+      });
+      inp.addEventListener('blur', () => commit(true));
+      row.appendChild(inp);
+      requestAnimationFrame(() => { inp.focus(); inp.select(); });
+    } else {
+      const label = document.createElement('span');
+      label.className = 'layer-label';
+      label.textContent = getOutlinerDisplayName(entry);
+      label.title = getOutlinerDisplayName(entry) + ' (Doble clic para renombrar)';
+      label.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        startInlineRename(entry.id);
+      });
+      row.appendChild(label);
+    }
+
+    // Modifier badges
     if (entry.clonerMode != null) {
       const clonerBadge = document.createElement('span');
       clonerBadge.className = 'layer-badge badge-cloner';
-      clonerBadge.textContent = 'Clonador';
-      top.appendChild(clonerBadge);
+      clonerBadge.textContent = 'Clon';
+      clonerBadge.title = 'Modificador Clonador';
+      row.appendChild(clonerBadge);
     }
     if (entry.symmetrySourceId != null) {
       const symBadge = document.createElement('span');
       symBadge.className = 'layer-badge badge-sym';
-      symBadge.textContent = 'Simetría';
-      top.appendChild(symBadge);
+      symBadge.textContent = 'Sim';
+      symBadge.title = 'Modificador Simetría';
+      row.appendChild(symBadge);
     }
+
+    // Right-aligned Blender Outliner columns: Eye, Lock, Drag Grip, More
+    const cols = document.createElement('div');
+    cols.className = 'outliner-cols';
 
     const eyeBtn = document.createElement('button');
-    eyeBtn.className = 'layer-btn';
-    eyeBtn.textContent = entry.visible ? '👁' : '🚫';
-    eyeBtn.title = entry.visible ? 'Ocultar' : 'Mostrar';
+    eyeBtn.className = 'layer-btn' + (entry.visible ? '' : ' is-off');
+    eyeBtn.appendChild(makeSvgIcon(entry.visible ? 'i-eye-open' : 'i-eye-closed'));
+    eyeBtn.title = entry.visible ? 'Ocultar en visor' : 'Mostrar en visor';
     eyeBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleVisible(entry.id); });
-    top.appendChild(eyeBtn);
+    cols.appendChild(eyeBtn);
 
-    const delBtn = document.createElement('button');
-    delBtn.className = 'layer-btn';
-    delBtn.textContent = '🗑';
-    delBtn.title = 'Borrar';
-    delBtn.addEventListener('click', (e) => { e.stopPropagation(); removeObject(entry.id); });
-    top.appendChild(delBtn);
+    const lockBtn = document.createElement('button');
+    lockBtn.className = 'layer-btn lock-col' + (entry.locked ? ' is-locked' : '');
+    lockBtn.appendChild(makeSvgIcon(entry.locked ? 'i-lock-closed' : 'i-lock-open'));
+    lockBtn.title = entry.locked ? 'Desbloquear edición' : 'Bloquear edición';
+    lockBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleObjectLock(entry.id); });
+    cols.appendChild(lockBtn);
 
-    row.appendChild(top);
-
-    // Segunda fila: acciones menos frecuentes (orden, nombre, clonar,
-    // agrupar) -- separadas de la primera para que no queden 8 botones
-    // apretados en una sola linea de 220px.
-    const actions = document.createElement('div');
-    actions.className = 'layer-actions';
-
-    // Agarre para arrastrar la fila con el lapiz/dedo (reordenar o meter
-    // dentro de otro grupo) -- ver startRowDrag() mas abajo. Se pone en
-    // Acciones (no en layer-top, junto al nombre) para no repetir el
-    // apretujamiento de nombre que causo el checkbox de seleccion multiple
-    // en filas anidadas (ver comentario del checkbox mas arriba) -- una
-    // fila anidada ya tiene el nombre bastante mas ajustado, y sumar un
-    // control mas justo ahi lo dejaria ilegible otra vez.
     const dragHandle = document.createElement('button');
     dragHandle.className = 'layer-btn drag-handle';
-    dragHandle.textContent = '⠿';
-    dragHandle.title = 'Arrastrar para mover / reordenar';
+    dragHandle.appendChild(makeSvgIcon('i-grip'));
+    dragHandle.title = 'Arrastrar para reordenar o anidar';
     dragHandle.addEventListener('click', (e) => e.stopPropagation());
     dragHandle.addEventListener('pointerdown', (e) => startRowDrag(e, entry.id, dragHandle));
-    actions.appendChild(dragHandle);
+    cols.appendChild(dragHandle);
 
-    const upBtn = document.createElement('button');
-    upBtn.className = 'layer-btn';
-    upBtn.textContent = '⬆️';
-    upBtn.title = 'Subir en la lista';
-    upBtn.addEventListener('click', (e) => { e.stopPropagation(); moveObject(entry.id, -1); });
-    actions.appendChild(upBtn);
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'layer-btn';
+    moreBtn.appendChild(makeSvgIcon('i-more'));
+    moreBtn.title = 'Opciones';
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const r = moreBtn.getBoundingClientRect();
+      openOutlinerContextMenu(r.right - 180, r.bottom + 4, entry.id);
+    });
+    cols.appendChild(moreBtn);
 
-    const downBtn = document.createElement('button');
-    downBtn.className = 'layer-btn';
-    downBtn.textContent = '⬇️';
-    downBtn.title = 'Bajar en la lista';
-    downBtn.addEventListener('click', (e) => { e.stopPropagation(); moveObject(entry.id, 1); });
-    actions.appendChild(downBtn);
+    row.appendChild(cols);
 
-    const renameBtn = document.createElement('button');
-    renameBtn.className = 'layer-btn';
-    renameBtn.textContent = '✏️';
-    renameBtn.title = 'Cambiar nombre';
-    renameBtn.addEventListener('click', (e) => { e.stopPropagation(); renameObject(entry.id); });
-    actions.appendChild(renameBtn);
+    // Row click: select, Ctrl/Cmd toggle multi-select, Shift range select
+    row.addEventListener('click', (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        if (multiSelectedIds.has(entry.id)) multiSelectedIds.delete(entry.id);
+        else {
+          if (selectedId != null && multiSelectedIds.size === 0) multiSelectedIds.add(selectedId);
+          multiSelectedIds.add(entry.id);
+        }
+        lastOutlinerClickId = entry.id;
+        renderLayerList();
+        return;
+      }
+      if (e.shiftKey && lastOutlinerClickId != null) {
+        const a = visibleOrder.indexOf(lastOutlinerClickId);
+        const b = visibleOrder.indexOf(entry.id);
+        if (a !== -1 && b !== -1) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          for (let i = lo; i <= hi; i++) multiSelectedIds.add(visibleOrder[i]);
+          renderLayerList();
+          return;
+        }
+      }
+      lastOutlinerClickId = entry.id;
+      selectObject(entry.id);
+    });
 
-    const cloneBtn = document.createElement('button');
-    cloneBtn.className = 'layer-btn';
-    cloneBtn.textContent = '📋';
-    cloneBtn.title = 'Clonar';
-    cloneBtn.addEventListener('click', (e) => { e.stopPropagation(); cloneObject(entry.id); });
-    actions.appendChild(cloneBtn);
+    // Right click context menu
+    row.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openOutlinerContextMenu(e.clientX, e.clientY, entry.id);
+    });
 
-    if (selectedIsGroup && entry.id !== selectedId) {
-      const groupBtn = document.createElement('button');
-      groupBtn.className = 'layer-btn';
-      groupBtn.textContent = '🔗';
-      groupBtn.title = 'Meter en el grupo seleccionado';
-      groupBtn.addEventListener('click', (e) => { e.stopPropagation(); groupInto(entry.id, selectedId); });
-      actions.appendChild(groupBtn);
-    }
+    // Drag directly from row body (mouse/stylus after >5px movement)
+    row.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (e.target.closest('button, input')) return;
+      const startX = e.clientX, startY = e.clientY;
+      let started = false;
+      const moveCheck = (ev) => {
+        if (started) return;
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 6) {
+          started = true;
+          cleanupCheck();
+          startRowDrag(ev, entry.id, row);
+        }
+      };
+      const cleanupCheck = () => {
+        window.removeEventListener('pointermove', moveCheck);
+        window.removeEventListener('pointerup', cleanupCheck);
+        window.removeEventListener('pointercancel', cleanupCheck);
+      };
+      window.addEventListener('pointermove', moveCheck);
+      window.addEventListener('pointerup', cleanupCheck);
+      window.addEventListener('pointercancel', cleanupCheck);
+    });
 
-    if (entry.parentId != null) {
-      const ungroupBtn = document.createElement('button');
-      ungroupBtn.className = 'layer-btn';
-      ungroupBtn.textContent = '🔓';
-      ungroupBtn.title = 'Sacar del grupo';
-      ungroupBtn.addEventListener('click', (e) => { e.stopPropagation(); ungroup(entry.id); });
-      actions.appendChild(ungroupBtn);
-    }
-
-    row.appendChild(actions);
-    row.addEventListener('click', () => selectObject(entry.id));
     layerList.appendChild(row);
 
-    if (entry.kind === 'null' && !entry.collapsed) {
-      const kids = childrenOf.get(entry.id) || [];
-      kids.forEach(renderRow);
+    if (isContainer && (!entry.collapsed || outlinerSearchQuery)) {
+      kids.forEach((kidId, idx) => {
+        renderRow(kidId, [...ancestorMore, idx < kids.length - 1], idx === kids.length - 1);
+      });
     }
   }
 
-  rootIds.forEach(renderRow);
+  const visibleRoots = rootIds.filter(rid => !outlinerSearchQuery || matchesSearch.has(rid));
+  visibleRoots.forEach((rid, idx) => renderRow(rid, [], idx === visibleRoots.length - 1));
   updateMultiSelectToolbar();
+
+  if (selectedId != null && inlineRenameId == null) {
+    const activeRow = layerList.querySelector('[data-row-id="' + selectedId + '"]');
+    if (activeRow && activeRow.scrollIntoView) {
+      activeRow.scrollIntoView({ block: 'nearest' });
+    }
+  }
 }
 
-// Muestra/oculta la barra "N seleccionadas · Agrupar seleccionadas" encima
-// del panel de Objetos, segun cuantos checkboxes de la lista estan marcados.
 function updateMultiSelectToolbar() {
   if (!multiSelectToolbar) return;
   const n = multiSelectedIds.size;
   multiSelectToolbar.classList.toggle('visible', n > 0);
-  if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 figura marcada' : (n + ' figuras marcadas');
+  if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 marcado' : (n + ' marcados');
 }
 
-// Arma un Nulo NUEVO y mete adentro, de una sola vez, todas las figuras de
-// `ids` (los checkboxes marcados) -- el atajo que pidio Andres para no tener
-// que agrupar de a una con 🔗 antes de poder aplicarles una sola Simetria o
-// Clonador encima. Si dos ids marcados ya estan en relacion padre/hijo (por
-// ejemplo, se marco un Grupo Y una figura que ya esta adentro de ese mismo
-// Grupo), se descarta el descendiente -- ya viaja con su ancestro, agregarlo
-// aparte lo sacaria de donde estaba sin necesidad.
 function createGroupFromIds(ids) {
   const filtered = ids.filter(id => sceneObjects.has(id) && !ids.some(other => other !== id && isDescendantOf(id, other)));
   if (!filtered.length) return null;
 
-  // Centrar el Nulo nuevo en el promedio de las figuras que se van a
-  // agrupar (no siempre en el origen del mundo) -- attach() recalcula la
-  // transformada LOCAL de cada hijo para conservar su posicion en el mundo,
-  // asi que mover el Nulo antes de attachear no mueve a ninguna de ellas;
-  // solo hace que el propio "mango" del grupo aparezca en un lugar util.
   const center = new THREE.Vector3();
   filtered.forEach(id => {
     const child = sceneObjects.get(id);
@@ -4350,21 +4716,17 @@ function createGroupFromIds(ids) {
   return groupId;
 }
 
-// --- Arrastrar filas del panel de Objetos con el lapiz/dedo (ver el agarre
-// "⠿" en renderRow() mas arriba) --- Eventos de puntero crudos, NO el Drag
-// and Drop nativo de HTML (poco confiable con lapiz/touch entre
-// navegadores) -- mismo criterio que ya usan los tiradores directos de
-// Escalar (ver "Tiradores directos de redimensionar" en Nota tecnica).
-// Soltar sobre el tercio de arriba/abajo de otra fila reordena como
-// hermana (antes/despues); soltar sobre el tercio del medio de un Nulo
-// mete la figura DENTRO de ese grupo.
 function startRowDrag(e, id, handleEl) {
   e.preventDefault();
   e.stopPropagation();
-  handleEl.setPointerCapture(e.pointerId);
+  try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
   const row = layerList.querySelector('[data-row-id="' + id + '"]');
-  rowDrag = { id, pointerId: e.pointerId, overRow: null, zone: null };
+  const draggedEntry = sceneObjects.get(id);
+  rowDrag = { id, pointerId: e.pointerId, overRow: null, zone: null, dropRoot: false };
   if (row) row.classList.add('dragging');
+  if (outlinerRootDrop && draggedEntry && draggedEntry.parentId != null) {
+    outlinerRootDrop.classList.add('visible');
+  }
 
   const onMove = (ev) => {
     if (!rowDrag || ev.pointerId !== rowDrag.pointerId) return;
@@ -4382,21 +4744,22 @@ function startRowDrag(e, id, handleEl) {
   handleEl.addEventListener('pointercancel', onUp);
 }
 
-// Calcula, segun donde esta el puntero AHORA, sobre que fila esta y en que
-// "zona" de esa fila (before/after/into) -- y pinta el resaltado
-// correspondiente. `document.elementFromPoint` da el elemento real bajo el
-// puntero en pantalla (no se ve afectado por setPointerCapture, que solo
-// redirige a QUIEN le llegan los eventos, no lo que hay debajo del dedo).
 function updateDragTarget(clientX, clientY) {
   if (!rowDrag) return;
   clearDragHighlights();
   const el = document.elementFromPoint(clientX, clientY);
+  if (outlinerRootDrop && el && el.closest('#outlinerRootDrop')) {
+    rowDrag.overRow = null;
+    rowDrag.zone = null;
+    rowDrag.dropRoot = true;
+    outlinerRootDrop.classList.add('drop-root-active');
+    return;
+  }
+  rowDrag.dropRoot = false;
   const row = el ? el.closest('.layer-row') : null;
   if (!row || !layerList.contains(row)) { rowDrag.overRow = null; rowDrag.zone = null; return; }
   const overId = parseInt(row.dataset.rowId, 10);
   if (overId === rowDrag.id || isDescendantOf(overId, rowDrag.id)) {
-    // no se puede soltar sobre si misma ni sobre su propia descendiente
-    // (meteria un grupo dentro de si mismo).
     rowDrag.overRow = null; rowDrag.zone = null;
     return;
   }
@@ -4405,7 +4768,8 @@ function updateDragTarget(clientX, clientY) {
   const rect = row.getBoundingClientRect();
   const rel = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
   let zone;
-  if (overEntry.kind === 'null' && rel > 0.25 && rel < 0.75) {
+  // Allow dropping into Groups (25%-75%) or middle 40% of any object to parent Blender-style
+  if ((overEntry.kind === 'null' && rel > 0.24 && rel < 0.76) || (overEntry.kind !== 'null' && rel > 0.34 && rel < 0.66)) {
     zone = 'into';
   } else {
     zone = rel < 0.5 ? 'before' : 'after';
@@ -4419,20 +4783,30 @@ function clearDragHighlights() {
   layerList.querySelectorAll('.drop-into, .drop-before, .drop-after').forEach(el => {
     el.classList.remove('drop-into', 'drop-before', 'drop-after');
   });
+  if (outlinerRootDrop) outlinerRootDrop.classList.remove('drop-root-active');
 }
 
 function finishRowDrag() {
   const drag = rowDrag;
   clearDragHighlights();
+  if (outlinerRootDrop) outlinerRootDrop.classList.remove('visible');
   if (drag) {
     const draggedRow = layerList.querySelector('[data-row-id="' + drag.id + '"]');
     if (draggedRow) draggedRow.classList.remove('dragging');
   }
   rowDrag = null;
-  if (!drag || drag.overRow == null || drag.zone == null) return; // se solto afuera de cualquier lugar valido
+  if (!drag) return;
+  if (drag.dropRoot) {
+    moveEntryTo(drag.id, null, null, false);
+    renderLayerList();
+    pushHistory();
+    return;
+  }
+  if (drag.overRow == null || drag.zone == null) return;
   const overEntry = sceneObjects.get(drag.overRow);
   if (!overEntry) return;
   if (drag.zone === 'into') {
+    overEntry.collapsed = false;
     moveEntryTo(drag.id, drag.overRow, null, false);
   } else {
     const newParentId = overEntry.parentId != null ? overEntry.parentId : null;
@@ -5019,18 +5393,43 @@ redoBtn.addEventListener('click', () => {
 });
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+  const key = e.key.toLowerCase();
+
   if (e.ctrlKey || e.metaKey) {
-    if (e.key.toLowerCase() === 'z') { e.preventDefault(); undoBtn.click(); }
-    if (e.key.toLowerCase() === 'y') { e.preventDefault(); redoBtn.click(); }
+    if (key === 'z') { e.preventDefault(); undoBtn.click(); return; }
+    if (key === 'y') { e.preventDefault(); redoBtn.click(); return; }
+    if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('back'); return; }
+    if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('left'); return; }
+    if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('bottom'); return; }
     return;
   }
 
-  const key = e.key.toLowerCase();
   if (e.shiftKey && key === 'd') {
     e.preventDefault();
     if (selectedId != null) cloneObject(selectedId);
     return;
   }
+  if (e.shiftKey && key === 'a') {
+    e.preventDefault();
+    toggleQuickAddMenu();
+    return;
+  }
+
+  if (e.key === 'Escape') {
+    closeQuickAddMenu();
+    closeOutlinerContextMenu();
+    return;
+  }
+  if (e.key === 'F2') {
+    if (selectedId != null) { e.preventDefault(); startInlineRename(selectedId); }
+    return;
+  }
+  if (key === 'n') { e.preventDefault(); toggleSidePanelBtn.click(); return; }
+  if (key === 'q') { e.preventDefault(); fourViewBtn.click(); return; }
+  if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('front'); return; }
+  if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('right'); return; }
+  if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('top'); return; }
+  if (key === '5' || key === '0' || e.code === 'Numpad5' || e.code === 'Numpad0') { e.preventDefault(); switchCameraPreset('perspective'); return; }
 
   if (key === 'g') { e.preventDefault(); setMode('translate'); }
   else if (key === 'r') { e.preventDefault(); setMode('rotate'); }
@@ -7426,6 +7825,44 @@ wrap.addEventListener('pointerdown', (e) => {
 const modeButtons = document.querySelectorAll('.tbtn[data-mode]');
 const defaultToolOptions = document.getElementById('defaultToolOptions');
 const statusInfo = document.getElementById('statusInfo');
+const activeModeText = document.getElementById('activeModeText');
+const activeModeDot = document.querySelector('.active-mode-dot');
+const workspaceTabs = document.querySelectorAll('.ws-tab');
+const quickAddMenu = document.getElementById('quickAddMenu');
+const quickAddTriggerBtn = document.getElementById('quickAddTriggerBtn');
+const leftQuickAddBtn = document.getElementById('leftQuickAddBtn');
+const leftFocusBtn = document.getElementById('leftFocusBtn');
+
+function closeQuickAddMenu() {
+  if (quickAddMenu) quickAddMenu.classList.remove('open');
+}
+function toggleQuickAddMenu(forceOpen) {
+  if (!quickAddMenu) return;
+  const open = forceOpen != null ? forceOpen : !quickAddMenu.classList.contains('open');
+  quickAddMenu.classList.toggle('open', open);
+}
+if (quickAddTriggerBtn) {
+  quickAddTriggerBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleQuickAddMenu(); });
+}
+if (leftQuickAddBtn) {
+  leftQuickAddBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleQuickAddMenu(); });
+}
+if (leftFocusBtn) {
+  leftFocusBtn.addEventListener('click', focusCameraOnSelection);
+}
+if (quickAddMenu) {
+  quickAddMenu.querySelectorAll('.qa-item').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const kind = btn.dataset.qaAdd;
+      closeQuickAddMenu();
+      if (kind === 'decal') { if (decalFileInput) decalFileInput.click(); return; }
+      addPrimitive(kind);
+    });
+  });
+}
+window.addEventListener('click', closeQuickAddMenu);
+
 const MODE_NAMES = {
   translate: 'Mover (G)',
   rotate: 'Rotar (R)',
@@ -7435,6 +7872,8 @@ const MODE_NAMES = {
   spline: 'Curva / Spline'
 };
 
+let lastObjectTransformMode = 'translate';
+
 function syncCanvasTop() {
   handleResize();
 }
@@ -7442,9 +7881,6 @@ function syncCanvasTop() {
 function setMode(mode) {
   const prevMode = toolMode;
   if (prevMode === 'spline' && mode !== 'spline') {
-    // Salir del modo Curva sin terminarla: se descarta el trazo a medio
-    // hacer (si habia uno) y se esconden las bolitas de edicion -- igual
-    // que Esculpir/Pelo no dejan un pincel "a medio pasar" prendido.
     clearSplinePreview();
     splinePoints = [];
     splineDraftSharp = [];
@@ -7453,7 +7889,19 @@ function setMode(mode) {
     stopSplinePointEdit();
   }
   toolMode = mode;
+  if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
+    lastObjectTransformMode = mode;
+  }
   modeButtons.forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  const wsTarget = (mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
+  workspaceTabs.forEach(t => t.classList.toggle('active', t.dataset.ws === wsTarget));
+  if (activeModeText) activeModeText.textContent = MODE_NAMES[mode] || mode;
+  if (activeModeDot) {
+    activeModeDot.style.background =
+      mode === 'sculpt' ? '#ff6b9d' :
+      mode === 'spline' ? '#6cd48c' :
+      mode === 'hair' ? '#e0b458' : '#e8944a';
+  }
   if (statusInfo) statusInfo.textContent = `Editor 3D - Modo ${MODE_NAMES[mode] || mode}`;
 
   if (mode === 'sculpt') {
@@ -7474,8 +7922,6 @@ function setMode(mode) {
     if (hairRow) hairRow.style.display = 'none';
     if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'flex';
     if (defaultToolOptions) defaultToolOptions.style.display = 'none';
-    // Si ya hay una Curva (o una Revolucion/Tubo/Extrusion generados a
-    // partir de una) seleccionada, entrar directo a editar sus puntos.
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
       if (canEditSplinePoints(entry)) startSplinePointEdit(selectedId);
@@ -7485,9 +7931,6 @@ function setMode(mode) {
       updateHistoryButtons();
     }
   } else if (mode === 'scale') {
-    // Los tiradores directos (con mm e iman) son el unico control de
-    // escalar ahora -- se apaga el gizmo clasico para que no queden los
-    // dos superpuestos en el mismo lugar.
     transform.detach();
     brushRow.style.display = 'none';
     if (hairRow) hairRow.style.display = 'none';
@@ -7504,12 +7947,17 @@ function setMode(mode) {
       if (entry) transform.attach(entry.mesh);
     }
   }
-  // Actualizar tiradores: solo se ven en modo scale
   updateHandles(selectedId);
-  updateAxisGuideVisibility(); // la guia del eje de Revolucion solo se ve en modo Curva
+  updateAxisGuideVisibility();
   syncCanvasTop();
 }
 modeButtons.forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+workspaceTabs.forEach(tab => {
+  tab.addEventListener('click', () => {
+    const ws = tab.dataset.ws;
+    setMode(ws === 'object' ? lastObjectTransformMode : ws);
+  });
+});
 setMode('translate');
 
 // --- Vistas de camara (Frente/Atras/Izquierda/Derecha/Arriba/Abajo + 3D) ---
@@ -7587,6 +8035,64 @@ function useCamera(cam) {
   orbit.mouseButtons.LEFT = isPersp ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
 }
 
+const camPillBtns = document.querySelectorAll('.vp-pill-btn[data-cam-pill]');
+const vpQuadBtn = document.getElementById('vpQuadBtn');
+const vpFocusBtn = document.getElementById('vpFocusBtn');
+const axisGizmoSvg = document.getElementById('axisGizmoSvg');
+const gizmoAxisBtns = Array.from(document.querySelectorAll('.gizmo-axis-btn'));
+const _gizmoInvQuat = new THREE.Quaternion();
+const _gizmoVec = new THREE.Vector3();
+const GIZMO_AXES_SPEC = [
+  { view: 'left',   dir: [-1,  0,  0], color: '#5b3030', line: false },
+  { view: 'bottom', dir: [ 0, -1,  0], color: '#39572a', line: false },
+  { view: 'back',   dir: [ 0,  0, -1], color: '#2b476b', line: false },
+  { view: 'right',  dir: [ 1,  0,  0], color: '#e35c5c', line: true  },
+  { view: 'top',    dir: [ 0,  1,  0], color: '#77c247', line: true  },
+  { view: 'front',  dir: [ 0,  0,  1], color: '#4a90e2', line: true  }
+];
+
+function updateAxisGizmo() {
+  if (!axisGizmoSvg || fourViewMode || !activeCamera) return;
+  _gizmoInvQuat.copy(activeCamera.quaternion).invert();
+  const cx = 38, cy = 38, r = 24;
+  const projected = GIZMO_AXES_SPEC.map((spec, idx) => {
+    _gizmoVec.set(spec.dir[0], spec.dir[1], spec.dir[2]).applyQuaternion(_gizmoInvQuat);
+    return {
+      idx,
+      spec,
+      sx: cx + _gizmoVec.x * r,
+      sy: cy - _gizmoVec.y * r,
+      z: _gizmoVec.z
+    };
+  });
+  projected.sort((a, b) => a.z - b.z);
+  let linesHtml = '';
+  projected.forEach(p => {
+    if (p.spec.line) {
+      linesHtml += `<line x1="${cx}" y1="${cy}" x2="${p.sx.toFixed(1)}" y2="${p.sy.toFixed(1)}" stroke="${p.spec.color}" stroke-width="2" stroke-linecap="round" opacity="0.9"/>`;
+    }
+    const btn = gizmoAxisBtns[p.idx];
+    if (btn) {
+      btn.style.left = p.sx.toFixed(1) + 'px';
+      btn.style.top = p.sy.toFixed(1) + 'px';
+      btn.style.zIndex = String(Math.round((p.z + 1) * 10) + 1);
+      btn.style.opacity = p.z < -0.15 ? '0.65' : '1';
+    }
+  });
+  axisGizmoSvg.innerHTML = linesHtml;
+}
+
+function switchCameraPreset(viewKey) {
+  if (fourViewMode) {
+    fourViewMode = false;
+    wrap.classList.remove('four-view');
+    if (fourViewBtn) fourViewBtn.classList.remove('active');
+    if (vpQuadBtn) vpQuadBtn.classList.remove('active');
+    restoreQuadView();
+  }
+  setView(viewKey);
+}
+
 function setView(key) {
   const v = VIEWS[key];
   if (!v) return;
@@ -7600,17 +8106,17 @@ function setView(key) {
   currentViewKey = key;
 
   viewButtons.forEach(b => b.classList.toggle('active', b.dataset.view === key));
+  camPillBtns.forEach(b => b.classList.toggle('active', b.dataset.camPill === key));
 }
 
-viewButtons.forEach(b => b.addEventListener('click', () => {
-  if (fourViewMode) {
-    fourViewMode = false;
-    wrap.classList.remove('four-view');
-    fourViewBtn.classList.remove('active');
-    restoreQuadView(); // no dejar un cuadrante "maximizado" pegado si se sale por este boton en vez de por "Volver a 4 vistas"
-  }
-  setView(b.dataset.view);
+viewButtons.forEach(b => b.addEventListener('click', () => switchCameraPreset(b.dataset.view)));
+camPillBtns.forEach(b => b.addEventListener('click', () => switchCameraPreset(b.dataset.camPill)));
+gizmoAxisBtns.forEach(b => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  switchCameraPreset(b.dataset.gizmoView);
 }));
+if (vpFocusBtn) vpFocusBtn.addEventListener('click', focusCameraOnSelection);
+if (vpQuadBtn) vpQuadBtn.addEventListener('click', () => { if (fourViewBtn) fourViewBtn.click(); });
 
 // --- Modo "4 vistas a la vez" (como Cinema4D): Perspectiva / Frente /
 // Izquierda / Arriba, todas dibujadas juntas en un solo canvas dividido en
@@ -7716,11 +8222,13 @@ fourViewBtn.addEventListener('click', () => {
   fourViewMode = !fourViewMode;
   wrap.classList.toggle('four-view', fourViewMode);
   fourViewBtn.classList.toggle('active', fourViewMode);
+  if (vpQuadBtn) vpQuadBtn.classList.toggle('active', fourViewMode);
   if (fourViewMode) {
     viewButtons.forEach(b => b.classList.remove('active'));
+    camPillBtns.forEach(b => b.classList.remove('active'));
     setActiveQuadrant('tl');
   } else {
-    restoreQuadView(); // si se salia del modo 4 vistas con un cuadrante maximizado, no dejarlo "pegado"
+    restoreQuadView();
     setView(currentViewKey);
   }
 });
@@ -7918,6 +8426,7 @@ function animate() {
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
   } else {
     renderer.render(scene, activeCamera);
+    updateAxisGizmo();
   }
   updateHUDPositions();
 }
@@ -7967,9 +8476,9 @@ if (arrayCloneBtn) {
     const existing = getActiveCloner();
     if (existing) {
       if (existing.id !== selectedId) selectObject(existing.id);
-      const attrTabBtn = document.querySelector('.tab-btn[data-tab="tabAttributes"]');
-      if (attrTabBtn) attrTabBtn.click();
-      showToast('Esta figura ya tiene un Clonador aplicado. Para cambiar cantidad, separación, radio o modo, hacelo desde la pestaña Atributos (los cambios se ven al instante) en vez de crear otro.', 'info');
+      setPropCategory('modifiers');
+      activateRightMobileTab('tabAttributes');
+      showToast('Esta figura ya tiene un Clonador aplicado. Editá sus parámetros en Modificadores.', 'info');
       return;
     }
     arrayModal.classList.add('show');
