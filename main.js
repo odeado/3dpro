@@ -1972,8 +1972,9 @@ function refreshDependentCloners(targetId) {
 function rebuildSplinePresetGeometry(entry) {
   if (!entry || entry.kind !== 'spline' || !entry.splinePreset || !SPLINE_PRESETS[entry.splinePreset]) return;
   const params = resolveSplineParams(entry.splinePreset, entry.splineParams);
-  entry.splineParams = params;
-  const data = generateSplinePresetData(entry.splinePreset, params);
+  if (!entry.splineParams) entry.splineParams = params;
+  else Object.assign(entry.splineParams, params);
+  const data = generateSplinePresetData(entry.splinePreset, entry.splineParams);
   if (!data) return;
   entry.splinePoints = data.points;
   entry.closed = !!data.closed;
@@ -1989,8 +1990,9 @@ function rebuildSplinePresetGeometry(entry) {
   refreshDependentCloners(entry.id);
 }
 
-function renderParamFields(fields, params, onChange) {
+function renderParamFields(fields, getParams, onChange) {
   fields.forEach(f => {
+    const curParams = getParams();
     if (f.type === 'checkbox') {
       const row = document.createElement('div');
       row.className = 'prop-row-inline';
@@ -1998,9 +2000,9 @@ function renderParamFields(fields, params, onChange) {
       lbl.textContent = f.label;
       const inp = document.createElement('input');
       inp.type = 'checkbox';
-      inp.checked = !!params[f.key];
+      inp.checked = !!curParams[f.key];
       inp.addEventListener('change', () => {
-        params[f.key] = inp.checked;
+        getParams()[f.key] = inp.checked;
         onChange(true);
       });
       row.appendChild(lbl);
@@ -2020,9 +2022,9 @@ function renderParamFields(fields, params, onChange) {
         o.textContent = opt.label;
         sel.appendChild(o);
       });
-      sel.value = params[f.key];
+      sel.value = curParams[f.key];
       sel.addEventListener('change', () => {
-        params[f.key] = sel.value;
+        getParams()[f.key] = sel.value;
         onChange(true);
       });
       row.appendChild(lbl);
@@ -2033,7 +2035,7 @@ function renderParamFields(fields, params, onChange) {
       row.className = 'prop-row';
       const lbl = document.createElement('label');
       const valSpan = document.createElement('span');
-      valSpan.textContent = String(params[f.key]);
+      valSpan.textContent = String(curParams[f.key]);
       lbl.textContent = f.label + ': ';
       lbl.appendChild(valSpan);
       const inp = document.createElement('input');
@@ -2041,10 +2043,10 @@ function renderParamFields(fields, params, onChange) {
       inp.min = String(f.min);
       inp.max = String(f.max);
       inp.step = String(f.step);
-      inp.value = String(params[f.key]);
+      inp.value = String(curParams[f.key]);
       inp.addEventListener('input', () => {
         const v = parseFloat(inp.value);
-        params[f.key] = v;
+        getParams()[f.key] = v;
         valSpan.textContent = String(v);
         onChange(false);
       });
@@ -2059,12 +2061,13 @@ function renderParamFields(fields, params, onChange) {
 function rebuildPrimitiveGeometry(entry) {
   if (!entry || !PRIM_SPECS[entry.kind] || entry.sculpted) return;
   const params = resolvePrimParams(entry.kind, entry.primParams);
-  entry.primParams = params;
-  const nextGeo = geometryFor(entry.kind, params);
+  if (!entry.primParams) entry.primParams = params;
+  else Object.assign(entry.primParams, params);
+  const nextGeo = geometryFor(entry.kind, entry.primParams);
   if (entry.mesh.geometry) entry.mesh.geometry.dispose();
   entry.mesh.geometry = nextGeo;
   if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
-    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!params.openEnded;
+    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!entry.primParams.openEnded;
     entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
   }
   updateTransformInputs();
@@ -2090,9 +2093,8 @@ function renderPrimParamsSection(entry) {
   primParamsBody.innerHTML = '';
 
   if (splineSpec) {
-    const params = resolveSplineParams(entry.splinePreset, entry.splineParams);
-    entry.splineParams = params;
-    renderParamFields(splineSpec.fields, params, (commit) => {
+    entry.splineParams = resolveSplineParams(entry.splinePreset, entry.splineParams);
+    renderParamFields(splineSpec.fields, () => entry.splineParams, (commit) => {
       rebuildSplinePresetGeometry(entry);
       if (commit) pushHistory();
     });
@@ -2107,9 +2109,8 @@ function renderPrimParamsSection(entry) {
     return;
   }
 
-  const params = resolvePrimParams(entry.kind, entry.primParams);
-  entry.primParams = params;
-  renderParamFields(spec.fields, params, (commit) => {
+  entry.primParams = resolvePrimParams(entry.kind, entry.primParams);
+  renderParamFields(spec.fields, () => entry.primParams, (commit) => {
     rebuildPrimitiveGeometry(entry);
     if (commit) pushHistory();
   });
