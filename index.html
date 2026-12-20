@@ -975,6 +975,15 @@
           <button class="abtn" data-add="disc">💿 Disco / Anillo</button>
           <button class="abtn" data-add="platonic">💎 Platónico</button>
           <div class="dropdown-divider"></div>
+          <button class="abtn" data-add="spline-circle">⭕ Spline Círculo</button>
+          <button class="abtn" data-add="spline-rect">▭ Spline Rectángulo</button>
+          <button class="abtn" data-add="spline-star">⭐ Spline Estrella</button>
+          <button class="abtn" data-add="spline-ngon">⬡ Spline Polígono</button>
+          <button class="abtn" data-add="spline-arc">⌒ Spline Arco</button>
+          <button class="abtn" data-add="spline-helix">🌀 Spline Hélice</button>
+          <button class="abtn" data-add="spline-flower">🌸 Spline Flor</button>
+          <button class="abtn" data-add="spline-cog">⚙️ Spline Engranaje</button>
+          <div class="dropdown-divider"></div>
           <button class="abtn" data-add="text">🔤 Texto 3D</button>
           <div class="dropdown-divider"></div>
           <button class="abtn" data-add="light-point">💡 Luz Puntual</button>
@@ -1055,7 +1064,13 @@
       </div>
 
       <div id="splineRow" class="context-group" style="display:none;">
-        <span style="color:#9e9e9e; font-size:11px;">Tocá en la escena para trazar puntos</span>
+        <span style="color:#9e9e9e; font-size:11px;">Tocá en la escena o creá:</span>
+        <button class="context-btn spline-preset-btn" data-add="spline-circle" title="Spline Círculo paramétrica">⭕ Círculo</button>
+        <button class="context-btn spline-preset-btn" data-add="spline-rect" title="Spline Rectángulo">▭ Rect</button>
+        <button class="context-btn spline-preset-btn" data-add="spline-star" title="Spline Estrella">⭐ Estrella</button>
+        <button class="context-btn spline-preset-btn" data-add="spline-ngon" title="Spline Polígono">⬡ Polígono</button>
+        <button class="context-btn spline-preset-btn" data-add="spline-helix" title="Spline Hélice 3D">🌀 Hélice</button>
+        <button class="context-btn spline-preset-btn" data-add="spline-cog" title="Spline Engranaje">⚙️ Engranaje</button>
         <button id="splineFinishBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">Finalizar Curva</button>
         <label class="context-slider"><input id="splineClosedCheck" type="checkbox"> Cerrar</label>
         <label class="context-slider"><input id="splineSharpCheck" type="checkbox"> Punto duro (90°)</label>
@@ -1123,6 +1138,15 @@
       <button class="qa-item" data-qa-add="pyramid"><span class="qa-dot" style="background:#e8944a"></span>Pirámide</button>
       <button class="qa-item" data-qa-add="disc"><span class="qa-dot" style="background:#e8944a"></span>Disco / Anillo</button>
       <button class="qa-item" data-qa-add="platonic"><span class="qa-dot" style="background:#e8944a"></span>Platónico</button>
+      <div class="dropdown-divider"></div>
+      <button class="qa-item" data-qa-add="spline-circle"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Círculo</button>
+      <button class="qa-item" data-qa-add="spline-rect"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Rectángulo</button>
+      <button class="qa-item" data-qa-add="spline-star"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Estrella</button>
+      <button class="qa-item" data-qa-add="spline-ngon"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Polígono</button>
+      <button class="qa-item" data-qa-add="spline-arc"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Arco</button>
+      <button class="qa-item" data-qa-add="spline-helix"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Hélice</button>
+      <button class="qa-item" data-qa-add="spline-flower"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Flor</button>
+      <button class="qa-item" data-qa-add="spline-cog"><span class="qa-dot" style="background:#5ce0a8"></span>Spline Engranaje</button>
       <div class="dropdown-divider"></div>
       <button class="qa-item" data-qa-add="text"><span class="qa-dot" style="background:#5cc8ff"></span>Texto 3D</button>
       <button class="qa-item" data-qa-add="light-point"><span class="qa-dot" style="background:#f5c542"></span>Luz Puntual</button>
@@ -1330,6 +1354,7 @@
                     <option value="circular">Circular</option>
                     <option value="grid">Cuadrícula 3D</option>
                     <option value="spline">Sobre una Curva</option>
+                    <option value="object">Sobre un Objeto (Superficie)</option>
                   </select>
                 </div>
                 <div class="prop-row">
@@ -1383,6 +1408,20 @@
                     <option value="">Elegir curva...</option>
                   </select>
                   <label style="margin-top:6px;"><input id="clonerSplineAlignCheck" type="checkbox" checked> Orientar copias según la curva</label>
+                </div>
+                <div class="prop-row" id="clonerObjectRow" style="display:none;">
+                  <label>Objeto destino (Base)</label>
+                  <select id="clonerObjSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                    <option value="">Elegir objeto...</option>
+                  </select>
+                  <label style="margin-top:6px; display:block;">Distribución</label>
+                  <select id="clonerObjDistSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                    <option value="vertices">Vértices / Anillos regulares</option>
+                    <option value="surface">Superficie uniforme</option>
+                  </select>
+                  <label style="margin-top:6px; display:block;">Hundir / Desplazar Normal: <span id="clonerObjOffsetVal">0</span> mm</label>
+                  <input id="clonerObjOffsetInput" type="range" min="-60" max="60" step="1" value="0">
+                  <label style="margin-top:6px;"><input id="clonerObjAlignCheck" type="checkbox" checked> Alinear +Y con la normal (pinchos)</label>
                 </div>
                 <div class="cloner-effector-block">
                   <div class="cloner-effector-title" style="display:flex; justify-content:space-between; align-items:center;">
@@ -1822,6 +1861,7 @@
           <option value="circular">Circular (corona)</option>
           <option value="grid">Cuadrícula (3D)</option>
           <option value="spline">Sobre una Curva</option>
+          <option value="object">Sobre un Objeto (Superficie / Vértices)</option>
         </select>
       </div>
 
@@ -1890,6 +1930,22 @@
         </div>
         <div class="modal-field">
           <label><input id="arraySplineAlign" type="checkbox" checked style="width:auto;"> Orientar copias según la curva</label>
+        </div>
+      </div>
+      <div id="arrayObjectOpts" style="display:none; flex-direction:column; gap:10px;">
+        <div class="modal-field">
+          <label>Objeto destino (ej: Esfera)</label>
+          <select id="arrayObjTarget"></select>
+        </div>
+        <div class="modal-field">
+          <label>Distribución</label>
+          <select id="arrayObjDist">
+            <option value="vertices">Vértices / Anillos regulares</option>
+            <option value="surface">Superficie uniforme</option>
+          </select>
+        </div>
+        <div class="modal-field">
+          <label><input id="arrayObjAlign" type="checkbox" checked style="width:auto;"> Alinear con normal (como pinchos)</label>
         </div>
       </div>
 

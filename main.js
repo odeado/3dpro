@@ -13,6 +13,7 @@ import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
+import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -826,7 +827,35 @@ function nextPlacement() {
   return p;
 }
 
+function addSplinePreset(presetKey) {
+  const spec = SPLINE_PRESETS[presetKey];
+  if (!spec) return;
+  const splineParams = resolveSplineParams(presetKey, {});
+  const data = generateSplinePresetData(presetKey, splineParams);
+  if (!data) return;
+
+  const geo = buildSplineLineGeometry(data.points, data.closed, data.sharp);
+  const mesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
+  const pos = nextPlacement();
+  mesh.position.set(pos.x, pos.y, pos.z);
+  scene.add(mesh);
+
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null,
+    sculpted: false, name: '➰ ' + spec.label, collapsed: false,
+    splinePoints: data.points, closed: !!data.closed, splineSharp: data.sharp,
+    splinePreset: presetKey, splineParams
+  });
+  renderLayerList();
+  selectObject(id);
+  if (toolMode === 'spline') setToolMode('translate');
+  pushHistory();
+}
+
 function addPrimitive(kind) {
+  if (kind && kind.startsWith('spline-')) { addSplinePreset(kind); return; }
   if (kind === 'text') { addTextPrimitive(); return; }
   if (kind === 'light-point' || kind === 'light-spot') { addLight(kind); return; }
   const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
@@ -1844,6 +1873,7 @@ function updateTransformInputs() {
     const val = parseFloat(inp.value);
     if (!isNaN(val)) entry.mesh.position[axes[idx]] = val;
     refreshSplinePointHandles(); // si se esta editando una Curva/Revolucion/Tubo/Extrusion, sus bolitas tienen que seguir a la figura tambien al mover por numero (mismo motivo que Centrar/Al suelo)
+    refreshDependentCloners(entry.id);
   });
   inp.addEventListener('change', () => pushHistory());
 });
@@ -1858,6 +1888,7 @@ function updateTransformInputs() {
     const val = parseFloat(inp.value);
     if (!isNaN(val)) entry.mesh.rotation[axes[idx]] = THREE.MathUtils.degToRad(val);
     refreshSplinePointHandles();
+    refreshDependentCloners(entry.id);
   });
   inp.addEventListener('change', () => pushHistory());
 });
@@ -1894,6 +1925,7 @@ function updateTransformInputs() {
       updateTransformInputs();
       updateHandles(selectedId);
       refreshSplinePointHandles();
+      refreshDependentCloners(entry.id);
     }
   });
   inp.addEventListener('change', () => pushHistory());
@@ -1927,49 +1959,38 @@ const loftPropsRow = document.getElementById('loftPropsRow');
 const loftTargetSelect = document.getElementById('loftTargetSelect');
 const loftApplyBtn = document.getElementById('loftApplyBtn');
 
-function rebuildPrimitiveGeometry(entry) {
-  if (!entry || !PRIM_SPECS[entry.kind] || entry.sculpted) return;
-  const params = resolvePrimParams(entry.kind, entry.primParams);
-  entry.primParams = params;
-  const nextGeo = geometryFor(entry.kind, params);
+function refreshDependentCloners(targetId) {
+  if (targetId == null) return;
+  sceneObjects.forEach(c => {
+    if ((c.clonerMode === 'object' && c.clonerObjId === targetId) ||
+        (c.clonerMode === 'spline' && c.clonerSplineId === targetId)) {
+      updateClonerLive(c);
+    }
+  });
+}
+
+function rebuildSplinePresetGeometry(entry) {
+  if (!entry || entry.kind !== 'spline' || !entry.splinePreset || !SPLINE_PRESETS[entry.splinePreset]) return;
+  const params = resolveSplineParams(entry.splinePreset, entry.splineParams);
+  entry.splineParams = params;
+  const data = generateSplinePresetData(entry.splinePreset, params);
+  if (!data) return;
+  entry.splinePoints = data.points;
+  entry.closed = !!data.closed;
+  entry.splineSharp = data.sharp;
+  const nextGeo = buildSplineLineGeometry(data.points, data.closed, data.sharp);
   if (entry.mesh.geometry) entry.mesh.geometry.dispose();
   entry.mesh.geometry = nextGeo;
-  if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
-    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!params.openEnded;
-    entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
+  if (splineEditingId === entry.id && typeof rebuildSplineEditHandles === 'function') {
+    rebuildSplineEditHandles(entry);
   }
   updateTransformInputs();
   updateHandles(entry.id);
-  if (entry.parentId != null) {
-    const p = sceneObjects.get(entry.parentId);
-    if (p && p.clonerMode) updateClonerLive(p);
-  }
+  refreshDependentCloners(entry.id);
 }
 
-function renderPrimParamsSection(entry) {
-  if (!primParamsSection || !primParamsBody) return;
-  const spec = PRIM_SPECS[entry.kind];
-  if (!spec) {
-    primParamsSection.style.display = 'none';
-    primParamsBody.innerHTML = '';
-    return;
-  }
-  primParamsSection.style.display = 'flex';
-  if (primParamsTitle) primParamsTitle.textContent = 'Parámetros · ' + getOutlinerDisplayName(entry);
-  primParamsBody.innerHTML = '';
-
-  if (entry.sculpted) {
-    const note = document.createElement('div');
-    note.style.cssText = 'font-size:11px; color:#9e9e9e; line-height:1.35;';
-    note.textContent = 'Esta figura fue esculpida o modificada a mano; sus parámetros de primitiva están bloqueados para no perder los cambios.';
-    primParamsBody.appendChild(note);
-    return;
-  }
-
-  const params = resolvePrimParams(entry.kind, entry.primParams);
-  entry.primParams = params;
-
-  spec.fields.forEach(f => {
+function renderParamFields(fields, params, onChange) {
+  fields.forEach(f => {
     if (f.type === 'checkbox') {
       const row = document.createElement('div');
       row.className = 'prop-row-inline';
@@ -1979,9 +2000,8 @@ function renderPrimParamsSection(entry) {
       inp.type = 'checkbox';
       inp.checked = !!params[f.key];
       inp.addEventListener('change', () => {
-        entry.primParams[f.key] = inp.checked;
-        rebuildPrimitiveGeometry(entry);
-        pushHistory();
+        params[f.key] = inp.checked;
+        onChange(true);
       });
       row.appendChild(lbl);
       row.appendChild(inp);
@@ -2002,9 +2022,8 @@ function renderPrimParamsSection(entry) {
       });
       sel.value = params[f.key];
       sel.addEventListener('change', () => {
-        entry.primParams[f.key] = sel.value;
-        rebuildPrimitiveGeometry(entry);
-        pushHistory();
+        params[f.key] = sel.value;
+        onChange(true);
       });
       row.appendChild(lbl);
       row.appendChild(sel);
@@ -2025,15 +2044,74 @@ function renderPrimParamsSection(entry) {
       inp.value = String(params[f.key]);
       inp.addEventListener('input', () => {
         const v = parseFloat(inp.value);
-        entry.primParams[f.key] = v;
+        params[f.key] = v;
         valSpan.textContent = String(v);
-        rebuildPrimitiveGeometry(entry);
+        onChange(false);
       });
       inp.addEventListener('change', () => pushHistory());
       row.appendChild(lbl);
       row.appendChild(inp);
       primParamsBody.appendChild(row);
     }
+  });
+}
+
+function rebuildPrimitiveGeometry(entry) {
+  if (!entry || !PRIM_SPECS[entry.kind] || entry.sculpted) return;
+  const params = resolvePrimParams(entry.kind, entry.primParams);
+  entry.primParams = params;
+  const nextGeo = geometryFor(entry.kind, params);
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = nextGeo;
+  if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
+    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!params.openEnded;
+    entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
+  }
+  updateTransformInputs();
+  updateHandles(entry.id);
+  if (entry.parentId != null) {
+    const p = sceneObjects.get(entry.parentId);
+    if (p && p.clonerMode) updateClonerLive(p);
+  }
+  refreshDependentCloners(entry.id);
+}
+
+function renderPrimParamsSection(entry) {
+  if (!primParamsSection || !primParamsBody) return;
+  const spec = PRIM_SPECS[entry.kind];
+  const splineSpec = entry.kind === 'spline' && entry.splinePreset ? SPLINE_PRESETS[entry.splinePreset] : null;
+  if (!spec && !splineSpec) {
+    primParamsSection.style.display = 'none';
+    primParamsBody.innerHTML = '';
+    return;
+  }
+  primParamsSection.style.display = 'flex';
+  if (primParamsTitle) primParamsTitle.textContent = 'Parámetros · ' + getOutlinerDisplayName(entry);
+  primParamsBody.innerHTML = '';
+
+  if (splineSpec) {
+    const params = resolveSplineParams(entry.splinePreset, entry.splineParams);
+    entry.splineParams = params;
+    renderParamFields(splineSpec.fields, params, (commit) => {
+      rebuildSplinePresetGeometry(entry);
+      if (commit) pushHistory();
+    });
+    return;
+  }
+
+  if (entry.sculpted) {
+    const note = document.createElement('div');
+    note.style.cssText = 'font-size:11px; color:#9e9e9e; line-height:1.35;';
+    note.textContent = 'Esta figura fue esculpida o modificada a mano; sus parámetros de primitiva están bloqueados para no perder los cambios.';
+    primParamsBody.appendChild(note);
+    return;
+  }
+
+  const params = resolvePrimParams(entry.kind, entry.primParams);
+  entry.primParams = params;
+  renderParamFields(spec.fields, params, (commit) => {
+    rebuildPrimitiveGeometry(entry);
+    if (commit) pushHistory();
   });
 }
 
@@ -2238,6 +2316,12 @@ function selectObject(id) {
         const clonerSplineRow = document.getElementById('clonerSplineRow');
         const clonerSplineSelect = document.getElementById('clonerSplineSelect');
         const clonerSplineAlignCheck = document.getElementById('clonerSplineAlignCheck');
+        const clonerObjectRow = document.getElementById('clonerObjectRow');
+        const clonerObjSelect = document.getElementById('clonerObjSelect');
+        const clonerObjDistSelect = document.getElementById('clonerObjDistSelect');
+        const clonerObjOffsetInput = document.getElementById('clonerObjOffsetInput');
+        const clonerObjOffsetVal = document.getElementById('clonerObjOffsetVal');
+        const clonerObjAlignCheck = document.getElementById('clonerObjAlignCheck');
         const clonerGridXInput = document.getElementById('clonerGridXInput');
         const clonerGridYInput = document.getElementById('clonerGridYInput');
         const clonerGridZInput = document.getElementById('clonerGridZInput');
@@ -2248,10 +2332,12 @@ function selectObject(id) {
         const clonerGridRotVal = document.getElementById('clonerGridRotVal');
         const clonerGridRotAxisSelect = document.getElementById('clonerGridRotAxisSelect');
 
-        if (clonerModeSelect) clonerModeSelect.value = clonerEntry.clonerMode || 'linear';
+        const modeNow = clonerEntry.clonerMode || 'linear';
+        if (clonerModeSelect) clonerModeSelect.value = modeNow;
         const curCount = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
         if (clonerCountInput) {
-          if (curCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(curCount);
+          const baseMax = modeNow === 'object' ? 200 : 64;
+          clonerCountInput.max = String(Math.max(baseMax, curCount));
           clonerCountInput.value = curCount;
         }
         if (clonerCountVal) clonerCountVal.textContent = curCount;
@@ -2324,11 +2410,28 @@ function selectObject(id) {
         }
         if (clonerSplineAlignCheck) clonerSplineAlignCheck.checked = clonerEntry.clonerSplineAlign !== false;
 
-        const modeNow = clonerEntry.clonerMode || 'linear';
+        if (clonerObjSelect) {
+          clonerObjSelect.innerHTML = '<option value="">Elegir objeto destino...</option>';
+          const blockedIds = new Set(getSubtreeIds(clonerEntry.id));
+          sceneObjects.forEach(cand => {
+            if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+            const opt = document.createElement('option');
+            opt.value = String(cand.id);
+            opt.textContent = getOutlinerDisplayName(cand);
+            clonerObjSelect.appendChild(opt);
+          });
+          clonerObjSelect.value = clonerEntry.clonerObjId != null ? String(clonerEntry.clonerObjId) : '';
+        }
+        if (clonerObjDistSelect) clonerObjDistSelect.value = clonerEntry.clonerObjDist || 'vertices';
+        if (clonerObjOffsetInput) clonerObjOffsetInput.value = clonerEntry.clonerObjOffset || 0;
+        if (clonerObjOffsetVal) clonerObjOffsetVal.textContent = clonerEntry.clonerObjOffset || 0;
+        if (clonerObjAlignCheck) clonerObjAlignCheck.checked = clonerEntry.clonerObjAlign !== false;
+
         if (clonerLinearRow) clonerLinearRow.style.display = modeNow === 'linear' ? 'flex' : 'none';
         if (clonerCircularRow) clonerCircularRow.style.display = modeNow === 'circular' ? 'flex' : 'none';
         if (clonerGridRow) clonerGridRow.style.display = modeNow === 'grid' ? 'flex' : 'none';
         if (clonerSplineRow) clonerSplineRow.style.display = modeNow === 'spline' ? 'flex' : 'none';
+        if (clonerObjectRow) clonerObjectRow.style.display = modeNow === 'object' ? 'flex' : 'none';
       }
     }
 
@@ -3643,6 +3746,7 @@ transform.addEventListener('dragging-changed', (e) => {
     if (snapEnabled && selectedId != null) {
       applyLiveFurnitureSnap(selectedId);
     }
+    if (selectedId != null) refreshDependentCloners(selectedId);
     clearDimensionHUD();
     pushHistory();
   }
@@ -4182,6 +4286,59 @@ function updateClonerLive(clonerEntry) {
         }
       }
     }
+  } else if (mode === 'object') {
+    const targetObj = clonerEntry.clonerObjId != null ? sceneObjects.get(clonerEntry.clonerObjId) : null;
+    if (targetObj && targetObj.mesh) {
+      const distMode = clonerEntry.clonerObjDist || 'vertices';
+      const align = clonerEntry.clonerObjAlign !== false;
+      const offsetMm = clonerEntry.clonerObjOffset || 0;
+      const anchors = sampleMeshClonerAnchors(targetObj.mesh, count + 1, distMode, offsetMm);
+      if (anchors.length > 0) {
+        const upRef = new THREE.Vector3(0, 1, 0);
+        const parentWorldQuat = new THREE.Quaternion();
+        clonerEntry.mesh.getWorldQuaternion(parentWorldQuat);
+        const parentWorldQuatInv = parentWorldQuat.clone().invert();
+        const baseLocalQuat = src.mesh.quaternion.clone();
+        const baseWorldQuat = parentWorldQuat.clone().multiply(baseLocalQuat);
+
+        for (let i = 1; i < anchors.length; i++) {
+          const anc = anchors[i];
+          const pos = anc.position.clone();
+          if (rndPosAmt) {
+            pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+            pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+            pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+          }
+          const newId = cloneEntryAt(src, pos);
+          const e = sceneObjects.get(newId);
+          if (e) {
+            if (align) {
+              const qWorld = new THREE.Quaternion().setFromUnitVectors(upRef, anc.normal).multiply(baseWorldQuat);
+              e.mesh.quaternion.copy(qWorld);
+            }
+            e.clonerCloneIndex = rndIdx;
+            e.clonerCloneTotal = Math.max(1, anchors.length - 1);
+            if (rndRotAmt) {
+              e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+              e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+              e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+            }
+            if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+            clonerEntry.mesh.attach(e.mesh);
+            e.parentId = clonerEntry.id;
+            clonerEntry.clonerChildIds.push(newId);
+            rndIdx++;
+          }
+        }
+        // Place original source in anchor slot 0 after clones copy unrotated base
+        const anc0 = anchors[0];
+        src.mesh.position.copy(clonerEntry.mesh.worldToLocal(anc0.position.clone()));
+        if (align) {
+          const qWorld0 = new THREE.Quaternion().setFromUnitVectors(upRef, anc0.normal).multiply(baseWorldQuat);
+          src.mesh.quaternion.copy(parentWorldQuatInv.clone().multiply(qWorld0));
+        }
+      }
+    }
   }
 
   renderLayerList();
@@ -4312,10 +4469,12 @@ if (clonerModeSelect) {
     const clonerCircularRow = document.getElementById('clonerCircularRow');
     const clonerGridRow = document.getElementById('clonerGridRow');
     const clonerSplineRow = document.getElementById('clonerSplineRow');
+    const clonerObjectRow = document.getElementById('clonerObjectRow');
     if (clonerLinearRow) clonerLinearRow.style.display = cloner.clonerMode === 'linear' ? 'flex' : 'none';
     if (clonerCircularRow) clonerCircularRow.style.display = cloner.clonerMode === 'circular' ? 'flex' : 'none';
     if (clonerGridRow) clonerGridRow.style.display = cloner.clonerMode === 'grid' ? 'flex' : 'none';
     if (clonerSplineRow) clonerSplineRow.style.display = cloner.clonerMode === 'spline' ? 'flex' : 'none';
+    if (clonerObjectRow) clonerObjectRow.style.display = cloner.clonerMode === 'object' ? 'flex' : 'none';
     if (cloner.clonerMode === 'grid') {
       if (cloner.gridX == null) cloner.gridX = 3;
       if (cloner.gridY == null) cloner.gridY = 1;
@@ -4346,16 +4505,80 @@ if (clonerModeSelect) {
       if (firstCurve) cloner.clonerSplineId = firstCurve.id;
       const sel = document.getElementById('clonerSplineSelect');
       if (sel && firstCurve) sel.value = String(firstCurve.id);
+    } else if (cloner.clonerMode === 'object') {
+      const blockedIds = new Set(getSubtreeIds(cloner.id));
+      const sel = document.getElementById('clonerObjSelect');
+      if (sel) {
+        sel.innerHTML = '<option value="">Elegir objeto destino...</option>';
+        sceneObjects.forEach(cand => {
+          if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          sel.appendChild(opt);
+        });
+      }
+      if (cloner.clonerObjId == null) {
+        const firstMesh = Array.from(sceneObjects.values()).find(c => !blockedIds.has(c.id) && isSolidBooleanCandidate(c) && !c.clonerMode);
+        if (firstMesh) cloner.clonerObjId = firstMesh.id;
+      }
+      if (sel && cloner.clonerObjId != null) sel.value = String(cloner.clonerObjId);
+      if (!cloner.clonerCount || cloner.clonerCount < 12) cloner.clonerCount = 36;
     }
     if (clonerCountInput) {
-      if (cloner.clonerCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(cloner.clonerCount);
+      const baseMax = cloner.clonerMode === 'object' ? 200 : 64;
+      clonerCountInput.max = String(Math.max(baseMax, cloner.clonerCount || 3));
       clonerCountInput.value = cloner.clonerCount != null ? cloner.clonerCount : 3;
     }
     if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount != null ? cloner.clonerCount : 3;
-    const modeLabel = cloner.clonerMode === 'grid' ? 'Cuadrícula' : cloner.clonerMode === 'circular' ? 'Circular' : cloner.clonerMode === 'spline' ? 'Sobre Curva' : 'Lineal';
-    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(Lineal|Circular|Cuadrícula|Sobre Curva)/, `🔁 ${modeLabel}`);
+    const modeLabel = cloner.clonerMode === 'grid' ? 'Cuadrícula' : cloner.clonerMode === 'circular' ? 'Circular' : cloner.clonerMode === 'spline' ? 'Sobre Curva' : cloner.clonerMode === 'object' ? 'Sobre Objeto' : 'Lineal';
+    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(Lineal|Circular|Cuadrícula|Sobre Curva|Sobre Objeto)/, `🔁 ${modeLabel}`);
     updateClonerLive(cloner);
     renderLayerList();
+    pushHistory();
+  });
+}
+
+const clonerObjSelectEl = document.getElementById('clonerObjSelect');
+const clonerObjDistEl = document.getElementById('clonerObjDistSelect');
+const clonerObjOffsetEl = document.getElementById('clonerObjOffsetInput');
+const clonerObjOffsetValEl = document.getElementById('clonerObjOffsetVal');
+const clonerObjAlignEl = document.getElementById('clonerObjAlignCheck');
+
+if (clonerObjSelectEl) {
+  clonerObjSelectEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjId = clonerObjSelectEl.value ? parseInt(clonerObjSelectEl.value, 10) : null;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerObjDistEl) {
+  clonerObjDistEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjDist = clonerObjDistEl.value;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerObjOffsetEl) {
+  clonerObjOffsetEl.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjOffset = parseFloat(clonerObjOffsetEl.value) || 0;
+    if (clonerObjOffsetValEl) clonerObjOffsetValEl.textContent = cloner.clonerObjOffset;
+    updateClonerLive(cloner);
+  });
+  clonerObjOffsetEl.addEventListener('change', () => pushHistory());
+}
+if (clonerObjAlignEl) {
+  clonerObjAlignEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjAlign = clonerObjAlignEl.checked;
+    updateClonerLive(cloner);
     pushHistory();
   });
 }
@@ -5873,6 +6096,12 @@ function snapshotEntry(e) {
       gridRotAxis: e.gridRotAxis || null,
       clonerSplineId: e.clonerSplineId != null ? e.clonerSplineId : null,
       clonerSplineAlign: e.clonerSplineAlign !== false,
+      clonerObjId: e.clonerObjId != null ? e.clonerObjId : null,
+      clonerObjDist: e.clonerObjDist || 'vertices',
+      clonerObjAlign: e.clonerObjAlign !== false,
+      clonerObjOffset: e.clonerObjOffset != null ? e.clonerObjOffset : 0,
+      splinePreset: e.splinePreset || null,
+      splineParams: e.splineParams ? { ...e.splineParams } : null,
       primParams: e.primParams ? { ...e.primParams } : null,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
@@ -6053,6 +6282,12 @@ function buildEntryFromSnapshot(s) {
     gridRotAxis: s.gridRotAxis || null,
     clonerSplineId: s.clonerSplineId != null ? s.clonerSplineId : null,
     clonerSplineAlign: s.clonerSplineAlign !== false,
+    clonerObjId: s.clonerObjId != null ? s.clonerObjId : null,
+    clonerObjDist: s.clonerObjDist || 'vertices',
+    clonerObjAlign: s.clonerObjAlign !== false,
+    clonerObjOffset: s.clonerObjOffset != null ? s.clonerObjOffset : 0,
+    splinePreset: s.splinePreset || null,
+    splineParams: s.splineParams ? { ...s.splineParams } : undefined,
     primParams: s.primParams ? { ...s.primParams } : undefined,
     symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
     symAxis: s.symAxis, symOffset: s.symOffset,
@@ -6231,6 +6466,7 @@ function deepCloneSubtree(rootId) {
     dst.clonerSourceId = remap(dst.clonerSourceId);
     if (Array.isArray(dst.clonerChildIds)) dst.clonerChildIds = dst.clonerChildIds.map(remap).filter(v => v != null);
     dst.clonerSplineId = remap(dst.clonerSplineId) || dst.clonerSplineId;
+    dst.clonerObjId = remap(dst.clonerObjId) || dst.clonerObjId;
     dst.symmetrySourceId = remap(dst.symmetrySourceId);
     dst.isMirrorOf = remap(dst.isMirrorOf);
     dst.textSplineTargetId = remap(dst.textSplineTargetId);
@@ -6654,7 +6890,7 @@ importJsonInput.addEventListener('change', (e) => {
 });
 
 // --- Botones "Agregar" ---
-document.querySelectorAll('.abtn').forEach(btn => {
+document.querySelectorAll('.abtn, .spline-preset-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     // La Calcomania no tiene sentido "en blanco" -- pide el archivo PNG de
     // una vez (mismo criterio que "Cargar HDRI..."), y solo se crea la
@@ -9455,6 +9691,10 @@ const arrayGridOpts     = document.getElementById('arrayGridOpts');
 const arraySplineOpts   = document.getElementById('arraySplineOpts');
 const arraySplineTarget = document.getElementById('arraySplineTarget');
 const arraySplineAlign  = document.getElementById('arraySplineAlign');
+const arrayObjectOpts   = document.getElementById('arrayObjectOpts');
+const arrayObjTarget    = document.getElementById('arrayObjTarget');
+const arrayObjDist      = document.getElementById('arrayObjDist');
+const arrayObjAlign     = document.getElementById('arrayObjAlign');
 const arrayApplyBtn  = document.getElementById('arrayApplyBtn');
 const arrayCancelBtn = document.getElementById('arrayCancelBtn');
 const arrayCloneBtn  = document.getElementById('arrayCloneBtn');
@@ -9466,6 +9706,11 @@ if (arrayMode) {
     arrayCircularOpts.style.display = arrayMode.value === 'circular' ? 'flex' : 'none';
     arrayGridOpts.style.display     = arrayMode.value === 'grid'     ? 'flex' : 'none';
     if (arraySplineOpts) arraySplineOpts.style.display = arrayMode.value === 'spline' ? 'flex' : 'none';
+    if (arrayObjectOpts) arrayObjectOpts.style.display = arrayMode.value === 'object' ? 'flex' : 'none';
+    if (arrayCount) {
+      arrayCount.max = arrayMode.value === 'object' ? '250' : '100';
+      if (arrayMode.value === 'object' && parseInt(arrayCount.value, 10) <= 8) arrayCount.value = '36';
+    }
   });
 }
 
@@ -9496,6 +9741,25 @@ if (arrayCloneBtn) {
         opt.value = '';
         opt.textContent = 'No hay curvas en la escena';
         arraySplineTarget.appendChild(opt);
+      }
+    }
+    if (arrayObjTarget) {
+      arrayObjTarget.innerHTML = '';
+      const blockedIds = new Set(getSubtreeIds(selectedId));
+      let hasTarget = false;
+      sceneObjects.forEach(cand => {
+        if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+        hasTarget = true;
+        const opt = document.createElement('option');
+        opt.value = String(cand.id);
+        opt.textContent = getOutlinerDisplayName(cand);
+        arrayObjTarget.appendChild(opt);
+      });
+      if (!hasTarget) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No hay otro objeto sólido';
+        arrayObjTarget.appendChild(opt);
       }
     }
     arrayModal.classList.add('show');
@@ -9564,7 +9828,7 @@ if (arrayApplyBtn) {
     if (!src) { arrayModal.classList.remove('show'); return; }
 
     const mode  = arrayMode.value;
-    const count = Math.max(1, Math.min(100, parseInt(arrayCount.value) || 3));
+    const count = Math.max(1, Math.min(250, parseInt(arrayCount.value) || 3));
     const srcPos = new THREE.Vector3();
     src.mesh.getWorldPosition(srcPos);
     const srcLabel = src.name || KIND_LABEL[src.kind] || src.kind;
@@ -9739,6 +10003,38 @@ if (arrayApplyBtn) {
         clonerChildIds: [],
         clonerSplineId: targetId,
         clonerSplineAlign: align
+      });
+      const clonerEntry = sceneObjects.get(nullId);
+      if (clonerEntry) {
+        const lc = clonerEntry.mesh.worldToLocal(origWorld);
+        clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+        clonerEntry.clonerOriginQuat = origQuat;
+      }
+      updateClonerLive(clonerEntry);
+      renderLayerList();
+      selectObject(nullId);
+      pushHistory();
+    } else if (mode === 'object') {
+      const targetId = arrayObjTarget && arrayObjTarget.value ? parseInt(arrayObjTarget.value, 10) : null;
+      const targetObj = targetId != null ? sceneObjects.get(targetId) : null;
+      if (!targetObj || !targetObj.mesh) {
+        showToast('Elegí otro objeto sólido (ej: Esfera) para clonar encima.', 'error');
+        arrayModal.classList.remove('show');
+        return;
+      }
+      const distMode = arrayObjDist ? arrayObjDist.value : 'vertices';
+      const align = arrayObjAlign ? arrayObjAlign.checked : true;
+      const origWorld = srcPos.clone();
+      const origQuat = src.mesh.quaternion.toArray();
+      const nullId = groupIds([selectedId], `🔁 Sobre Objeto (${srcLabel})`, {
+        clonerMode: 'object',
+        clonerCount: count,
+        clonerSourceId: selectedId,
+        clonerChildIds: [],
+        clonerObjId: targetId,
+        clonerObjDist: distMode,
+        clonerObjAlign: align,
+        clonerObjOffset: 0
       });
       const clonerEntry = sceneObjects.get(nullId);
       if (clonerEntry) {
