@@ -262,11 +262,14 @@ export function sampleMeshClonerAnchors(targetObj, count, distMode = 'vertices',
   targetObj.updateMatrixWorld(true);
 
   const meshes = [];
-  targetObj.traverse(child => {
-    if (child.isMesh && child.geometry && child.geometry.attributes && child.geometry.attributes.position) {
-      meshes.push(child);
+  const walk = (obj) => {
+    if (!obj || (obj.userData && obj.userData.isEditorOverlay)) return;
+    if (obj.isMesh && obj.geometry && obj.geometry.attributes && obj.geometry.attributes.position) {
+      meshes.push(obj);
     }
-  });
+    if (obj.children) obj.children.forEach(walk);
+  };
+  walk(targetObj);
   if (!meshes.length) return [];
 
   if (distMode === 'surface') {

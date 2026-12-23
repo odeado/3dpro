@@ -149,28 +149,56 @@ document.querySelectorAll('.prop-section-header').forEach(hdr => {
   });
 });
 
-// Unified dropdown click handler (hover on desktop, click on touch/desktop)
+function closeAllDropdowns() {
+  document.querySelectorAll('.dropdown').forEach(d => {
+    d.classList.remove('active');
+    d.classList.remove('show');
+  });
+}
+
+// Unified dropdown click + desktop menu-bar hover-switch handler
 document.querySelectorAll('.dropbtn').forEach(btn => {
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const dropdown = btn.closest('.dropdown');
     const wasOpen = dropdown && (dropdown.classList.contains('active') || dropdown.classList.contains('show'));
-    document.querySelectorAll('.dropdown').forEach(d => {
-      d.classList.remove('active');
-      d.classList.remove('show');
-    });
+    closeAllDropdowns();
     if (dropdown && !wasOpen) {
+      dropdown.classList.add('active');
+      dropdown.classList.add('show');
+    }
+  });
+  btn.addEventListener('pointerenter', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const anyOpen = document.querySelector('.dropdown.active, .dropdown.show');
+    const dropdown = btn.closest('.dropdown');
+    if (anyOpen && dropdown && anyOpen !== dropdown) {
+      closeAllDropdowns();
       dropdown.classList.add('active');
       dropdown.classList.add('show');
     }
   });
 });
 
-window.addEventListener('click', () => {
-  document.querySelectorAll('.dropdown').forEach(d => {
-    d.classList.remove('active');
-    d.classList.remove('show');
+document.querySelectorAll('.dropdown-content button').forEach(itemBtn => {
+  itemBtn.addEventListener('click', () => {
+    closeAllDropdowns();
+    if (typeof itemBtn.blur === 'function') itemBtn.blur();
   });
+});
+
+window.addEventListener('pointerdown', (e) => {
+  if (!e.target || !e.target.closest || !e.target.closest('.dropdown')) {
+    closeAllDropdowns();
+  }
+  if (quickAddMenu && quickAddMenu.classList.contains('open')) {
+    const inQa = e.target && e.target.closest && (
+      e.target.closest('#quickAddMenu') ||
+      e.target.closest('#quickAddTriggerBtn') ||
+      e.target.closest('#leftQuickAddBtn')
+    );
+    if (!inQa) closeQuickAddMenu();
+  }
 });
 
 const scene = new THREE.Scene();
@@ -841,9 +869,17 @@ function nextPlacement() {
   return p;
 }
 
+function ensureObjectModeForInsert() {
+  if (typeof toolMode !== 'undefined' &&
+      (toolMode === 'edit' || toolMode === 'rig' || toolMode === 'sculpt' || toolMode === 'spline' || toolMode === 'hair')) {
+    setMode(lastObjectTransformMode || 'translate');
+  }
+}
+
 function addSplinePreset(presetKey) {
   const spec = SPLINE_PRESETS[presetKey];
   if (!spec) return;
+  ensureObjectModeForInsert();
   const splineParams = resolveSplineParams(presetKey, {});
   const data = generateSplinePresetData(presetKey, splineParams);
   if (!data) return;
@@ -864,12 +900,12 @@ function addSplinePreset(presetKey) {
   });
   renderLayerList();
   selectObject(id);
-  if (toolMode === 'spline') setMode('translate');
   pushHistory();
 }
 
 function addPrimitive(kind) {
   if (kind && kind.startsWith('spline-')) { addSplinePreset(kind); return; }
+  ensureObjectModeForInsert();
   if (kind === 'text') { addTextPrimitive(); return; }
   if (kind === 'light-point' || kind === 'light-spot') { addLight(kind); return; }
   const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
@@ -1360,6 +1396,7 @@ async function addDecalWithFile(file) {
     showToast('No se pudo cargar esa imagen. ¿Es un PNG válido?', 'error');
     return;
   }
+  ensureObjectModeForInsert();
   const built = buildObject('decal');
   applyTextureToMaterial(built.node.material, loaded.texture);
   // El Plano base nace cuadrado (ver geometryFor) -- si la imagen es
@@ -1554,6 +1591,15 @@ function disposeEntry(entry) {
 function removeObject(id) {
   const entry = sceneObjects.get(id);
   if (!entry) return;
+  if (toolMode === 'edit' && editEntryId === id) {
+    setMode(lastObjectTransformMode || 'translate');
+  }
+  if (rigEntryId === id) {
+    if (activeRig) { activeRig.dispose(null); activeRig = null; }
+    rigEntryId = null;
+    selectedRigJointId = null;
+    if (toolMode === 'rig') setMode(lastObjectTransformMode || 'translate');
+  }
   sceneObjects.forEach(child => {
     if (child.parentId === id) {
       scene.attach(child.mesh); // conserva su posicion/rotacion/escala en el mundo
@@ -2222,13 +2268,17 @@ function applyLoftFromEntries(splineEntries) {
 }
 
 function syncTransformGizmo(entry) {
-  // En modo Curva el gizmo clasico (flechas de mover) no tiene sentido --
-  // ahi se arrastran las bolitas de los puntos, no el objeto entero -- y
-  // mostrarlo de encima solo ensucia la vista (se superponia con las
-  // bolitas y la guia del eje). Mismo criterio que ya usan Esculpir/Pelo.
-  if (entry && toolMode !== 'sculpt' && toolMode !== 'hair' && toolMode !== 'scale' && toolMode !== 'spline') {
+  // En modo Curva, Edicion de caras, Huesos, Esculpir o Pelo el gizmo clasico
+  // del objeto entero no debe superponerse con los controles propios del modo.
+  if (entry &&
+      toolMode !== 'sculpt' &&
+      toolMode !== 'hair' &&
+      toolMode !== 'scale' &&
+      toolMode !== 'spline' &&
+      toolMode !== 'edit' &&
+      toolMode !== 'rig') {
     transform.attach(entry.mesh);
-  } else {
+  } else if (toolMode !== 'rig') {
     transform.detach();
   }
 }
@@ -6371,6 +6421,13 @@ function buildEntryFromSnapshot(s) {
 
 function rebuildSceneFrom(snap) {
   transform.detach();
+  clearEditOverlays();
+  if (activeRig) {
+    activeRig.dispose(null);
+    activeRig = null;
+    rigEntryId = null;
+    selectedRigJointId = null;
+  }
   sceneObjects.forEach(e => { scene.remove(e.mesh); disposeEntry(e); });
   sceneObjects.clear();
   hairGroupId = null;
@@ -6393,9 +6450,23 @@ function rebuildSceneFrom(snap) {
 
 function restoreSnapshot(snap) {
   const prevSelectedId = selectedId;
+  const wasEdit = toolMode === 'edit';
+  const wasRig = toolMode === 'rig';
   rebuildSceneFrom(snap);
   if (prevSelectedId != null && sceneObjects.has(prevSelectedId)) {
     selectObject(prevSelectedId);
+    const restored = sceneObjects.get(prevSelectedId);
+    if (wasEdit && restored && isSolidBooleanCandidate(restored)) {
+      editEntryId = restored.id;
+      editSelectedGroups = new Set();
+      refreshEditOverlays();
+    } else if (wasRig && restored && isSolidBooleanCandidate(restored)) {
+      enterRigMode(restored);
+    } else if (wasEdit || wasRig) {
+      setMode(lastObjectTransformMode || 'translate');
+    }
+  } else if (wasEdit || wasRig) {
+    setMode(lastObjectTransformMode || 'translate');
   }
   updateHistoryButtons();
 }
@@ -9078,10 +9149,20 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (transform.dragging) return;
   if (toolMode === 'hair' || toolMode === 'spline') return; // en modo Pelo/Curva, tocar dibuja -- no selecciona
   if (toolMode === 'edit') {
-    if (handleEditModePick(e.clientX, e.clientY, e.shiftKey)) return;
+    if (editEntryId == null || !sceneObjects.has(editEntryId)) {
+      setMode(lastObjectTransformMode || 'translate');
+      onPick(e.clientX, e.clientY);
+      return;
+    }
+    handleEditModePick(e.clientX, e.clientY, e.shiftKey);
     return;
   }
   if (toolMode === 'rig') {
+    if (rigEntryId == null || !sceneObjects.has(rigEntryId)) {
+      setMode(lastObjectTransformMode || 'translate');
+      onPick(e.clientX, e.clientY);
+      return;
+    }
     handleRigModePick(e.clientX, e.clientY);
     return;
   }
@@ -9420,6 +9501,7 @@ function refreshEditOverlays() {
   const wireGeo = buildCleanQuadWireGeometry(editTopo);
   const wireMat = new THREE.LineBasicMaterial({ color: 0x161920, transparent: true, opacity: 0.85, depthTest: true });
   editWireMesh = new THREE.LineSegments(wireGeo, wireMat);
+  editWireMesh.userData.isEditorOverlay = true;
   editWireMesh.renderOrder = 10;
   editWireMesh.raycast = () => {};
   entry.mesh.add(editWireMesh);
@@ -9437,6 +9519,7 @@ function refreshEditOverlays() {
       polygonOffsetUnits: -2
     });
     editHighlightMesh = new THREE.Mesh(hiGeo, hiMat);
+    editHighlightMesh.userData.isEditorOverlay = true;
     editHighlightMesh.renderOrder = 11;
     editHighlightMesh.raycast = () => {};
     entry.mesh.add(editHighlightMesh);
@@ -9444,6 +9527,7 @@ function refreshEditOverlays() {
     const bGeo = buildEditSelectionBorderGeometry(editTopo, editSelectedGroups, sym);
     const bMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: true });
     editBorderMesh = new THREE.LineSegments(bGeo, bMat);
+    editBorderMesh.userData.isEditorOverlay = true;
     editBorderMesh.renderOrder = 12;
     editBorderMesh.raycast = () => {};
     entry.mesh.add(editBorderMesh);

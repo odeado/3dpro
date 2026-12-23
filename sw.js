@@ -1,21 +1,20 @@
-// Service worker: intenta siempre la red primero (para que un push nuevo
-// se vea al toque) y solo si no hay conexion usa lo que tenga guardado en
-// cache -- al reves de "cache primero" (que fue lo que hizo que la version
-// vieja se quedara pegada la primera vez). Cada vez que se cambian estos
-// archivos hay que subir el numero de CACHE_NAME una vez mas, asi el
-// activate() de abajo tira a la basura la cache anterior.
-const CACHE_NAME = 'editor3d-v58';
+// Service worker: red primero con revalidación para HTML/JS (evita que quede
+// mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
+// y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
+const CACHE_NAME = 'editor3d-v59';
 const ASSETS = [
-  './', './index.html', './main.js',
+  './', './index.html', './main.js', './main.js?v=59',
   './vendor/three.module.js', './vendor/three.core.js',
-  './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js', './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/EditMode.js', './vendor/RigMode.js',
+  './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js',
+  './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/EditMode.js', './vendor/RigMode.js',
   './vendor/three-addons/OrbitControls.js', './vendor/three-addons/TransformControls.js',
-  './vendor/three-addons/loaders/FontLoader.js', './vendor/three-addons/geometries/TextGeometry.js',
+  './vendor/three-addons/loaders/FontLoader.js', './vendor/three-addons/loaders/HDRLoader.js',
+  './vendor/three-addons/geometries/TextGeometry.js',
   './vendor/fonts/helvetiker_regular.typeface.json', './vendor/fonts/helvetiker_bold.typeface.json',
   './vendor/fonts/optimer_regular.typeface.json', './vendor/fonts/gentilis_regular.typeface.json',
   './vendor/fonts/droid_sans_regular.typeface.json',
   './manifest.json',
-  './icons/icon-192.png', './icons/icon-512.png'
+  './icons/icon-32.png', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'
 ];
 
 self.addEventListener('install', (e) => {
@@ -31,15 +30,27 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.origin !== self.location.origin) return;
+
+  const isCodeOrHtml =
+    e.request.mode === 'navigate' ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('/');
+
+  const fetchOpts = isCodeOrHtml ? { cache: 'no-cache' } : {};
+
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, fetchOpts)
       .then(res => {
-        // Se guarda una copia fresca en cache de paso, para el dia que
-        // se abra sin internet.
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then(cache => cache.put(e.request, copy));
+        if (res && res.ok && res.status === 200) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(cache => cache.put(e.request, copy));
+        }
         return res;
       })
-      .catch(() => caches.match(e.request))
+      .catch(() => caches.match(e.request, { ignoreSearch: false }).then(m => m || caches.match(e.request, { ignoreSearch: true })))
   );
 });

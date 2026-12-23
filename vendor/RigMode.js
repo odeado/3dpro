@@ -53,6 +53,7 @@ export function generateQuickRigPoints(geometry) {
 export function createRigController(targetMesh) {
   const rootGroup = new THREE.Group();
   rootGroup.name = '__RigOverlay__';
+  rootGroup.userData.isEditorOverlay = true;
   targetMesh.add(rootGroup);
 
   const jointGeo = new THREE.SphereGeometry(3.8, 14, 12);
