@@ -944,6 +944,7 @@
           <button id="exportBtn">🖼️ Exportar PNG</button>
           <button id="exportObjBtn">📦 Exportar 3D (.OBJ)</button>
           <button id="exportFbxBtn">🧊 Exportar FBX (.FBX)</button>
+          <button id="exportGlbBtn">📦 Exportar GLB (.GLB)</button>
           <button id="partsListBtn">📋 Lista de Piezas</button>
           <div class="dropdown-divider"></div>
           <button id="exportJsonBtn">📄 Guardar JSON</button>
@@ -1015,6 +1016,7 @@
     <!-- Blender Workspace Switcher -->
     <div class="workspace-tabs" aria-label="Espacios de trabajo">
       <button class="ws-tab active" data-ws="object">Modelado</button>
+      <button class="ws-tab" data-ws="edit" title="Editar caras / extruir (Tab)">Edición</button>
       <button class="ws-tab" data-ws="sculpt">Esculpido</button>
       <button class="ws-tab" data-ws="spline">Curvas</button>
       <button class="ws-tab" data-ws="hair">Pelo</button>
@@ -1040,6 +1042,21 @@
           <option value="25">Paso: 25 mm</option>
           <option value="50">Paso: 50 mm</option>
         </select>
+      </div>
+
+      <div id="editRow" class="context-group" style="display:none; flex-wrap:wrap;">
+        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Extruir caras seleccionadas (E)">Extruir (E)</button>
+        <label class="context-slider">Dist<input id="editExtrudeDist" type="range" min="-60" max="80" step="2" value="20"><span id="editExtrudeDistVal" class="context-slider-value">20 mm</span></label>
+        <button id="editInsetBtn" class="context-btn" title="Crear marco interior (I)">Inset (I)</button>
+        <button id="editScaleDownBtn" class="context-btn" title="Achicar cara">Esc−</button>
+        <button id="editScaleUpBtn" class="context-btn" title="Agrandar cara">Esc+</button>
+        <button id="editPushInBtn" class="context-btn" title="Empujar hacia adentro">−N</button>
+        <button id="editPushOutBtn" class="context-btn" title="Sacar hacia afuera">+N</button>
+        <button id="editSubdivBtn" class="context-btn" style="background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Suavizar y subdividir la malla">Subdividir</button>
+        <button id="editDeleteFaceBtn" class="context-btn btn-danger" title="Borrar caras seleccionadas">Borrar</button>
+        <label class="context-slider" style="margin-left:2px;"><input id="editSymX" type="checkbox" checked> Simetría X</label>
+        <span id="editSelCount" style="color:#ffbe6b; font-size:11px;">0 caras</span>
+        <button id="editExitBtn" class="context-btn" title="Volver a Objeto (Tab)">Listo (Tab)</button>
       </div>
 
       <div id="brushRow" class="context-group" style="display:none;">
@@ -1089,6 +1106,7 @@
     <button class="tool-btn tbtn" data-mode="rotate" title="Rotar (R)"><svg class="tool-icon" aria-hidden="true"><use href="#i-rotate"/></svg><span class="tool-key">R</span></button>
     <button class="tool-btn tbtn" data-mode="scale" title="Escalar (S)"><svg class="tool-icon" aria-hidden="true"><use href="#i-scale"/></svg><span class="tool-key">S</span></button>
     <div class="tool-group-sep"></div>
+    <button class="tool-btn tbtn" data-mode="edit" title="Modo Edición: Caras / Extruir (Tab)"><svg class="tool-icon" aria-hidden="true"><use href="#i-type-mesh"/></svg><span class="tool-key">T</span></button>
     <button class="tool-btn tbtn" data-mode="sculpt" title="Esculpir (Pincel)"><svg class="tool-icon" aria-hidden="true"><use href="#i-sculpt"/></svg></button>
     <button class="tool-btn tbtn" data-mode="spline" title="Curva / Spline"><svg class="tool-icon" aria-hidden="true"><use href="#i-spline"/></svg></button>
     <button class="tool-btn tbtn" data-mode="hair" title="Dibujar Pelo"><svg class="tool-icon" aria-hidden="true"><use href="#i-hair"/></svg></button>

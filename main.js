@@ -11,9 +11,20 @@ import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
+import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
+import {
+  buildFaceGroups,
+  extrudeSelectedFaces,
+  insetSelectedFaces,
+  scaleSelectedFaces,
+  nudgeSelectedFacesNormal,
+  deleteSelectedFaces,
+  buildEditHighlightGeometry,
+  buildCleanQuadWireGeometry
+} from './vendor/EditMode.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -72,6 +83,7 @@ const alignGroundBtn = document.getElementById('alignGroundBtn');
 const focusCamBtn = document.getElementById('focusCamBtn');
 const exportObjBtn = document.getElementById('exportObjBtn');
 const exportFbxBtn = document.getElementById('exportFbxBtn');
+const exportGlbBtn = document.getElementById('exportGlbBtn');
 const exportJsonBtn = document.getElementById('exportJsonBtn');
 const importJsonBtn = document.getElementById('importJsonBtn');
 const importJsonInput = document.getElementById('importJsonInput');
@@ -850,7 +862,7 @@ function addSplinePreset(presetKey) {
   });
   renderLayerList();
   selectObject(id);
-  if (toolMode === 'spline') setToolMode('translate');
+  if (toolMode === 'spline') setMode('translate');
   pushHistory();
 }
 
@@ -6633,9 +6645,18 @@ window.addEventListener('keydown', (e) => {
   if (key === 'g') { e.preventDefault(); setMode('translate'); }
   else if (key === 'r') { e.preventDefault(); setMode('rotate'); }
   else if (key === 's') { e.preventDefault(); setMode('scale'); }
+  else if (e.key === 'Tab') {
+    e.preventDefault();
+    setMode(toolMode === 'edit' ? lastObjectTransformMode : 'edit');
+  }
+  else if (toolMode === 'edit' && key === 'e') { e.preventDefault(); runEditExtrude(); }
+  else if (toolMode === 'edit' && key === 'i') { e.preventDefault(); runEditInset(); }
   else if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); }
   else if (e.key === 'Delete' || e.key === 'Backspace') {
-    if (selectedId != null) {
+    if (toolMode === 'edit' && editSelectedGroups.size > 0) {
+      e.preventDefault();
+      runEditDelete();
+    } else if (selectedId != null) {
       e.preventDefault();
       removeObject(selectedId);
     }
@@ -6829,6 +6850,12 @@ function exportToOBJ() {
 
 exportObjBtn.addEventListener('click', exportToOBJ);
 
+function formatByteSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return bytes + ' B';
+}
+
 function exportToFBX() {
   const { bytes, exportedCount } = exportSceneToFBXBinary(sceneObjects, {
     getLabel: (e) => getOutlinerDisplayName(e),
@@ -6847,10 +6874,33 @@ function exportToFBX() {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast('Modelo exportado en FBX binario (listo para Blender / Unity / C4D).', 'success');
+  showToast(`FBX exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
 }
 
 if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
+
+function exportToGLB() {
+  const { bytes, exportedCount } = exportSceneToGLBBinary(sceneObjects, {
+    getLabel: (e) => getOutlinerDisplayName(e),
+    isLightKind
+  });
+  if (!exportedCount) {
+    showToast('No hay objetos visibles para exportar a GLB.', 'info');
+    return;
+  }
+  const blob = new Blob([bytes], { type: 'model/gltf-binary' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `mi-modelo-3d-${Date.now()}.glb`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`GLB exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
+}
+
+if (exportGlbBtn) exportGlbBtn.addEventListener('click', exportToGLB);
 
 exportJsonBtn.addEventListener('click', () => {
   const jsonStr = JSON.stringify({ version: '3dpro-1.0', savedAt: Date.now(), data: snapshotScene() }, null, 2);
@@ -9018,6 +9068,10 @@ if (hairTipRadiusInput) {
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (transform.dragging) return;
   if (toolMode === 'hair' || toolMode === 'spline') return; // en modo Pelo/Curva, tocar dibuja -- no selecciona
+  if (toolMode === 'edit') {
+    if (handleEditModePick(e.clientX, e.clientY, e.shiftKey)) return;
+    return;
+  }
   onPick(e.clientX, e.clientY);
 });
 
@@ -9089,10 +9143,222 @@ const MODE_NAMES = {
   translate: 'Mover (G)',
   rotate: 'Rotar (R)',
   scale: 'Escalar (S)',
+  edit: 'Edición (Caras / Tab)',
   sculpt: 'Esculpir (Pincel)',
   hair: 'Dibujar Pelo',
   spline: 'Curva / Spline'
 };
+
+// --- Edit Mode (Caras / Quads / Extrusión / Inset) ---
+const editRow = document.getElementById('editRow');
+const editExtrudeBtn = document.getElementById('editExtrudeBtn');
+const editExtrudeDist = document.getElementById('editExtrudeDist');
+const editExtrudeDistVal = document.getElementById('editExtrudeDistVal');
+const editInsetBtn = document.getElementById('editInsetBtn');
+const editScaleDownBtn = document.getElementById('editScaleDownBtn');
+const editScaleUpBtn = document.getElementById('editScaleUpBtn');
+const editPushInBtn = document.getElementById('editPushInBtn');
+const editPushOutBtn = document.getElementById('editPushOutBtn');
+const editSubdivBtn = document.getElementById('editSubdivBtn');
+const editDeleteFaceBtn = document.getElementById('editDeleteFaceBtn');
+const editSymX = document.getElementById('editSymX');
+const editSelCount = document.getElementById('editSelCount');
+const editExitBtn = document.getElementById('editExitBtn');
+
+let editEntryId = null;
+let editTopo = null;
+let editSelectedGroups = new Set();
+let editWireMesh = null;
+let editHighlightMesh = null;
+
+function clearEditOverlays() {
+  if (editWireMesh) {
+    editWireMesh.removeFromParent();
+    if (editWireMesh.geometry) editWireMesh.geometry.dispose();
+    if (editWireMesh.material) editWireMesh.material.dispose();
+    editWireMesh = null;
+  }
+  if (editHighlightMesh) {
+    editHighlightMesh.removeFromParent();
+    if (editHighlightMesh.geometry) editHighlightMesh.geometry.dispose();
+    if (editHighlightMesh.material) editHighlightMesh.material.dispose();
+    editHighlightMesh = null;
+  }
+}
+
+function updateEditSelLabel() {
+  if (!editSelCount) return;
+  const n = editSelectedGroups.size;
+  editSelCount.textContent = n === 1 ? '1 cara' : `${n} caras`;
+}
+
+function refreshEditOverlays() {
+  clearEditOverlays();
+  if (toolMode !== 'edit' || editEntryId == null) { updateEditSelLabel(); return; }
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !entry.mesh.geometry) { updateEditSelLabel(); return; }
+
+  editTopo = buildFaceGroups(entry.mesh.geometry);
+  const sym = editSymX ? editSymX.checked : true;
+
+  const wireGeo = buildCleanQuadWireGeometry(editTopo);
+  const wireMat = new THREE.LineBasicMaterial({ color: 0x22262e, transparent: true, opacity: 0.72, depthTest: true });
+  editWireMesh = new THREE.LineSegments(wireGeo, wireMat);
+  editWireMesh.renderOrder = 10;
+  editWireMesh.raycast = () => {};
+  entry.mesh.add(editWireMesh);
+
+  if (editSelectedGroups.size > 0) {
+    const hiGeo = buildEditHighlightGeometry(editTopo, editSelectedGroups, sym);
+    const hiMat = new THREE.MeshBasicMaterial({
+      color: 0xff9922,
+      transparent: true,
+      opacity: 0.48,
+      side: THREE.DoubleSide,
+      depthTest: true
+    });
+    editHighlightMesh = new THREE.Mesh(hiGeo, hiMat);
+    editHighlightMesh.renderOrder = 11;
+    editHighlightMesh.raycast = () => {};
+    entry.mesh.add(editHighlightMesh);
+  }
+  updateEditSelLabel();
+}
+
+function enterEditMode(entry) {
+  if (!entry || !isSolidBooleanCandidate(entry)) {
+    showToast('Elegí una figura sólida (Cubo, Esfera, Cilindro...) para entrar en Edición.', 'info');
+    return false;
+  }
+  editEntryId = entry.id;
+  editSelectedGroups = new Set();
+  refreshEditOverlays();
+  return true;
+}
+
+function exitEditMode() {
+  clearEditOverlays();
+  editEntryId = null;
+  editTopo = null;
+  editSelectedGroups = new Set();
+  updateEditSelLabel();
+}
+
+function applyEditResult(res, label) {
+  if (!res || editEntryId == null) return false;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh) return false;
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = res.geometry;
+  entry.sculpted = true;
+  entry.primParams = undefined;
+  editSelectedGroups = res.selectedGroupIds || new Set();
+  refreshEditOverlays();
+  renderPrimParamsSection(entry);
+  updateTransformInputs();
+  updateHandles(entry.id);
+  refreshDependentCloners(entry.id);
+  pushHistory();
+  if (label) showToast(label, 'success');
+  return true;
+}
+
+function runEditExtrude() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para extruir.', 'info'); return; }
+  const dist = editExtrudeDist ? (parseFloat(editExtrudeDist.value) || 20) : 20;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = extrudeSelectedFaces(entry.mesh.geometry, editSelectedGroups, dist, sym);
+  applyEditResult(res, `Extruir ${dist} mm`);
+}
+
+function runEditInset() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para hacer Inset.', 'info'); return; }
+  const sym = editSymX ? editSymX.checked : true;
+  const res = insetSelectedFaces(entry.mesh.geometry, editSelectedGroups, 0.28, sym);
+  applyEditResult(res, 'Inset aplicado');
+}
+
+function runEditScale(factor) {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = scaleSelectedFaces(entry.mesh.geometry, editSelectedGroups, factor, sym);
+  applyEditResult(res);
+}
+
+function runEditNormalNudge(dist) {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = nudgeSelectedFacesNormal(entry.mesh.geometry, editSelectedGroups, dist, sym);
+  applyEditResult(res);
+}
+
+function runEditDelete() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = deleteSelectedFaces(entry.mesh.geometry, editSelectedGroups, sym);
+  applyEditResult(res, 'Caras borradas');
+}
+
+function runEditSubdiv() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry) return;
+  applySubdivisionSurface(entry);
+  editSelectedGroups = new Set();
+  refreshEditOverlays();
+}
+
+function handleEditModePick(clientX, clientY, isShift) {
+  if (editEntryId == null) return false;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh) return false;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const hits = raycaster.intersectObject(entry.mesh, false);
+  if (!hits.length || hits[0].faceIndex == null) {
+    if (!isShift) { editSelectedGroups.clear(); refreshEditOverlays(); }
+    return false;
+  }
+  if (!editTopo) editTopo = buildFaceGroups(entry.mesh.geometry);
+  const gid = editTopo.triToGroup[hits[0].faceIndex];
+  if (gid == null || gid < 0) return false;
+  if (isShift) {
+    if (editSelectedGroups.has(gid)) editSelectedGroups.delete(gid);
+    else editSelectedGroups.add(gid);
+  } else {
+    editSelectedGroups = new Set([gid]);
+  }
+  refreshEditOverlays();
+  return true;
+}
+
+if (editExtrudeDist) {
+  editExtrudeDist.addEventListener('input', () => {
+    if (editExtrudeDistVal) editExtrudeDistVal.textContent = `${editExtrudeDist.value} mm`;
+  });
+}
+if (editExtrudeBtn) editExtrudeBtn.addEventListener('click', runEditExtrude);
+if (editInsetBtn) editInsetBtn.addEventListener('click', runEditInset);
+if (editScaleDownBtn) editScaleDownBtn.addEventListener('click', () => runEditScale(0.82));
+if (editScaleUpBtn) editScaleUpBtn.addEventListener('click', () => runEditScale(1.18));
+if (editPushInBtn) editPushInBtn.addEventListener('click', () => runEditNormalNudge(-6));
+if (editPushOutBtn) editPushOutBtn.addEventListener('click', () => runEditNormalNudge(6));
+if (editSubdivBtn) editSubdivBtn.addEventListener('click', runEditSubdiv);
+if (editDeleteFaceBtn) editDeleteFaceBtn.addEventListener('click', runEditDelete);
+if (editSymX) editSymX.addEventListener('change', refreshEditOverlays);
+if (editExitBtn) editExitBtn.addEventListener('click', () => setMode(lastObjectTransformMode));
 
 let lastObjectTransformMode = 'translate';
 
@@ -9102,6 +9368,9 @@ function syncCanvasTop() {
 
 function setMode(mode) {
   const prevMode = toolMode;
+  if (prevMode === 'edit' && mode !== 'edit') {
+    exitEditMode();
+  }
   if (prevMode === 'spline' && mode !== 'spline') {
     clearSplinePreview();
     splinePoints = [];
@@ -9110,23 +9379,36 @@ function setMode(mode) {
     splineDraftHistoryIndex = -1;
     stopSplinePointEdit();
   }
+  if (mode === 'edit') {
+    const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+    if (!enterEditMode(entry)) return;
+  }
   toolMode = mode;
   if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
     lastObjectTransformMode = mode;
   }
   modeButtons.forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
-  const wsTarget = (mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
+  const wsTarget = (mode === 'edit' || mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
   workspaceTabs.forEach(t => t.classList.toggle('active', t.dataset.ws === wsTarget));
   if (activeModeText) activeModeText.textContent = MODE_NAMES[mode] || mode;
   if (activeModeDot) {
     activeModeDot.style.background =
+      mode === 'edit' ? '#ff9922' :
       mode === 'sculpt' ? '#ff6b9d' :
       mode === 'spline' ? '#6cd48c' :
       mode === 'hair' ? '#e0b458' : '#e8944a';
   }
   if (statusInfo) statusInfo.textContent = `Editor 3D - Modo ${MODE_NAMES[mode] || mode}`;
 
-  if (mode === 'sculpt') {
+  if (editRow) editRow.style.display = mode === 'edit' ? 'flex' : 'none';
+
+  if (mode === 'edit') {
+    transform.detach();
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+  } else if (mode === 'sculpt') {
     transform.detach();
     brushRow.style.display = 'flex';
     if (hairRow) hairRow.style.display = 'none';
