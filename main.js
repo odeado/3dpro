@@ -26,6 +26,7 @@ import {
   buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
+import { createRigController } from './vendor/RigMode.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -1945,6 +1946,13 @@ function updateTransformInputs() {
 });
 
 transform.addEventListener('objectChange', () => {
+  if (toolMode === 'rig' && activeRig && activeRig.bound && rigEntryId != null && selectedRigJointId != null) {
+    const rEntry = sceneObjects.get(rigEntryId);
+    if (rEntry && rEntry.mesh && rEntry.mesh.geometry) {
+      activeRig.applyDeformation(rEntry.mesh.geometry);
+    }
+    return;
+  }
   if (snapEnabled && selectedId != null) {
     applyLiveFurnitureSnap(selectedId);
   }
@@ -9073,6 +9081,10 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     if (handleEditModePick(e.clientX, e.clientY, e.shiftKey)) return;
     return;
   }
+  if (toolMode === 'rig') {
+    handleRigModePick(e.clientX, e.clientY);
+    return;
+  }
   onPick(e.clientX, e.clientY);
 });
 
@@ -9145,10 +9157,206 @@ const MODE_NAMES = {
   rotate: 'Rotar (R)',
   scale: 'Escalar (S)',
   edit: 'Edición (Caras / Tab)',
+  rig: 'Huesos & Pose',
   sculpt: 'Esculpir (Pincel)',
   hair: 'Dibujar Pelo',
   spline: 'Curva / Spline'
 };
+
+// --- Rig Mode (Huesos simples & Pose) ---
+const rigRow = document.getElementById('rigRow');
+const rigQuickBtn = document.getElementById('rigQuickBtn');
+const rigAddJointBtn = document.getElementById('rigAddJointBtn');
+const rigBindBtn = document.getElementById('rigBindBtn');
+const rigResetBtn = document.getElementById('rigResetBtn');
+const rigBakeBtn = document.getElementById('rigBakeBtn');
+const rigClearBtn = document.getElementById('rigClearBtn');
+const rigStatusLabel = document.getElementById('rigStatusLabel');
+const rigExitBtn = document.getElementById('rigExitBtn');
+
+let rigEntryId = null;
+let activeRig = null;
+let selectedRigJointId = null;
+let rigAddJointMode = false;
+
+function updateRigStatus() {
+  if (!rigStatusLabel) return;
+  if (!activeRig || !activeRig.joints.length) {
+    rigStatusLabel.textContent = 'Sin huesos';
+  } else if (activeRig.bound) {
+    const selJ = selectedRigJointId != null ? activeRig.jointById(selectedRigJointId) : null;
+    rigStatusLabel.textContent = selJ ? `Pose · ${selJ.name}` : `Pose activa (${activeRig.joints.length} huesos)`;
+  } else {
+    rigStatusLabel.textContent = `${activeRig.joints.length} articulaciones`;
+  }
+  if (rigAddJointBtn) rigAddJointBtn.classList.toggle('active', rigAddJointMode);
+}
+
+function selectRigJoint(jointId) {
+  selectedRigJointId = jointId;
+  if (!activeRig) { transform.detach(); updateRigStatus(); return; }
+  activeRig.highlightJoint(jointId);
+  const joint = jointId != null ? activeRig.jointById(jointId) : null;
+  if (joint) {
+    transform.setMode(activeRig.bound ? 'rotate' : 'translate');
+    transform.attach(joint.node);
+  } else {
+    transform.detach();
+  }
+  updateRigStatus();
+}
+
+function enterRigMode(entry) {
+  if (!entry || !isSolidBooleanCandidate(entry)) {
+    showToast('Elegí una figura sólida para colocarle huesos.', 'info');
+    return false;
+  }
+  if (rigEntryId !== entry.id || !activeRig) {
+    if (activeRig) activeRig.dispose(null);
+    rigEntryId = entry.id;
+    activeRig = createRigController(entry.mesh);
+    selectedRigJointId = null;
+  }
+  rigAddJointMode = false;
+  updateRigStatus();
+  return true;
+}
+
+function exitRigMode(bake = false) {
+  transform.detach();
+  rigAddJointMode = false;
+  if (activeRig) {
+    const entry = rigEntryId != null ? sceneObjects.get(rigEntryId) : null;
+    if (bake && entry && entry.mesh && entry.mesh.geometry) {
+      entry.sculpted = true;
+      entry.primParams = undefined;
+      activeRig.dispose(null); // keep current deformed vertices!
+      pushHistory();
+    } else if (activeRig.bound && entry && entry.mesh && entry.mesh.geometry) {
+      // Keep current pose visible without destroying user's bend unless Clear was clicked
+      activeRig.rootGroup.visible = false;
+    } else {
+      activeRig.rootGroup.visible = false;
+    }
+  }
+  selectedRigJointId = null;
+  updateRigStatus();
+}
+
+function handleRigModePick(clientX, clientY) {
+  if (!activeRig || rigEntryId == null) return false;
+  const entry = sceneObjects.get(rigEntryId);
+  if (!entry || !entry.mesh) return false;
+
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+
+  // 1. Check joint spheres first
+  const spheres = activeRig.joints.map(j => j.sphere);
+  if (spheres.length > 0 && !rigAddJointMode) {
+    const jHits = raycaster.intersectObjects(spheres, false);
+    if (jHits.length > 0) {
+      const jid = jHits[0].object.userData.rigJointId;
+      selectRigJoint(jid);
+      return true;
+    }
+  }
+
+  // 2. If "Añadir Punto" is active, place a new joint on the mesh surface
+  if (rigAddJointMode && !activeRig.bound) {
+    const mHits = raycaster.intersectObject(entry.mesh, false);
+    if (mHits.length > 0) {
+      entry.mesh.updateMatrixWorld(true);
+      const localPt = entry.mesh.worldToLocal(mHits[0].point.clone());
+      const j = activeRig.addJoint(localPt, selectedRigJointId, `Hueso ${activeRig.joints.length + 1}`);
+      selectRigJoint(j.id);
+      showToast(`Articulación añadida (${j.name})`, 'success');
+      return true;
+    }
+  }
+
+  return false;
+}
+
+if (rigQuickBtn) {
+  rigQuickBtn.addEventListener('click', () => {
+    if (!activeRig || rigEntryId == null) return;
+    const entry = sceneObjects.get(rigEntryId);
+    if (!entry || !entry.mesh || !entry.mesh.geometry) return;
+    rigAddJointMode = false;
+    activeRig.loadQuickHumanoid(entry.mesh.geometry);
+    if (activeRig.joints.length) selectRigJoint(activeRig.joints[0].id);
+    showToast('Esqueleto rápido listo. Pulsa "Activar Pose" para doblar.', 'success');
+  });
+}
+if (rigAddJointBtn) {
+  rigAddJointBtn.addEventListener('click', () => {
+    if (activeRig && activeRig.bound) {
+      showToast('Primero pulsa "Quitar" o "Fijar Pose" para añadir más huesos.', 'info');
+      return;
+    }
+    rigAddJointMode = !rigAddJointMode;
+    updateRigStatus();
+    if (rigAddJointMode) showToast('Haz clic sobre la figura para agregar articulaciones.', 'info');
+  });
+}
+if (rigBindBtn) {
+  rigBindBtn.addEventListener('click', () => {
+    if (!activeRig || !activeRig.joints.length || rigEntryId == null) {
+      showToast('Primero crea huesos con "Esqueleto Rápido" o "Añadir Punto".', 'info');
+      return;
+    }
+    const entry = sceneObjects.get(rigEntryId);
+    if (!entry || !entry.mesh || !entry.mesh.geometry) return;
+    rigAddJointMode = false;
+    activeRig.bindMesh(entry.mesh.geometry);
+    const pickId = selectedRigJointId || (activeRig.joints[1] ? activeRig.joints[1].id : activeRig.joints[0].id);
+    selectRigJoint(pickId);
+    showToast('Pose activada: haz clic en cualquier esfera y rota para doblar.', 'success');
+  });
+}
+if (rigResetBtn) {
+  rigResetBtn.addEventListener('click', () => {
+    if (!activeRig || rigEntryId == null) return;
+    const entry = sceneObjects.get(rigEntryId);
+    activeRig.resetPose(entry && entry.mesh ? entry.mesh.geometry : null);
+    updateRigStatus();
+    showToast('Pose restablecida.', 'info');
+  });
+}
+if (rigBakeBtn) {
+  rigBakeBtn.addEventListener('click', () => {
+    if (!activeRig || rigEntryId == null) return;
+    const entry = sceneObjects.get(rigEntryId);
+    if (entry) {
+      entry.sculpted = true;
+      entry.primParams = undefined;
+    }
+    activeRig.dispose(null);
+    activeRig = null;
+    rigEntryId = null;
+    selectedRigJointId = null;
+    showToast('Pose fijada como malla.', 'success');
+    setMode(lastObjectTransformMode);
+    pushHistory();
+  });
+}
+if (rigClearBtn) {
+  rigClearBtn.addEventListener('click', () => {
+    if (!activeRig || rigEntryId == null) return;
+    const entry = sceneObjects.get(rigEntryId);
+    activeRig.dispose(entry && entry.mesh ? entry.mesh.geometry : null);
+    activeRig = null;
+    rigEntryId = null;
+    selectedRigJointId = null;
+    transform.detach();
+    updateRigStatus();
+    showToast('Huesos eliminados y malla restaurada.', 'info');
+  });
+}
+if (rigExitBtn) rigExitBtn.addEventListener('click', () => setMode(lastObjectTransformMode));
 
 // --- Edit Mode (Caras / Quads / Extrusión / Inset) ---
 const editRow = document.getElementById('editRow');
@@ -9389,6 +9597,9 @@ function setMode(mode) {
   if (prevMode === 'edit' && mode !== 'edit') {
     exitEditMode();
   }
+  if (prevMode === 'rig' && mode !== 'rig') {
+    exitRigMode(false);
+  }
   if (prevMode === 'spline' && mode !== 'spline') {
     clearSplinePreview();
     splinePoints = [];
@@ -9401,17 +9612,23 @@ function setMode(mode) {
     const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
     if (!enterEditMode(entry)) return;
   }
+  if (mode === 'rig') {
+    const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+    if (!enterRigMode(entry)) return;
+    if (activeRig) activeRig.rootGroup.visible = true;
+  }
   toolMode = mode;
   if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
     lastObjectTransformMode = mode;
   }
   modeButtons.forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
-  const wsTarget = (mode === 'edit' || mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
+  const wsTarget = (mode === 'edit' || mode === 'rig' || mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
   workspaceTabs.forEach(t => t.classList.toggle('active', t.dataset.ws === wsTarget));
   if (activeModeText) activeModeText.textContent = MODE_NAMES[mode] || mode;
   if (activeModeDot) {
     activeModeDot.style.background =
-      mode === 'edit' ? '#ff9922' :
+      mode === 'edit' ? '#00e5ff' :
+      mode === 'rig' ? '#ffd54f' :
       mode === 'sculpt' ? '#ff6b9d' :
       mode === 'spline' ? '#6cd48c' :
       mode === 'hair' ? '#e0b458' : '#e8944a';
@@ -9419,8 +9636,9 @@ function setMode(mode) {
   if (statusInfo) statusInfo.textContent = `Editor 3D - Modo ${MODE_NAMES[mode] || mode}`;
 
   if (editRow) editRow.style.display = mode === 'edit' ? 'flex' : 'none';
+  if (rigRow) rigRow.style.display = mode === 'rig' ? 'flex' : 'none';
 
-  if (mode === 'edit') {
+  if (mode === 'edit' || mode === 'rig') {
     transform.detach();
     brushRow.style.display = 'none';
     if (hairRow) hairRow.style.display = 'none';

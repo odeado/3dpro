@@ -1017,6 +1017,7 @@
     <div class="workspace-tabs" aria-label="Espacios de trabajo">
       <button class="ws-tab active" data-ws="object">Modelado</button>
       <button class="ws-tab" data-ws="edit" title="Editar caras / extruir (Tab)">Edición</button>
+      <button class="ws-tab" data-ws="rig" title="Huesos y Pose simple">Huesos</button>
       <button class="ws-tab" data-ws="sculpt">Esculpido</button>
       <button class="ws-tab" data-ws="spline">Curvas</button>
       <button class="ws-tab" data-ws="hair">Pelo</button>
@@ -1057,6 +1058,17 @@
         <label class="context-slider" style="margin-left:2px;"><input id="editSymX" type="checkbox" checked> Simetría X</label>
         <span id="editSelCount" style="color:#ffbe6b; font-size:11px;">0 caras</span>
         <button id="editExitBtn" class="context-btn" title="Volver a Objeto (Tab)">Listo (Tab)</button>
+      </div>
+
+      <div id="rigRow" class="context-group" style="display:none; flex-wrap:wrap;">
+        <button id="rigQuickBtn" class="context-btn" style="background:#1c313a; border-color:#2c7a8c; color:#8ef0ff;" title="Crear esqueleto proporcional automático">🧍 Esqueleto Rápido</button>
+        <button id="rigAddJointBtn" class="context-btn" title="Clic en la figura para añadir una articulación">➕ Punto</button>
+        <button id="rigBindBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;" title="Conectar malla a los huesos para doblarla">Activar Pose</button>
+        <button id="rigResetBtn" class="context-btn" title="Volver los huesos a su posición inicial">↺ Restablecer</button>
+        <button id="rigBakeBtn" class="context-btn" title="Guardar la pose deformada como malla fija">✓ Fijar Pose</button>
+        <button id="rigClearBtn" class="context-btn btn-danger" title="Quitar huesos y restaurar figura">✕ Quitar</button>
+        <span id="rigStatusLabel" style="color:#8ef0ff; font-size:11px;">Sin huesos</span>
+        <button id="rigExitBtn" class="context-btn" title="Volver a Objeto">Listo</button>
       </div>
 
       <div id="brushRow" class="context-group" style="display:none;">
