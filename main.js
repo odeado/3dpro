@@ -23,6 +23,7 @@ import {
   nudgeSelectedFacesNormal,
   deleteSelectedFaces,
   buildEditHighlightGeometry,
+  buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
 
@@ -9170,6 +9171,7 @@ let editTopo = null;
 let editSelectedGroups = new Set();
 let editWireMesh = null;
 let editHighlightMesh = null;
+let editBorderMesh = null;
 
 function clearEditOverlays() {
   if (editWireMesh) {
@@ -9183,6 +9185,12 @@ function clearEditOverlays() {
     if (editHighlightMesh.geometry) editHighlightMesh.geometry.dispose();
     if (editHighlightMesh.material) editHighlightMesh.material.dispose();
     editHighlightMesh = null;
+  }
+  if (editBorderMesh) {
+    editBorderMesh.removeFromParent();
+    if (editBorderMesh.geometry) editBorderMesh.geometry.dispose();
+    if (editBorderMesh.material) editBorderMesh.material.dispose();
+    editBorderMesh = null;
   }
 }
 
@@ -9202,7 +9210,7 @@ function refreshEditOverlays() {
   const sym = editSymX ? editSymX.checked : true;
 
   const wireGeo = buildCleanQuadWireGeometry(editTopo);
-  const wireMat = new THREE.LineBasicMaterial({ color: 0x22262e, transparent: true, opacity: 0.72, depthTest: true });
+  const wireMat = new THREE.LineBasicMaterial({ color: 0x161920, transparent: true, opacity: 0.85, depthTest: true });
   editWireMesh = new THREE.LineSegments(wireGeo, wireMat);
   editWireMesh.renderOrder = 10;
   editWireMesh.raycast = () => {};
@@ -9211,16 +9219,26 @@ function refreshEditOverlays() {
   if (editSelectedGroups.size > 0) {
     const hiGeo = buildEditHighlightGeometry(editTopo, editSelectedGroups, sym);
     const hiMat = new THREE.MeshBasicMaterial({
-      color: 0xff9922,
+      color: 0x00e5ff,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.56,
       side: THREE.DoubleSide,
-      depthTest: true
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
     });
     editHighlightMesh = new THREE.Mesh(hiGeo, hiMat);
     editHighlightMesh.renderOrder = 11;
     editHighlightMesh.raycast = () => {};
     entry.mesh.add(editHighlightMesh);
+
+    const bGeo = buildEditSelectionBorderGeometry(editTopo, editSelectedGroups, sym);
+    const bMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: true });
+    editBorderMesh = new THREE.LineSegments(bGeo, bMat);
+    editBorderMesh.renderOrder = 12;
+    editBorderMesh.raycast = () => {};
+    entry.mesh.add(editBorderMesh);
   }
   updateEditSelLabel();
 }

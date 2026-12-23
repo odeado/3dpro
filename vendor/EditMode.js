@@ -470,7 +470,7 @@ export function buildEditHighlightGeometry(topo, selectedGroupIds, symX = false)
   let ptr = 0;
   for (const ti of triSet) {
     const tr = topo.tris[ti];
-    const push = tr.normal.clone().multiplyScalar(0.18);
+    const push = tr.normal.clone().multiplyScalar(0.28);
     for (let v = 0; v < 3; v++) {
       pos[ptr++] = tr.verts[v].x + push.x;
       pos[ptr++] = tr.verts[v].y + push.y;
@@ -479,6 +479,35 @@ export function buildEditHighlightGeometry(topo, selectedGroupIds, symX = false)
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  return geo;
+}
+
+export function buildEditSelectionBorderGeometry(topo, selectedGroupIds, symX = false) {
+  const { triSet } = getEffectiveTriSet(topo, selectedGroupIds, symX);
+  const edgeCounts = new Map();
+  const edges = [];
+  for (const ti of triSet) {
+    const tr = topo.tris[ti];
+    const push = tr.normal.clone().multiplyScalar(0.36);
+    for (let e = 0; e < 3; e++) {
+      const a = e, b = (e + 1) % 3;
+      const ek = edgeKey(tr.keys[a], tr.keys[b]);
+      edgeCounts.set(ek, (edgeCounts.get(ek) || 0) + 1);
+      edges.push({
+        ek,
+        ax: tr.verts[a].x + push.x, ay: tr.verts[a].y + push.y, az: tr.verts[a].z + push.z,
+        bx: tr.verts[b].x + push.x, by: tr.verts[b].y + push.y, bz: tr.verts[b].z + push.z
+      });
+    }
+  }
+  const pts = [];
+  for (const edge of edges) {
+    if (edgeCounts.get(edge.ek) === 1) {
+      pts.push(edge.ax, edge.ay, edge.az, edge.bx, edge.by, edge.bz);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
   return geo;
 }
 
