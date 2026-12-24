@@ -3710,107 +3710,88 @@ function applyLiveFurnitureSnap(id) {
     return;
   }
 
-  const snapDist = snapGridStep || 10;
+  // Radio magnético suave (estilo Moblo 3D): aunque el paso sea 1 mm o libre,
+  // cuando una cara o borde se acerca a menos de ~8 mm de otra pieza se imanta exacto (0 mm).
+  const magnetDist = snapGridStep > 0 ? Math.max(8, Math.min(18, snapGridStep)) : 8;
+  entry.mesh.updateMatrixWorld(true);
   const boxA = new THREE.Box3().setFromObject(entry.mesh);
-  let snapped = false;
-  let snapContactBox = null;
+
+  // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara Y alineación borde-borde/ras).
+  let bestX = null; // { absDiff, diff, box }
+  let bestY = null;
+  let bestZ = null;
+
+  const trySnap = (axis, diff, contactBox) => {
+    const absDiff = Math.abs(diff);
+    if (absDiff > magnetDist) return;
+    if (axis === 'x') {
+      if (!bestX || absDiff < bestX.absDiff) bestX = { absDiff, diff, box: contactBox };
+    } else if (axis === 'y') {
+      if (!bestY || absDiff < bestY.absDiff) bestY = { absDiff, diff, box: contactBox };
+    } else {
+      if (!bestZ || absDiff < bestZ.absDiff) bestZ = { absDiff, diff, box: contactBox };
+    }
+  };
 
   // 1. Snap al suelo (Y = 0)
-  if (Math.abs(boxA.min.y) <= snapDist) {
-    const diff = boxA.min.y;
-    entry.mesh.position.y -= diff;
-    boxA.min.y -= diff;
-    boxA.max.y -= diff;
-    snapped = true;
-    snapContactBox = new THREE.Box3(
-      new THREE.Vector3(boxA.min.x, -0.5, boxA.min.z),
-      new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
-    );
-  }
+  trySnap('y', boxA.min.y, new THREE.Box3(
+    new THREE.Vector3(boxA.min.x, -0.5, boxA.min.z),
+    new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
+  ));
 
-  // 2. Snap magnético de caras y esquinas a otros objetos vecinos
+  // 2. Snap magnético de CARAS (contacto exacto) y BORDES (a ras, como tapa con lateral)
   sceneObjects.forEach((other, otherId) => {
     if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
 
+    other.mesh.updateMatrixWorld(true);
     const boxB = new THREE.Box3().setFromObject(other.mesh);
 
-    const overlapX = (boxA.min.x < boxB.max.x + snapDist) && (boxA.max.x > boxB.min.x - snapDist);
-    const overlapY = (boxA.min.y < boxB.max.y + snapDist) && (boxA.max.y > boxB.min.y - snapDist);
-    const overlapZ = (boxA.min.z < boxB.max.z + snapDist) && (boxA.max.z > boxB.min.z - snapDist);
+    const overlapX = (boxA.min.x <= boxB.max.x + magnetDist) && (boxA.max.x >= boxB.min.x - magnetDist);
+    const overlapY = (boxA.min.y <= boxB.max.y + magnetDist) && (boxA.max.y >= boxB.min.y - magnetDist);
+    const overlapZ = (boxA.min.z <= boxB.max.z + magnetDist) && (boxA.max.z >= boxB.min.z - magnetDist);
 
-    // X Face contact
+    // Eje X: contacto cara-a-cara y alineación de bordes a ras (izq/der)
     if (overlapY && overlapZ) {
-      if (Math.abs(boxA.max.x - boxB.min.x) <= snapDist) {
-        const diff = boxA.max.x - boxB.min.x;
-        entry.mesh.position.x -= diff;
-        boxA.min.x -= diff; boxA.max.x -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(boxB.min.x - 0.5, Math.max(boxA.min.y, boxB.min.y), Math.max(boxA.min.z, boxB.min.z)),
-          new THREE.Vector3(boxB.min.x + 0.5, Math.min(boxA.max.y, boxB.max.y), Math.min(boxA.max.z, boxB.max.z))
-        );
-      } else if (Math.abs(boxA.min.x - boxB.max.x) <= snapDist) {
-        const diff = boxA.min.x - boxB.max.x;
-        entry.mesh.position.x -= diff;
-        boxA.min.x -= diff; boxA.max.x -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(boxB.max.x - 0.5, Math.max(boxA.min.y, boxB.min.y), Math.max(boxA.min.z, boxB.min.z)),
-          new THREE.Vector3(boxB.max.x + 0.5, Math.min(boxA.max.y, boxB.max.y), Math.min(boxA.max.z, boxB.max.z))
-        );
-      }
+      const y0 = Math.max(boxA.min.y, boxB.min.y), y1 = Math.min(boxA.max.y, boxB.max.y);
+      const z0 = Math.max(boxA.min.z, boxB.min.z), z1 = Math.min(boxA.max.z, boxB.max.z);
+      const mkX = (x) => new THREE.Box3(new THREE.Vector3(x - 0.4, Math.min(y0, boxB.min.y), Math.min(z0, boxB.min.z)), new THREE.Vector3(x + 0.4, Math.max(y1, boxB.max.y), Math.max(z1, boxB.max.z)));
+      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x)); // derecha A -> izquierda B
+      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x)); // izquierda A -> derecha B
+      trySnap('x', boxA.min.x - boxB.min.x, mkX(boxB.min.x)); // a ras izquierda
+      trySnap('x', boxA.max.x - boxB.max.x, mkX(boxB.max.x)); // a ras derecha
     }
 
-    // Y Face contact (apilado de muebles / tablas)
+    // Eje Y: apilado (min↔max) y alineación superior/inferior a ras (tapa con lateral!)
     if (overlapX && overlapZ) {
-      if (Math.abs(boxA.min.y - boxB.max.y) <= snapDist) {
-        const diff = boxA.min.y - boxB.max.y;
-        entry.mesh.position.y -= diff;
-        boxA.min.y -= diff; boxA.max.y -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(Math.max(boxA.min.x, boxB.min.x), boxB.max.y - 0.5, Math.max(boxA.min.z, boxB.min.z)),
-          new THREE.Vector3(Math.min(boxA.max.x, boxB.max.x), boxB.max.y + 0.5, Math.min(boxA.max.z, boxB.max.z))
-        );
-      } else if (Math.abs(boxA.max.y - boxB.min.y) <= snapDist) {
-        const diff = boxA.max.y - boxB.min.y;
-        entry.mesh.position.y -= diff;
-        boxA.min.y -= diff; boxA.max.y -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(Math.max(boxA.min.x, boxB.min.x), boxB.min.y - 0.5, Math.max(boxA.min.z, boxB.min.z)),
-          new THREE.Vector3(Math.min(boxA.max.x, boxB.max.x), boxB.min.y + 0.5, Math.min(boxA.max.z, boxB.max.z))
-        );
-      }
+      const x0 = Math.max(boxA.min.x, boxB.min.x), x1 = Math.min(boxA.max.x, boxB.max.x);
+      const z0 = Math.max(boxA.min.z, boxB.min.z), z1 = Math.min(boxA.max.z, boxB.max.z);
+      const mkY = (y) => new THREE.Box3(new THREE.Vector3(Math.min(x0, boxB.min.x), y - 0.4, Math.min(z0, boxB.min.z)), new THREE.Vector3(Math.max(x1, boxB.max.x), y + 0.4, Math.max(z1, boxB.max.z)));
+      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y)); // base A -> tope B
+      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y)); // tope A -> base B
+      trySnap('y', boxA.max.y - boxB.max.y, mkY(boxB.max.y)); // tope A a ras con tope B
+      trySnap('y', boxA.min.y - boxB.min.y, mkY(boxB.min.y)); // base A a ras con base B
     }
 
-    // Z Face contact
+    // Eje Z: contacto frente/fondo y alineación a ras
     if (overlapX && overlapY) {
-      if (Math.abs(boxA.max.z - boxB.min.z) <= snapDist) {
-        const diff = boxA.max.z - boxB.min.z;
-        entry.mesh.position.z -= diff;
-        boxA.min.z -= diff; boxA.max.z -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(Math.max(boxA.min.x, boxB.min.x), Math.max(boxA.min.y, boxB.min.y), boxB.min.z - 0.5),
-          new THREE.Vector3(Math.min(boxA.max.x, boxB.max.x), Math.min(boxA.max.y, boxB.max.y), boxB.min.z + 0.5)
-        );
-      } else if (Math.abs(boxA.min.z - boxB.max.z) <= snapDist) {
-        const diff = boxA.min.z - boxB.max.z;
-        entry.mesh.position.z -= diff;
-        boxA.min.z -= diff; boxA.max.z -= diff;
-        snapped = true;
-        snapContactBox = new THREE.Box3(
-          new THREE.Vector3(Math.max(boxA.min.x, boxB.min.x), Math.max(boxA.min.y, boxB.min.y), boxB.max.z - 0.5),
-          new THREE.Vector3(Math.min(boxA.max.x, boxB.max.x), Math.min(boxA.max.y, boxB.max.y), boxB.min.z + 0.5)
-        );
-      }
+      const x0 = Math.max(boxA.min.x, boxB.min.x), x1 = Math.min(boxA.max.x, boxB.max.x);
+      const y0 = Math.max(boxA.min.y, boxB.min.y), y1 = Math.min(boxA.max.y, boxB.max.y);
+      const mkZ = (z) => new THREE.Box3(new THREE.Vector3(Math.min(x0, boxB.min.x), Math.min(y0, boxB.min.y), z - 0.4), new THREE.Vector3(Math.max(x1, boxB.max.x), Math.max(y1, boxB.max.y), z + 0.4));
+      trySnap('z', boxA.max.z - boxB.min.z, mkZ(boxB.min.z));
+      trySnap('z', boxA.min.z - boxB.max.z, mkZ(boxB.max.z));
+      trySnap('z', boxA.min.z - boxB.min.z, mkZ(boxB.min.z)); // a ras atrás
+      trySnap('z', boxA.max.z - boxB.max.z, mkZ(boxB.max.z)); // a ras adelante
     }
   });
 
-  if (snapped && snapContactBox) {
-    showSnapGuide(snapContactBox);
+  let guideBox = null;
+  if (bestX) { entry.mesh.position.x -= bestX.diff; guideBox = bestX.box; }
+  if (bestY) { entry.mesh.position.y -= bestY.diff; guideBox = bestY.box; }
+  if (bestZ) { entry.mesh.position.z -= bestZ.diff; guideBox = bestZ.box; }
+
+  if (guideBox) {
+    showSnapGuide(guideBox);
   } else {
     hideSnapGuides();
   }
@@ -3818,13 +3799,14 @@ function applyLiveFurnitureSnap(id) {
 
 // --- Modo Imán (Snapping) ---
 let snapEnabled = false;
-let snapGridStep = 10;
+let snapGridStep = 1;
 const snapToggleBtn = document.getElementById('snapToggleBtn');
 const snapGridSelect = document.getElementById('snapGridSelect');
 
 function updateSnapping() {
   if (snapEnabled) {
-    transform.setTranslationSnap(snapGridStep);
+    // 0 = movimiento completamente suave (solo imán entre caras/bordes)
+    transform.setTranslationSnap(snapGridStep > 0 ? snapGridStep : null);
     transform.setRotationSnap(THREE.MathUtils.degToRad(15));
   } else {
     transform.setTranslationSnap(null);
@@ -3844,7 +3826,8 @@ if (snapToggleBtn) {
 
 if (snapGridSelect) {
   snapGridSelect.addEventListener('change', () => {
-    snapGridStep = parseFloat(snapGridSelect.value) || 10;
+    const v = parseFloat(snapGridSelect.value);
+    snapGridStep = Number.isFinite(v) ? v : 1;
     updateSnapping();
   });
 }
