@@ -3711,20 +3711,23 @@ function applyLiveFurnitureSnap(id) {
     return;
   }
 
-  // Radio magnético suave (estilo Moblo 3D): aunque el paso sea 1 mm o libre,
-  // cuando una cara o borde se acerca a menos de ~8 mm de otra pieza se imanta exacto (0 mm).
-  const magnetDist = snapGridStep > 0 ? Math.max(8, Math.min(18, snapGridStep)) : 8;
+  // Radio magnético estilo Moblo 3D:
+  // - `magnetDist`: distancia a la que "jala" y pega la cara/borde/centro (~18 mm).
+  // - `nearDist`: área de detección en los otros ejes para no exigir que ya estén alineados.
+  const magnetDist = snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18;
+  const nearDist = 120;
   entry.mesh.updateMatrixWorld(true);
   const boxA = new THREE.Box3().setFromObject(entry.mesh);
+  const centerA = boxA.getCenter(new THREE.Vector3());
 
-  // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara Y alineación borde-borde/ras).
+  // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara, bordes a ras y centros).
   let bestX = null; // { absDiff, diff, box }
   let bestY = null;
   let bestZ = null;
 
-  const trySnap = (axis, diff, contactBox) => {
+  const trySnap = (axis, diff, contactBox, maxDist = magnetDist) => {
     const absDiff = Math.abs(diff);
-    if (absDiff > magnetDist) return;
+    if (absDiff > maxDist) return;
     if (axis === 'x') {
       if (!bestX || absDiff < bestX.absDiff) bestX = { absDiff, diff, box: contactBox };
     } else if (axis === 'y') {
@@ -3740,49 +3743,53 @@ function applyLiveFurnitureSnap(id) {
     new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
   ));
 
-  // 2. Snap magnético de CARAS (contacto exacto) y BORDES (a ras, como tapa con lateral)
+  // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
   sceneObjects.forEach((other, otherId) => {
     if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
 
     other.mesh.updateMatrixWorld(true);
     const boxB = new THREE.Box3().setFromObject(other.mesh);
+    const centerB = boxB.getCenter(new THREE.Vector3());
 
-    const overlapX = (boxA.min.x <= boxB.max.x + magnetDist) && (boxA.max.x >= boxB.min.x - magnetDist);
-    const overlapY = (boxA.min.y <= boxB.max.y + magnetDist) && (boxA.max.y >= boxB.min.y - magnetDist);
-    const overlapZ = (boxA.min.z <= boxB.max.z + magnetDist) && (boxA.max.z >= boxB.min.z - magnetDist);
+    const nearX = (boxA.min.x <= boxB.max.x + nearDist) && (boxA.max.x >= boxB.min.x - nearDist);
+    const nearY = (boxA.min.y <= boxB.max.y + nearDist) && (boxA.max.y >= boxB.min.y - nearDist);
+    const nearZ = (boxA.min.z <= boxB.max.z + nearDist) && (boxA.max.z >= boxB.min.z - nearDist);
 
-    // Eje X: contacto cara-a-cara y alineación de bordes a ras (izq/der)
-    if (overlapY && overlapZ) {
-      const y0 = Math.max(boxA.min.y, boxB.min.y), y1 = Math.min(boxA.max.y, boxB.max.y);
-      const z0 = Math.max(boxA.min.z, boxB.min.z), z1 = Math.min(boxA.max.z, boxB.max.z);
-      const mkX = (x) => new THREE.Box3(new THREE.Vector3(x - 0.4, Math.min(y0, boxB.min.y), Math.min(z0, boxB.min.z)), new THREE.Vector3(x + 0.4, Math.max(y1, boxB.max.y), Math.max(z1, boxB.max.z)));
-      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x)); // derecha A -> izquierda B
-      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x)); // izquierda A -> derecha B
-      trySnap('x', boxA.min.x - boxB.min.x, mkX(boxB.min.x)); // a ras izquierda
-      trySnap('x', boxA.max.x - boxB.max.x, mkX(boxB.max.x)); // a ras derecha
+    // Eje X: contacto cara-a-cara, bordes a ras y centro
+    if (nearY && nearZ) {
+      const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
+      const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
+      const mkX = (x) => new THREE.Box3(new THREE.Vector3(x - 0.5, y0, z0), new THREE.Vector3(x + 0.5, y1, z1));
+      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x));
+      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x));
+      trySnap('x', boxA.min.x - boxB.min.x, mkX(boxB.min.x));
+      trySnap('x', boxA.max.x - boxB.max.x, mkX(boxB.max.x));
+      trySnap('x', centerA.x - centerB.x, mkX(centerB.x), 10);
     }
 
     // Eje Y: apilado (min↔max) y alineación superior/inferior a ras (tapa con lateral!)
-    if (overlapX && overlapZ) {
-      const x0 = Math.max(boxA.min.x, boxB.min.x), x1 = Math.min(boxA.max.x, boxB.max.x);
-      const z0 = Math.max(boxA.min.z, boxB.min.z), z1 = Math.min(boxA.max.z, boxB.max.z);
-      const mkY = (y) => new THREE.Box3(new THREE.Vector3(Math.min(x0, boxB.min.x), y - 0.4, Math.min(z0, boxB.min.z)), new THREE.Vector3(Math.max(x1, boxB.max.x), y + 0.4, Math.max(z1, boxB.max.z)));
-      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y)); // base A -> tope B
-      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y)); // tope A -> base B
-      trySnap('y', boxA.max.y - boxB.max.y, mkY(boxB.max.y)); // tope A a ras con tope B
-      trySnap('y', boxA.min.y - boxB.min.y, mkY(boxB.min.y)); // base A a ras con base B
+    if (nearX && nearZ) {
+      const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
+      const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
+      const mkY = (y) => new THREE.Box3(new THREE.Vector3(x0, y - 0.5, z0), new THREE.Vector3(x1, y + 0.5, z1));
+      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y));
+      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y));
+      trySnap('y', boxA.max.y - boxB.max.y, mkY(boxB.max.y));
+      trySnap('y', boxA.min.y - boxB.min.y, mkY(boxB.min.y));
+      trySnap('y', centerA.y - centerB.y, mkY(centerB.y), 10);
     }
 
-    // Eje Z: contacto frente/fondo y alineación a ras
-    if (overlapX && overlapY) {
-      const x0 = Math.max(boxA.min.x, boxB.min.x), x1 = Math.min(boxA.max.x, boxB.max.x);
-      const y0 = Math.max(boxA.min.y, boxB.min.y), y1 = Math.min(boxA.max.y, boxB.max.y);
-      const mkZ = (z) => new THREE.Box3(new THREE.Vector3(Math.min(x0, boxB.min.x), Math.min(y0, boxB.min.y), z - 0.4), new THREE.Vector3(Math.max(x1, boxB.max.x), Math.max(y1, boxB.max.y), z + 0.4));
+    // Eje Z: contacto frente/fondo, bordes a ras y centro
+    if (nearX && nearY) {
+      const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
+      const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
+      const mkZ = (z) => new THREE.Box3(new THREE.Vector3(x0, y0, z - 0.5), new THREE.Vector3(x1, y1, z + 0.5));
       trySnap('z', boxA.max.z - boxB.min.z, mkZ(boxB.min.z));
       trySnap('z', boxA.min.z - boxB.max.z, mkZ(boxB.max.z));
-      trySnap('z', boxA.min.z - boxB.min.z, mkZ(boxB.min.z)); // a ras atrás
-      trySnap('z', boxA.max.z - boxB.max.z, mkZ(boxB.max.z)); // a ras adelante
+      trySnap('z', boxA.min.z - boxB.min.z, mkZ(boxB.min.z));
+      trySnap('z', boxA.max.z - boxB.max.z, mkZ(boxB.max.z));
+      trySnap('z', centerA.z - centerB.z, mkZ(centerB.z), 10);
     }
   });
 
