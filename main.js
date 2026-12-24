@@ -3840,9 +3840,28 @@ if (snapGridSelect) {
   });
 }
 
+let rulerDragStartPos = null;
+
+function fmtRulerVal(mmVal) {
+  const r = Math.round(mmVal);
+  const cm = Math.round(r / 10 * 10) / 10;
+  return `${r} mm (${cm % 1 === 0 ? cm : cm.toFixed(1)} cm)`;
+}
+
+function hideHudBadge(key) {
+  const b = document.getElementById('hud_badge_' + key);
+  if (b) b.style.display = 'none';
+}
+
 transform.addEventListener('dragging-changed', (e) => {
   orbit.enabled = !e.value;
-  if (!e.value) {
+  if (e.value) {
+    if (selectedId != null) {
+      const entry = sceneObjects.get(selectedId);
+      if (entry && entry.mesh) rulerDragStartPos = entry.mesh.position.clone();
+    }
+  } else {
+    rulerDragStartPos = null;
     if (snapEnabled && selectedId != null) {
       applyLiveFurnitureSnap(selectedId);
     }
@@ -3852,7 +3871,7 @@ transform.addEventListener('dragging-changed', (e) => {
   }
 });
 
-// Medición de separación en vivo durante el desplazamiento (Translate)
+// Medición de separación en vivo durante el desplazamiento (Regla estilo Moblo 3D)
 transform.addEventListener('objectChange', () => {
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
@@ -3864,47 +3883,119 @@ transform.addEventListener('objectChange', () => {
   updateTransformInputs();
   updateHandles(selectedId);
 
-  // Si estamos moviendo (Translate), calcular distancia al mueble/piso más cercano
   if (toolMode === 'translate') {
     const boxA = new THREE.Box3().setFromObject(entry.mesh);
     const centerA = boxA.getCenter(new THREE.Vector3());
 
-    let closestDist = Infinity;
-    let pointStart = null;
-    let pointEnd = null;
+    // 1. Regla Δ: cuánto se movió exactamente desde donde empezaste a arrastrar (X, Y o Z)
+    if (rulerDragStartPos) {
+      const dx = entry.mesh.position.x - rulerDragStartPos.x;
+      const dy = entry.mesh.position.y - rulerDragStartPos.y;
+      const dz = entry.mesh.position.z - rulerDragStartPos.z;
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      if (ax > 0.5 || ay > 0.5 || az > 0.5) {
+        let arrow = '↕', val = dy;
+        if (ax >= ay && ax >= az) { arrow = dx >= 0 ? '→' : '←'; val = dx; }
+        else if (az >= ax && az >= ay) { arrow = dz >= 0 ? '↙' : '↗'; val = dz; }
+        else { arrow = dy >= 0 ? '↑' : '↓'; val = dy; }
+        const sign = val >= 0 ? '+' : '';
+        const deltaPos = centerA.clone().add(new THREE.Vector3(0, (boxA.max.y - centerA.y) + 28, 0));
+        showHudBadge('delta', `${arrow} ${sign}${fmtRulerVal(val)}`, deltaPos, 'dist');
+      } else {
+        hideHudBadge('delta');
+      }
+    } else {
+      hideHudBadge('delta');
+    }
 
-    // Distancia vertical a tabla inferior o suelo
+    let closestDown = Infinity;
+    let pointDownStart = null;
+    let pointDownEnd = null;
+    let closestUp = Infinity;
+    let pointUpPos = null;
+    let closestSide = Infinity;
+    let sideLabel = '';
+    let sidePos = null;
+
     sceneObjects.forEach((other, otherId) => {
       if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
       if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
 
       const boxB = new THREE.Box3().setFromObject(other.mesh);
       const overlapXZ = (boxA.min.x < boxB.max.x) && (boxA.max.x > boxB.min.x) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
+      const overlapYZ = (boxA.min.y < boxB.max.y) && (boxA.max.y > boxB.min.y) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
+      const touchOrNearX = (boxA.min.x <= boxB.max.x + 25) && (boxA.max.x >= boxB.min.x - 25);
 
+      // Distancia vertical hacia abajo (tabla inferior o suelo)
       if (overlapXZ && boxA.min.y >= boxB.max.y) {
         const gap = boxA.min.y - boxB.max.y;
-        if (gap < closestDist) {
-          closestDist = gap;
-          pointStart = new THREE.Vector3(centerA.x, boxB.max.y, centerA.z);
-          pointEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
+        if (gap < closestDown) {
+          closestDown = gap;
+          pointDownStart = new THREE.Vector3(centerA.x, boxB.max.y, centerA.z);
+          pointDownEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
+        }
+      }
+
+      // Distancia vertical hacia arriba (debajo de tabla superior o al ras del borde superior de un lateral)
+      if (overlapXZ && boxB.min.y >= boxA.max.y) {
+        const gap = boxB.min.y - boxA.max.y;
+        if (gap < closestUp) {
+          closestUp = gap;
+          pointUpPos = new THREE.Vector3(centerA.x, (boxA.max.y + boxB.min.y) * 0.5, centerA.z);
+        }
+      } else if (touchOrNearX && boxB.max.y > boxA.max.y && boxB.min.y < boxA.max.y) {
+        const gapTop = boxB.max.y - boxA.max.y;
+        if (gapTop > 1 && gapTop < closestUp) {
+          closestUp = gapTop;
+          pointUpPos = new THREE.Vector3(centerA.x, (boxA.max.y + boxB.max.y) * 0.5, boxA.max.z);
+        }
+      }
+
+      // Distancia lateral (izquierda / derecha) entre tablas verticales
+      if (overlapYZ) {
+        if (boxA.min.x >= boxB.max.x) {
+          const gap = boxA.min.x - boxB.max.x;
+          if (gap > 1 && gap < closestSide) {
+            closestSide = gap;
+            sideLabel = `← ${fmtRulerVal(gap)}`;
+            sidePos = new THREE.Vector3((boxB.max.x + boxA.min.x) * 0.5, centerA.y, centerA.z);
+          }
+        } else if (boxB.min.x >= boxA.max.x) {
+          const gap = boxB.min.x - boxA.max.x;
+          if (gap > 1 && gap < closestSide) {
+            closestSide = gap;
+            sideLabel = `→ ${fmtRulerVal(gap)}`;
+            sidePos = new THREE.Vector3((boxA.max.x + boxB.min.x) * 0.5, centerA.y, centerA.z);
+          }
         }
       }
     });
 
-    if (!pointStart && boxA.min.y > 0) {
-      closestDist = boxA.min.y;
-      pointStart = new THREE.Vector3(centerA.x, 0, centerA.z);
-      pointEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
+    if (!pointDownStart && boxA.min.y > 0) {
+      closestDown = boxA.min.y;
+      pointDownStart = new THREE.Vector3(centerA.x, 0, centerA.z);
+      pointDownEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
     }
 
-    if (pointStart && pointEnd && closestDist > 0.5) {
-      setDashedLine(pointStart, pointEnd);
-      const midPos = pointStart.clone().add(pointEnd).multiplyScalar(0.5);
-      showHudBadge('dist', `${Math.round(closestDist)} mm`, midPos, 'dist');
+    if (pointDownStart && pointDownEnd && closestDown > 0.5) {
+      setDashedLine(pointDownStart, pointDownEnd);
+      const midPos = pointDownStart.clone().add(pointDownEnd).multiplyScalar(0.5);
+      showHudBadge('dist', `↓ ${fmtRulerVal(closestDown)}`, midPos, 'dist');
     } else {
       hideDashedLine();
-      const b = document.getElementById('hud_badge_dist');
-      if (b) b.style.display = 'none';
+      hideHudBadge('dist');
+    }
+
+    if (pointUpPos && closestUp > 0.5 && closestUp < 3000) {
+      showHudBadge('dist_top', `↑ ${fmtRulerVal(closestUp)}`, pointUpPos, 'dist');
+    } else {
+      hideHudBadge('dist_top');
+    }
+
+    if (sidePos && closestSide > 0.5 && closestSide < 3000) {
+      showHudBadge('dist_side', sideLabel, sidePos, 'dist');
+    } else {
+      hideHudBadge('dist_side');
     }
   }
 });
