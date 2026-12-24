@@ -3634,18 +3634,23 @@ function onHandleDrag(clientX, clientY) {
   const currentBox = new THREE.Box3().setFromObject(entry.mesh);
   const currentEdgePos = dir === 1 ? currentBox.max[axis] : currentBox.min[axis];
 
-  // ── Snap a borde vecino ───────────────────────────────────────────────────
-  const snapDist = snapEnabled ? (snapGridStep || 10) : 6;
+  // ── Snap a borde vecino y suelo (siempre usa radio magnético real >= 16 mm con Imán ON) ──
+  const snapDist = snapEnabled ? (snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18) : 6;
   let nearestTargetEdge = null;
   let minRemDist = Infinity;
+
+  // El suelo (Y = 0) siempre es un tope válido incluso si no hay otros objetos
+  if (axis === 'y') {
+    const floorRem = Math.abs(0 - currentEdgePos);
+    if (floorRem < minRemDist) { minRemDist = floorRem; nearestTargetEdge = 0; }
+  }
 
   sceneObjects.forEach((other, otherId) => {
     if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
+    other.mesh.updateMatrixWorld(true);
     const boxB = new THREE.Box3().setFromObject(other.mesh);
-    const candidates = [boxB.min[axis], boxB.max[axis]];
-    if (axis === 'y') candidates.push(0);
-    candidates.forEach(targetVal => {
+    [boxB.min[axis], boxB.max[axis]].forEach(targetVal => {
       const rem = Math.abs(targetVal - currentEdgePos);
       if (rem < minRemDist) { minRemDist = rem; nearestTargetEdge = targetVal; }
     });
