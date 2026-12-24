@@ -942,18 +942,18 @@
       <div class="dropdown" id="fileMenu">
         <button class="dropbtn">Archivo</button>
         <div class="dropdown-content">
-          <button id="saveBtn">💾 Guardar local</button>
-          <button id="openBtn">📂 Abrir local</button>
+          <button id="saveBtn">💾 Guardar en navegador</button>
+          <button id="openBtn">📂 Abrir del navegador</button>
+          <div class="dropdown-divider"></div>
+          <button id="exportJsonBtn">📄 Guardar en PC (.3dpro)</button>
+          <button id="importJsonBtn">📥 Abrir del PC (.3dpro)</button>
+          <input id="importJsonInput" type="file" accept=".json,.3dpro" style="display:none;">
           <div class="dropdown-divider"></div>
           <button id="exportBtn">🖼️ Exportar PNG</button>
           <button id="exportObjBtn">📦 Exportar 3D (.OBJ)</button>
           <button id="exportFbxBtn">🧊 Exportar FBX (.FBX)</button>
           <button id="exportGlbBtn">📦 Exportar GLB (.GLB)</button>
           <button id="partsListBtn">📋 Lista de Piezas</button>
-          <div class="dropdown-divider"></div>
-          <button id="exportJsonBtn">📄 Guardar JSON</button>
-          <button id="importJsonBtn">📥 Cargar JSON</button>
-          <input id="importJsonInput" type="file" accept=".json,.3dpro" style="display:none;">
         </div>
       </div>
 
@@ -2064,6 +2064,6 @@
   }
   </script>
   <script src="./vendor/cutting.js"></script>
-  <script type="module" src="./main.js?v=65"></script>
+  <script type="module" src="./main.js?v=66"></script>
 </body>
 </html>

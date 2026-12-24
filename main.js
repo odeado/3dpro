@@ -6936,10 +6936,24 @@ function renderProjectListModal() {
   });
 }
 
+let currentProjectName = (() => {
+  try { return localStorage.getItem('editor3d_last_project_name') || 'Mi diseño'; }
+  catch { return 'Mi diseño'; }
+})();
+
+function setCurrentProjectName(name) {
+  const clean = String(name || '').trim() || 'Mi diseño';
+  currentProjectName = clean;
+  try { localStorage.setItem('editor3d_last_project_name', clean); } catch {}
+  return clean;
+}
+
 saveBtn.addEventListener('click', () => {
-  const name = prompt('¿Cómo se llama este diseño?', 'Mi diseño');
-  if (!name) return;
-  saveProjectAs(name.trim() || 'Mi diseño');
+  const raw = prompt('Nombre del proyecto (navegador):', currentProjectName);
+  if (raw == null) return;
+  const clean = setCurrentProjectName(raw);
+  saveProjectAs(clean);
+  showToast(`Guardado en navegador: "${clean}"`, 'success');
 });
 openBtn.addEventListener('click', () => {
   renderProjectListModal();
@@ -7111,14 +7125,21 @@ function exportToGLB() {
 if (exportGlbBtn) exportGlbBtn.addEventListener('click', exportToGLB);
 
 exportJsonBtn.addEventListener('click', () => {
-  const jsonStr = JSON.stringify({ version: '3dpro-1.0', savedAt: Date.now(), data: snapshotScene() }, null, 2);
+  const raw = prompt('Nombre del archivo para guardar en tu PC:', currentProjectName);
+  if (raw == null) return;
+  const clean = setCurrentProjectName(raw);
+  const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene() }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `proyecto-3dpro-${Date.now()}.3dpro`;
+  a.href = url;
+  a.download = `${safeFile}.3dpro`;
   document.body.appendChild(a);
   a.click();
   a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Descargado en tu PC: "${safeFile}.3dpro"`, 'success');
 });
 
 importJsonBtn.addEventListener('click', () => importJsonInput.click());
@@ -7132,11 +7153,13 @@ importJsonInput.addEventListener('change', (e) => {
       const parsed = JSON.parse(evt.target.result);
       const data = parsed.data || parsed;
       if (Array.isArray(data)) {
+        const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
+        setCurrentProjectName(baseName);
         rebuildSceneFrom(data);
         history = [snapshotScene()];
         historyIndex = 0;
         updateHistoryButtons();
-        showToast('¡Proyecto cargado exitosamente!', 'success');
+        showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
       } else {
         showToast('Archivo de proyecto no válido.', 'error');
       }
