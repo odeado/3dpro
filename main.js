@@ -212,22 +212,22 @@ window.addEventListener('pointerdown', (e) => {
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x2b2f33);
 
-const perspCam = new THREE.PerspectiveCamera(50, wrap.clientWidth / wrap.clientHeight, 0.1, 2000);
+const perspCam = new THREE.PerspectiveCamera(50, wrap.clientWidth / wrap.clientHeight, 0.5, 15000);
 perspCam.position.set(180, 160, 260);
 
 // Camara ortografica para las vistas Frente/Atras/Izquierda/Derecha/Arriba/
 // Abajo -- sin la distorsion de perspectiva, para que sirvan de verdad para
 // alinear cosas ("disenios perfectos"), no solo la vista libre en 3D.
 const ORTHO_HALF_HEIGHT = 220;
-const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 3000);
+const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
 
 // Camaras fijas para el modo "4 vistas a la vez" (como Cinema4D): a
 // diferencia de orthoCam (que se reposiciona segun la vista elegida en modo
 // de una sola vista), estas quedan quietas en Frente/Izquierda/Arriba para
 // que las cuatro vistas se vean todas juntas y a la vez.
-const gridFrontCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 3000);
-const gridLeftCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 3000);
-const gridTopCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 3000);
+const gridFrontCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+const gridLeftCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+const gridTopCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
 
 let activeCamera = perspCam;
 let fourViewMode = false;
@@ -256,13 +256,13 @@ const BASE_FILL_INTENSITY = 0.55;
 const BASE_HEMI_INTENSITY = 0.35;
 const BASE_AMBIENT_INTENSITY = 0.35;
 const dirLight = new THREE.DirectionalLight(0xffffff, BASE_DIR_INTENSITY);
-dirLight.position.set(120, 200, 150);
+dirLight.position.set(600, 1100, 750);
 dirLight.castShadow = true;
-dirLight.shadow.mapSize.width = 1024;
-dirLight.shadow.mapSize.height = 1024;
-dirLight.shadow.camera.near = 0.5;
-dirLight.shadow.camera.far = 1000;
-const shadowDist = 300;
+dirLight.shadow.mapSize.width = 2048;
+dirLight.shadow.mapSize.height = 2048;
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 5000;
+const shadowDist = 1200;
 dirLight.shadow.camera.left = -shadowDist;
 dirLight.shadow.camera.right = shadowDist;
 dirLight.shadow.camera.top = shadowDist;
@@ -280,7 +280,7 @@ scene.add(hemiLight);
 const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
 scene.add(ambientLight);
 
-const groundGeo = new THREE.PlaneGeometry(800, 800);
+const groundGeo = new THREE.PlaneGeometry(4000, 4000);
 const groundMat = new THREE.ShadowMaterial({ opacity: 0.25 });
 const ground = new THREE.Mesh(groundGeo, groundMat);
 ground.rotation.x = -Math.PI / 2;
@@ -288,7 +288,8 @@ ground.position.y = -0.1;
 ground.receiveShadow = true;
 scene.add(ground);
 
-const grid = new THREE.GridHelper(400, 20, 0x555555, 0x3d4146);
+// Grilla de 2400 x 2400 mm (2.4 m x 2.4 m), cada cuadro = 50 mm (5 cm)
+const grid = new THREE.GridHelper(2400, 48, 0x5c626a, 0x363a40);
 scene.add(grid);
 
 const orbit = new OrbitControls(perspCam, renderer.domElement);
