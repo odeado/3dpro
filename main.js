@@ -1923,13 +1923,17 @@ const rotZ = document.getElementById('rotZ');
 const sizeX = document.getElementById('sizeX');
 const sizeY = document.getElementById('sizeY');
 const sizeZ = document.getElementById('sizeZ');
+const exactStepInput = document.getElementById('exactStepInput');
+const exactUnitLabel = document.getElementById('exactUnitLabel');
+const floorGapInput = document.getElementById('floorGapInput');
+const floorUnitLabel = document.getElementById('floorUnitLabel');
 
 function updateTransformInputs() {
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
   if (!entry || !entry.mesh) return;
 
-  if (document.activeElement && [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ].includes(document.activeElement)) {
+  if (document.activeElement && [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].includes(document.activeElement)) {
     return;
   }
 
@@ -1953,6 +1957,11 @@ function updateTransformInputs() {
     if (sizeX) sizeX.value = ((baseW * Math.abs(entry.mesh.scale.x)) / uDiv).toFixed(1).replace(/\.0$/, '');
     if (sizeY) sizeY.value = ((baseH * Math.abs(entry.mesh.scale.y)) / uDiv).toFixed(1).replace(/\.0$/, '');
     if (sizeZ) sizeZ.value = ((baseD * Math.abs(entry.mesh.scale.z)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (floorGapInput) {
+      entry.mesh.updateMatrixWorld(true);
+      const bWorld = new THREE.Box3().setFromObject(entry.mesh);
+      floorGapInput.value = (bWorld.min.y / uDiv).toFixed(1).replace(/\.0$/, '');
+    }
     if (dimRow) dimRow.style.display = 'flex';
   } else {
     if (dimRow) dimRow.style.display = 'none';
@@ -10957,11 +10966,61 @@ if (planchaPresetSelect) {
 
 if (dimUnitToggleBtn) {
   dimUnitToggleBtn.addEventListener('click', () => {
+    const prevUnit = displayUnit;
     displayUnit = displayUnit === 'mm' ? 'cm' : 'mm';
     if (dimUnitLabel) dimUnitLabel.textContent = displayUnit;
+    if (exactUnitLabel) exactUnitLabel.textContent = displayUnit;
+    if (floorUnitLabel) floorUnitLabel.textContent = displayUnit;
+    if (exactStepInput) {
+      const cur = parseFloat(exactStepInput.value);
+      if (Number.isFinite(cur)) {
+        const next = displayUnit === 'cm' ? cur / 10 : cur * 10;
+        exactStepInput.value = String(Math.round(next * 10) / 10);
+      }
+    }
     dimUnitToggleBtn.textContent = displayUnit === 'mm' ? 'mm → cm' : 'cm → mm';
-    updateTransformInputs();
+    if (prevUnit !== displayUnit) updateTransformInputs();
   });
+}
+
+// Botones de desplazamiento exacto (X± Y± Z±) y altura exacta desde el suelo
+document.querySelectorAll('.exact-nudge-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.locked) return;
+    const axis = btn.dataset.nudgeAxis;
+    const dir = parseFloat(btn.dataset.nudgeDir) || 1;
+    const rawStep = parseFloat(exactStepInput && exactStepInput.value);
+    if (!Number.isFinite(rawStep) || rawStep <= 0) return;
+    const stepMm = (displayUnit === 'cm' ? rawStep * 10 : rawStep) * dir;
+    entry.mesh.position[axis] += stepMm;
+    updateTransformInputs();
+    updateHandles(selectedId);
+    refreshSplinePointHandles();
+    refreshDependentCloners(entry.id);
+    pushHistory();
+  });
+});
+
+if (floorGapInput) {
+  const applyFloorHeight = () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.locked || !entry.mesh) return;
+    const raw = parseFloat(floorGapInput.value);
+    if (!Number.isFinite(raw)) return;
+    const targetMinY = displayUnit === 'cm' ? raw * 10 : raw;
+    entry.mesh.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(entry.mesh);
+    const diff = targetMinY - box.min.y;
+    entry.mesh.position.y += diff;
+    updateTransformInputs();
+    updateHandles(selectedId);
+    refreshDependentCloners(entry.id);
+  };
+  floorGapInput.addEventListener('input', applyFloorHeight);
+  floorGapInput.addEventListener('change', () => { applyFloorHeight(); pushHistory(); });
 }
 
 function buildPartsList() {

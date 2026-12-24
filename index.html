@@ -1369,6 +1369,24 @@
                     <div class="axis-input-wrap"><span class="axis-tag tag-z">Pr</span><input id="sizeZ" class="axis-input" type="number" step="1" min="1" placeholder="Prof."></div>
                   </div>
                 </div>
+                <div class="prop-row" id="exactMoveRow">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+                    <label style="margin:0;">Mover exacto (<span id="exactUnitLabel">mm</span>)</label>
+                    <input id="exactStepInput" class="axis-input" type="number" step="1" min="0.1" value="30" style="width:58px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Cantidad exacta a desplazar (ej: 30 mm = 3 cm)">
+                  </div>
+                  <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap: 3px;">
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="x" data-nudge-dir="-1" style="padding:3px 0; font-size:10px; justify-content:center; color:#ff8080;" title="Mover -X">X−</button>
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="x" data-nudge-dir="1" style="padding:3px 0; font-size:10px; justify-content:center; color:#ff8080;" title="Mover +X">X+</button>
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="y" data-nudge-dir="-1" style="padding:3px 0; font-size:10px; justify-content:center; color:#8ef09a;" title="Bajar -Y">Y−</button>
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="y" data-nudge-dir="1" style="padding:3px 0; font-size:10px; justify-content:center; color:#8ef09a;" title="Subir +Y">Y+</button>
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="z" data-nudge-dir="-1" style="padding:3px 0; font-size:10px; justify-content:center; color:#80bfff;" title="Mover -Z">Z−</button>
+                    <button class="context-btn exact-nudge-btn" data-nudge-axis="z" data-nudge-dir="1" style="padding:3px 0; font-size:10px; justify-content:center; color:#80bfff;" title="Mover +Z">Z+</button>
+                  </div>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:4px;">
+                    <label style="margin:0;">Altura base / suelo (<span id="floorUnitLabel">mm</span>)</label>
+                    <input id="floorGapInput" class="axis-input" type="number" step="1" value="0" style="width:68px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Distancia exacta entre la parte inferior de la pieza y el suelo (Y=0)">
+                  </div>
+                </div>
                 <div class="prop-row" id="pivotRow">
                   <label>Origen / Pivote</label>
                   <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px;">
@@ -2046,6 +2064,6 @@
   }
   </script>
   <script src="./vendor/cutting.js"></script>
-  <script type="module" src="./main.js?v=64"></script>
+  <script type="module" src="./main.js?v=65"></script>
 </body>
 </html>
