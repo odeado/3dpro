@@ -127,7 +127,7 @@ export function renderCutSheetSVG(sheet, options = {}) {
   const fs = Math.max(5.5, Math.min(sheet.w, sheet.h) * 0.036);
 
   const out = [];
-  out.push(`<svg viewBox="0 0 ${totalW} ${totalH}" width="100%" style="max-height:240px; display:block; background:#1c2026; border-radius:6px;" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, Arial, sans-serif">`);
+  out.push(`<svg viewBox="0 0 ${totalW} ${totalH}" style="width:100%; height:auto; max-height:64vh; display:block; background:#1c2026; border-radius:6px;" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, Arial, sans-serif">`);
   out.push(`<rect x="${pad}" y="${pad}" width="${sheet.w}" height="${sheet.h}" fill="#f8f9fa" stroke="#6c757d" stroke-width="1"/>`);
 
   // Sobrantes
