@@ -22,6 +22,14 @@ export const SHEET_PRESETS = [
 
 const HUES = [207, 4, 45, 130, 262, 15, 172, 322, 95, 235, 55, 190];
 
+export function getPanelColor(panelId) {
+  const hue = HUES[((panelId || 1) - 1) % HUES.length];
+  return {
+    fill: `hsl(${hue} 65% 80%)`,
+    stroke: `hsl(${hue} 52% 38%)`
+  };
+}
+
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -43,6 +51,34 @@ export function fmtDim(mmVal, unit = 'mm') {
  * (nombre, largo, ancho, espesor) y devuelve el formato exacto `panels` de
  * EditorPlancha (en centímetros).
  */
+export const EDGE_BAND_OPTIONS = [
+  { id: 'none', label: 'Sin canto', fn: () => 0 },
+  { id: '1L',   label: '1 Largo',   fn: (l) => l },
+  { id: '2L',   label: '2 Largos',  fn: (l) => l * 2 },
+  { id: '1L1A', label: '1 L + 1 A', fn: (l, a) => l + a },
+  { id: '2L1A', label: '2 L + 1 A', fn: (l, a) => l * 2 + a },
+  { id: 'all',  label: '4 lados',   fn: (l, a) => (l + a) * 2 }
+];
+
+export function computeEdgeBandMeters(panel, edgeMode) {
+  const opt = EDGE_BAND_OPTIONS.find(o => o.id === edgeMode) || EDGE_BAND_OPTIONS[0];
+  const cmPerPiece = opt.fn(Number(panel.largo) || 0, Number(panel.ancho) || 0);
+  return (cmPerPiece * (Number(panel.cantidad) || 0)) / 100; // meters
+}
+
+export function getSheetForThickness(espesorMm, mainSheetDef) {
+  const t = Math.round(Number(espesorMm) || 0);
+  if (t > 0 && t <= 6) {
+    return { label: `Fondo ${t}mm — Cholguán (244 × 172 cm)`, material: `Cholguan ${t}mm`, largo: 244, ancho: 172 };
+  }
+  return {
+    label: `${mainSheetDef.label} (${t} mm)`,
+    material: `${mainSheetDef.material} ${t}mm`,
+    largo: mainSheetDef.largo,
+    ancho: mainSheetDef.ancho
+  };
+}
+
 export function extractGroupedPanels(rawItems) {
   const groups = new Map();
   let nextId = 1;
@@ -139,23 +175,39 @@ export function renderCutSheetSVG(sheet, options = {}) {
   });
 
   // Piezas colocadas
+  const unit = options.unit === 'mm' ? 'mm' : 'cm';
+  const fmtPieceDim = (cmVal) => unit === 'mm' ? String(Math.round(cmVal * 10)) : (Math.round(cmVal * 10) / 10).toFixed(1).replace(/\.0$/, '');
   (sheet.placements || []).forEach(p => {
-    const hue = HUES[((p.panelId || 1) - 1) % HUES.length];
-    const fill = `hsl(${hue} 65% 80%)`;
-    const stroke = `hsl(${hue} 52% 38%)`;
+    const { fill, stroke } = getPanelColor(p.panelId);
     const cx = pad + p.x;
     const cy = pad + p.y;
-    out.push(`<rect x="${cx}" y="${cy}" width="${p.w}" height="${p.h}" fill="${fill}" stroke="${stroke}" stroke-width="0.9"/>`);
+    out.push(`<g class="plancha-piece" data-panel-id="${p.panelId}" style="cursor:pointer; transition:opacity 0.14s ease;">`);
+    out.push(`<rect class="plancha-piece-rect" x="${cx}" y="${cy}" width="${p.w}" height="${p.h}" fill="${fill}" stroke="${stroke}" stroke-width="0.9"/>`);
+    // Indicador visual de tapacanto (línea naranja en los bordes canteados)
+    const bandMode = options.edgeBandsByPanelId && options.edgeBandsByPanelId[p.panelId];
+    if (bandMode && bandMode !== 'none') {
+      const m = Math.min(1.6, Math.min(p.w, p.h) * 0.08);
+      const isHorizLong = p.w >= p.h;
+      const topB = (bandMode === 'all' || (isHorizLong ? (bandMode === '1L' || bandMode === '2L' || bandMode === '1L1A' || bandMode === '2L1A') : (bandMode === '2L1A')));
+      const botB = (bandMode === 'all' || (isHorizLong ? (bandMode === '2L' || bandMode === '2L1A') : false));
+      const leftB = (bandMode === 'all' || (!isHorizLong ? (bandMode === '1L' || bandMode === '2L' || bandMode === '1L1A' || bandMode === '2L1A') : (bandMode === '1L1A' || bandMode === '2L1A')));
+      const rightB = (bandMode === 'all' || (!isHorizLong ? (bandMode === '2L' || bandMode === '2L1A') : false));
+      if (topB) out.push(`<line x1="${cx + m}" y1="${cy + m}" x2="${cx + p.w - m}" y2="${cy + m}" stroke="#ff6d00" stroke-width="${(m * 1.1).toFixed(2)}"/>`);
+      if (botB) out.push(`<line x1="${cx + m}" y1="${cy + p.h - m}" x2="${cx + p.w - m}" y2="${cy + p.h - m}" stroke="#ff6d00" stroke-width="${(m * 1.1).toFixed(2)}"/>`);
+      if (leftB) out.push(`<line x1="${cx + m}" y1="${cy + m}" x2="${cx + m}" y2="${cy + p.h - m}" stroke="#ff6d00" stroke-width="${(m * 1.1).toFixed(2)}"/>`);
+      if (rightB) out.push(`<line x1="${cx + p.w - m}" y1="${cy + m}" x2="${cx + p.w - m}" y2="${cy + p.h - m}" stroke="#ff6d00" stroke-width="${(m * 1.1).toFixed(2)}"/>`);
+    }
     if (p.w > fs * 2.2 && p.h > fs * 2.2) {
       const lfs = Math.max(4.5, Math.min(fs, Math.min(p.w, p.h) * 0.18));
       out.push(`<text x="${cx + p.w / 2}" y="${cy + p.h / 2 - lfs * 0.45}" font-size="${lfs.toFixed(1)}" font-weight="600" fill="#1c2a33" text-anchor="middle" dominant-baseline="middle">${esc(p.label)}</text>`);
-      out.push(`<text x="${cx + p.w / 2}" y="${cy + p.h / 2 + lfs * 0.75}" font-size="${(lfs * 0.85).toFixed(1)}" fill="#2f434f" text-anchor="middle" dominant-baseline="middle">${p.w.toFixed(1)}×${p.h.toFixed(1)}</text>`);
+      out.push(`<text x="${cx + p.w / 2}" y="${cy + p.h / 2 + lfs * 0.75}" font-size="${(lfs * 0.85).toFixed(1)}" fill="#2f434f" text-anchor="middle" dominant-baseline="middle">${fmtPieceDim(p.w)}×${fmtPieceDim(p.h)}${unit === 'mm' ? ' mm' : ''}</text>`);
     }
+    out.push(`</g>`);
   });
 
   // Cotas externas
-  const cTop = `${Math.round(sheet.w * 10) / 10} cm`;
-  const cSide = `${Math.round(sheet.h * 10) / 10} cm`;
+  const cTop = `${fmtPieceDim(sheet.w)} ${unit}`;
+  const cSide = `${fmtPieceDim(sheet.h)} ${unit}`;
   out.push(`<text x="${pad + sheet.w / 2}" y="${pad * 0.52}" font-size="${fs.toFixed(1)}" fill="#ff9f68" text-anchor="middle" dominant-baseline="middle">${cTop}</text>`);
   out.push(`<text x="${pad * 0.45}" y="${pad + sheet.h / 2}" font-size="${fs.toFixed(1)}" fill="#ff9f68" text-anchor="middle" dominant-baseline="middle" transform="rotate(-90 ${pad * 0.45} ${pad + sheet.h / 2})">${cSide}</text>`);
   if (options.considerarGrano) {

@@ -30,7 +30,11 @@ import { createRigController } from './vendor/RigMode.js';
 import {
   BOARD_PRESETS,
   SHEET_PRESETS,
+  EDGE_BAND_OPTIONS,
+  computeEdgeBandMeters,
+  getSheetForThickness,
   fmtDim,
+  getPanelColor,
   extractGroupedPanels,
   buildEditorPlanchaJSON,
   renderCutSheetSVG
@@ -10966,9 +10970,32 @@ const planchaLargoInput   = document.getElementById('planchaLargoInput');
 const planchaAnchoInput   = document.getElementById('planchaAnchoInput');
 const planchaKerfInput    = document.getElementById('planchaKerfInput');
 const planchaGrainCheck   = document.getElementById('planchaGrainCheck');
+const planchaGroupByThickCheck = document.getElementById('planchaGroupByThickCheck');
+const planchaEdgeSummary  = document.getElementById('planchaEdgeSummary');
 const planchaCalcBtn      = document.getElementById('planchaCalcBtn');
+const partsPrintBtn       = document.getElementById('partsPrintBtn');
 const planchaResultSummary = document.getElementById('planchaResultSummary');
 const planchaSvgContainer = document.getElementById('planchaSvgContainer');
+const panelEdgeBands = new Map(); // panelKey -> edge band id ('none', '1L', '2L', '1L1A', '2L1A', 'all')
+
+function panelBandKey(p) {
+  return `${p.etiqueta.toLowerCase()}|${Math.round(p.largoMm)}|${Math.round(p.anchoMm)}|${Math.round(p.espesorMm)}`;
+}
+
+function updateEdgeBandSummary(grouped) {
+  if (!planchaEdgeSummary) return;
+  let totalM = 0;
+  grouped.forEach(p => {
+    const mode = panelEdgeBands.get(panelBandKey(p)) || 'none';
+    totalM += computeEdgeBandMeters(p, mode);
+  });
+  if (totalM > 0.001) {
+    const withWaste = totalM * 1.1;
+    planchaEdgeSummary.innerHTML = `Tapacanto total: <strong>${totalM.toFixed(2)} m</strong> <span style="color:#b8b8b8;">(+10% holgura: ${withWaste.toFixed(2)} m)</span>`;
+  } else {
+    planchaEdgeSummary.textContent = '';
+  }
+}
 
 let displayUnit = 'mm';
 let partsUnit = 'cm';
@@ -11064,24 +11091,78 @@ function buildPartsList() {
   return rows;
 }
 
+let selectedPlanchaPanelId = null;
+
+function applyPlanchaHighlight(panelId) {
+  const activeId = panelId != null ? String(panelId) : (selectedPlanchaPanelId != null ? String(selectedPlanchaPanelId) : null);
+  document.querySelectorAll('#partsTable tr.parts-row').forEach(tr => {
+    tr.classList.toggle('active-panel', activeId != null && tr.dataset.panelId === activeId);
+  });
+  document.querySelectorAll('#planchaSvgContainer .plancha-piece').forEach(g => {
+    const match = activeId != null && g.dataset.panelId === activeId;
+    g.classList.toggle('highlighted', match);
+    g.classList.toggle('dimmed', activeId != null && !match);
+  });
+}
+
+function wirePartsTableHighlight() {
+  document.querySelectorAll('#partsTable tr.parts-row').forEach(tr => {
+    const pid = tr.dataset.panelId;
+    tr.addEventListener('mouseenter', () => applyPlanchaHighlight(pid));
+    tr.addEventListener('mouseleave', () => applyPlanchaHighlight(null));
+    tr.addEventListener('click', () => {
+      selectedPlanchaPanelId = (selectedPlanchaPanelId === pid) ? null : pid;
+      applyPlanchaHighlight(null);
+    });
+  });
+}
+
+function wirePlanchaSvgHighlight() {
+  document.querySelectorAll('#planchaSvgContainer .plancha-piece').forEach(g => {
+    const pid = g.dataset.panelId;
+    g.addEventListener('mouseenter', () => applyPlanchaHighlight(pid));
+    g.addEventListener('mouseleave', () => applyPlanchaHighlight(null));
+    g.addEventListener('click', () => {
+      selectedPlanchaPanelId = (selectedPlanchaPanelId === pid) ? null : pid;
+      applyPlanchaHighlight(null);
+    });
+  });
+}
+
 function showPartsList() {
   if (!partsListModal || !partsListContent) return;
   const grouped = extractGroupedPanels(buildPartsList());
   if (!grouped.length) {
     partsListContent.innerHTML = '<p style="color:#8a929e;font-size:13px;">No hay piezas en la escena.</p>';
+    updateEdgeBandSummary([]);
   } else {
     const u = partsUnit;
     let totalPieces = 0;
-    let html = `<table id="partsTable"><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Esp. (mm)</th></tr></thead><tbody>`;
+    const edgeOptsHtml = (cur) => EDGE_BAND_OPTIONS.map(o => `<option value="${o.id}"${o.id === cur ? ' selected' : ''}>${o.label}</option>`).join('');
+    let html = `<table id="partsTable"><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>L (${u})</th><th>A (${u})</th><th>Esp.</th><th>Canto</th></tr></thead><tbody>`;
     grouped.forEach((p, i) => {
       totalPieces += p.cantidad;
-      html += `<tr><td>${i+1}</td><td>${p.etiqueta}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td></tr>`;
+      const col = getPanelColor(p.id);
+      const bk = panelBandKey(p);
+      const curBand = panelEdgeBands.get(bk) || 'none';
+      html += `<tr class="parts-row" data-panel-id="${p.id}"><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${p.etiqueta}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${bk}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
     });
-    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas.</div>`;
+    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas. <span style="color:#777;">(Toca una fila o pieza para resaltarla)</span></div>`;
     partsListContent.innerHTML = html;
+    wirePartsTableHighlight();
+    partsListContent.querySelectorAll('.parts-band-select').forEach(sel => {
+      sel.addEventListener('click', (e) => e.stopPropagation());
+      sel.addEventListener('change', () => {
+        panelEdgeBands.set(sel.dataset.bandKey, sel.value);
+        updateEdgeBandSummary(extractGroupedPanels(buildPartsList()));
+        if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+      });
+    });
+    updateEdgeBandSummary(grouped);
   }
   if (partsUnitBtn) partsUnitBtn.textContent = `Unidad: ${partsUnit}`;
   partsListModal.classList.add('show');
+  applyPlanchaHighlight(null);
 }
 
 function runPlanchaOptimization() {
@@ -11090,46 +11171,143 @@ function runPlanchaOptimization() {
   if (!grouped.length) {
     planchaResultSummary.textContent = 'Agrega tablas o figuras a la escena primero.';
     planchaSvgContainer.innerHTML = '';
+    updateEdgeBandSummary([]);
     return;
   }
   if (!window.CuttingEngine) {
     planchaResultSummary.textContent = 'Motor EditorPlancha no cargado.';
     return;
   }
+  updateEdgeBandSummary(grouped);
+
   const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
-  const sheetDef = {
+  const mainSheetDef = {
     label: preset.label,
     material: preset.material,
     largo: parseFloat(planchaLargoInput && planchaLargoInput.value) || 183,
     ancho: parseFloat(planchaAnchoInput && planchaAnchoInput.value) || 250
   };
-  const opts = {
+  const edgeBandsByPanelId = {};
+  grouped.forEach(p => {
+    edgeBandsByPanelId[p.id] = panelEdgeBands.get(panelBandKey(p)) || 'none';
+  });
+  const baseOpts = {
     kerf: parseFloat(planchaKerfInput && planchaKerfInput.value) || 0,
-    considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked)
+    considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked),
+    unit: partsUnit,
+    edgeBandsByPanelId
   };
-  const project = buildEditorPlanchaJSON(grouped, sheetDef, opts);
-  const res = window.CuttingEngine.computeBestLayout(project.panels, project.sheets, project.options);
 
-  const usedPct = Math.round((res.globalStats.areaUsedPct || 0) * 1000) / 10;
-  const wastePct = Math.round((res.globalStats.areaWastePct || 0) * 1000) / 10;
-  const unplacedTxt = res.unplaced.length ? ` · <span style="color:#ff8a80;">${res.unplaced.length} sin caber</span>` : '';
+  const splitByThick = !(planchaGroupByThickCheck && !planchaGroupByThickCheck.checked);
+  const buckets = [];
+  if (splitByThick) {
+    const map = new Map();
+    grouped.forEach(p => {
+      const t = Math.round(p.espesorMm);
+      if (!map.has(t)) map.set(t, []);
+      map.get(t).push(p);
+    });
+    Array.from(map.keys()).sort((a, b) => b - a).forEach(t => {
+      buckets.push({ title: `Espesor ${t} mm`, sheetDef: getSheetForThickness(t, mainSheetDef), items: map.get(t) });
+    });
+  } else {
+    buckets.push({ title: '', sheetDef: mainSheetDef, items: grouped });
+  }
+
+  let totalSheets = 0;
+  let totalCuts = 0;
+  let totalUsedArea = 0;
+  let totalSheetArea = 0;
+  let totalUnplaced = 0;
+  const blocksHtml = [];
+
+  buckets.forEach(bucket => {
+    const project = buildEditorPlanchaJSON(bucket.items, bucket.sheetDef, baseOpts);
+    // Conserva el ID original del panel para que color, canto y resaltado coincidan 1:1 con la tabla
+    project.panels = bucket.items.map(p => ({ id: p.id, largo: p.largo, ancho: p.ancho, cantidad: p.cantidad, etiqueta: p.etiqueta, material: '', activo: true }));
+    const res = window.CuttingEngine.computeBestLayout(project.panels, project.sheets, project.options);
+
+    totalSheets += res.globalStats.sheetCount;
+    totalCuts += res.globalStats.totalCuts;
+    totalUsedArea += res.globalStats.areaTotalUsed;
+    totalSheetArea += res.globalStats.areaTotalSheets;
+    totalUnplaced += res.unplaced.length;
+
+    const bucketHead = splitByThick
+      ? `<div style="font-size:11px; font-weight:700; color:#8ef0ff; margin:2px 0 4px;">${bucket.title} · ${bucket.sheetDef.largo}×${bucket.sheetDef.ancho} cm (${res.globalStats.sheetCount} plancha${res.globalStats.sheetCount === 1 ? '' : 's'})</div>`
+      : '';
+    res.sheets.forEach((sh, i) => {
+      blocksHtml.push(`
+        <div style="background:#22262d; border:1px solid #353b45; border-radius:6px; padding:6px;">
+          ${i === 0 ? bucketHead : ''}
+          <div style="font-size:11px; color:#b8c0cc; margin-bottom:4px;">Plancha ${i + 1} — ${sh.placements.length} piezas (${Math.round(sh.stats.areaUsedPct * 100)}% aprovechado)</div>
+          ${renderCutSheetSVG(sh, { ...project.options, unit: partsUnit, edgeBandsByPanelId })}
+        </div>
+      `);
+    });
+  });
+
+  const usedPct = totalSheetArea > 0 ? Math.round((totalUsedArea / totalSheetArea) * 1000) / 10 : 0;
+  const wastePct = totalSheetArea > 0 ? Math.round((100 - usedPct) * 10) / 10 : 0;
+  const unplacedTxt = totalUnplaced ? ` · <span style="color:#ff8a80;">${totalUnplaced} sin caber</span>` : '';
   planchaResultSummary.innerHTML =
-    `Planchas necesarias: <strong style="color:#8ef0ff;">${res.globalStats.sheetCount}</strong> ` +
-    `(${sheetDef.largo}×${sheetDef.ancho} cm) · Uso: <strong>${usedPct}%</strong> · ` +
-    `Desperdicio: <strong>${wastePct}%</strong> · Cortes: <strong>${res.globalStats.totalCuts}</strong>${unplacedTxt}`;
+    `Planchas totales: <strong style="color:#8ef0ff;">${totalSheets}</strong> · Uso: <strong>${usedPct}%</strong> · ` +
+    `Desperdicio: <strong>${wastePct}%</strong> · Cortes: <strong>${totalCuts}</strong>${unplacedTxt}`;
 
-  planchaSvgContainer.innerHTML = res.sheets.map((sh, i) => `
-    <div style="background:#22262d; border:1px solid #353b45; border-radius:6px; padding:6px;">
-      <div style="font-size:11px; color:#b8c0cc; margin-bottom:4px;">Plancha ${i + 1} — ${sh.placements.length} piezas (${Math.round(sh.stats.areaUsedPct * 100)}% aprovechado)</div>
-      ${renderCutSheetSVG(sh, project.options)}
-    </div>
-  `).join('');
+  planchaSvgContainer.innerHTML = blocksHtml.join('');
+  wirePlanchaSvgHighlight();
+  applyPlanchaHighlight(null);
+}
+
+if (planchaGroupByThickCheck) {
+  planchaGroupByThickCheck.addEventListener('change', () => {
+    if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+  });
+}
+
+if (partsPrintBtn) {
+  partsPrintBtn.addEventListener('click', () => {
+    const grouped = extractGroupedPanels(buildPartsList());
+    if (!grouped.length) { showToast('No hay piezas para imprimir.', 'info'); return; }
+    if (!document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+    const u = partsUnit;
+    let totalBandM = 0;
+    const rowsHtml = grouped.map((p, i) => {
+      const mode = panelEdgeBands.get(panelBandKey(p)) || 'none';
+      const opt = EDGE_BAND_OPTIONS.find(o => o.id === mode) || EDGE_BAND_OPTIONS[0];
+      totalBandM += computeEdgeBandMeters(p, mode);
+      return `<tr><td>${i+1}</td><td>${p.etiqueta}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td><td>${opt.label}</td></tr>`;
+    }).join('');
+    const svgsHtml = planchaSvgContainer ? planchaSvgContainer.innerHTML : '';
+    const summaryTxt = planchaResultSummary ? planchaResultSummary.textContent : '';
+    const win = window.open('', '_blank', 'width=960,height=780');
+    if (!win) { showToast('Permite ventanas emergentes para imprimir/PDF.', 'info'); return; }
+    win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Despiece - ${currentProjectName}</title>
+      <style>
+        body { font-family: Arial, sans-serif; color: #111; margin: 20px; }
+        h1 { font-size: 20px; margin: 0 0 6px; }
+        .sub { font-size: 12px; color: #444; margin-bottom: 14px; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 12px; }
+        th, td { border: 1px solid #bbb; padding: 6px 8px; text-align: left; }
+        th { background: #f0f2f5; }
+        svg { max-width: 100% !important; max-height: none !important; background: #fff !important; margin-bottom: 12px; }
+        @media print { button { display: none; } body { margin: 8mm; } }
+      </style></head><body>
+      <h1>Despiece y Plano de Corte — ${currentProjectName}</h1>
+      <div class="sub">${summaryTxt}${totalBandM > 0 ? ` · Tapacanto: ${totalBandM.toFixed(2)} m (+10%: ${(totalBandM * 1.1).toFixed(2)} m)` : ''}</div>
+      <table><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Espesor</th><th>Tapacanto</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+      ${svgsHtml}
+      <script>window.onload = () => { setTimeout(() => window.print(), 250); };</script>
+      </body></html>`);
+    win.document.close();
+  });
 }
 
 if (partsUnitBtn) {
   partsUnitBtn.addEventListener('click', () => {
     partsUnit = partsUnit === 'cm' ? 'mm' : 'cm';
     showPartsList();
+    if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
   });
 }
 if (planchaCalcBtn) planchaCalcBtn.addEventListener('click', runPlanchaOptimization);
