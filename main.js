@@ -27,6 +27,14 @@ import {
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
 import { createRigController } from './vendor/RigMode.js';
+import {
+  BOARD_PRESETS,
+  SHEET_PRESETS,
+  fmtDim,
+  extractGroupedPanels,
+  buildEditorPlanchaJSON,
+  renderCutSheetSVG
+} from './vendor/FurnitureCutList.js';
 
 // --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
 // Los alert() del navegador bloquean TODO el hilo (incluida la animacion
@@ -903,7 +911,34 @@ function addSplinePreset(presetKey) {
   pushHistory();
 }
 
+function addBoardPreset(boardKey) {
+  const spec = BOARD_PRESETS[boardKey];
+  if (!spec) return;
+  ensureObjectModeForInsert();
+  const built = buildObject('cube', spec.color, { roughness: 0.62, metalness: 0.02, primParams: { segX: 1, segY: 1, segZ: 1 } });
+  // BoxGeometry(66, 66, 66) scaled to exact mm dimensions (w, h, d)
+  built.node.scale.set(spec.w / 66, spec.h / 66, spec.d / 66);
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, spec.h * 0.5, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: null, sculpted: false,
+    name: spec.label, collapsed: false,
+    primParams: { segX: 1, segY: 1, segZ: 1 },
+    texLib: 'madera', texTiles: 2, texBump: 0.18
+  });
+  const entry = sceneObjects.get(id);
+  syncEntryMaterialFX(entry, getFrontMaterial);
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
 function addPrimitive(kind) {
+  if (kind && kind.startsWith('board-')) { addBoardPreset(kind); return; }
   if (kind && kind.startsWith('spline-')) { addSplinePreset(kind); return; }
   ensureObjectModeForInsert();
   if (kind === 'text') { addTextPrimitive(); return; }
@@ -1913,9 +1948,10 @@ function updateTransformInputs() {
     const baseW = Math.max(0.1, bb.max.x - bb.min.x);
     const baseH = Math.max(0.1, bb.max.y - bb.min.y);
     const baseD = Math.max(0.1, bb.max.z - bb.min.z);
-    if (sizeX) sizeX.value = (baseW * Math.abs(entry.mesh.scale.x)).toFixed(1).replace(/\.0$/, '');
-    if (sizeY) sizeY.value = (baseH * Math.abs(entry.mesh.scale.y)).toFixed(1).replace(/\.0$/, '');
-    if (sizeZ) sizeZ.value = (baseD * Math.abs(entry.mesh.scale.z)).toFixed(1).replace(/\.0$/, '');
+    const uDiv = (typeof displayUnit !== 'undefined' && displayUnit === 'cm') ? 10 : 1;
+    if (sizeX) sizeX.value = ((baseW * Math.abs(entry.mesh.scale.x)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (sizeY) sizeY.value = ((baseH * Math.abs(entry.mesh.scale.y)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (sizeZ) sizeZ.value = ((baseD * Math.abs(entry.mesh.scale.z)) / uDiv).toFixed(1).replace(/\.0$/, '');
     if (dimRow) dimRow.style.display = 'flex';
   } else {
     if (dimRow) dimRow.style.display = 'none';
@@ -1960,7 +1996,8 @@ function updateTransformInputs() {
     if (selectedId == null) return;
     const entry = sceneObjects.get(selectedId);
     if (!entry || !entry.mesh.geometry) return;
-    const val = parseFloat(inp.value);
+    const rawVal = parseFloat(inp.value);
+    const val = (typeof displayUnit !== 'undefined' && displayUnit === 'cm') ? rawVal * 10 : rawVal;
     if (!isNaN(val) && val > 0) {
       if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
       const bb = entry.mesh.geometry.boundingBox;
@@ -10798,11 +10835,52 @@ wrap.addEventListener('pointerdown', (e) => {
 // =====================================================================
 // FEATURE 4: LISTA DE PIEZAS
 // =====================================================================
-const partsListModal    = document.getElementById('partsListModal');
-const partsListContent  = document.getElementById('partsListContent');
-const partsListBtn      = document.getElementById('partsListBtn');
-const partsListCopyBtn  = document.getElementById('partsListCopyBtn');
-const partsListCloseBtn = document.getElementById('partsListCloseBtn');
+const partsListModal      = document.getElementById('partsListModal');
+const partsListContent    = document.getElementById('partsListContent');
+const partsListBtn        = document.getElementById('partsListBtn');
+const partsListCopyBtn    = document.getElementById('partsListCopyBtn');
+const partsListCloseBtn   = document.getElementById('partsListCloseBtn');
+const partsUnitBtn        = document.getElementById('partsUnitBtn');
+const partsExportPlanchaBtn = document.getElementById('partsExportPlanchaBtn');
+const planchaPresetSelect = document.getElementById('planchaPresetSelect');
+const planchaLargoInput   = document.getElementById('planchaLargoInput');
+const planchaAnchoInput   = document.getElementById('planchaAnchoInput');
+const planchaKerfInput    = document.getElementById('planchaKerfInput');
+const planchaGrainCheck   = document.getElementById('planchaGrainCheck');
+const planchaCalcBtn      = document.getElementById('planchaCalcBtn');
+const planchaResultSummary = document.getElementById('planchaResultSummary');
+const planchaSvgContainer = document.getElementById('planchaSvgContainer');
+
+let displayUnit = 'mm';
+let partsUnit = 'cm';
+
+const dimUnitToggleBtn = document.getElementById('dimUnitToggleBtn');
+const dimUnitLabel = document.getElementById('dimUnitLabel');
+
+if (planchaPresetSelect) {
+  SHEET_PRESETS.forEach(s => {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = s.label;
+    planchaPresetSelect.appendChild(opt);
+  });
+  planchaPresetSelect.addEventListener('change', () => {
+    const found = SHEET_PRESETS.find(s => s.id === planchaPresetSelect.value);
+    if (found && found.id !== 'custom') {
+      if (planchaLargoInput) planchaLargoInput.value = found.largo;
+      if (planchaAnchoInput) planchaAnchoInput.value = found.ancho;
+    }
+  });
+}
+
+if (dimUnitToggleBtn) {
+  dimUnitToggleBtn.addEventListener('click', () => {
+    displayUnit = displayUnit === 'mm' ? 'cm' : 'mm';
+    if (dimUnitLabel) dimUnitLabel.textContent = displayUnit;
+    dimUnitToggleBtn.textContent = displayUnit === 'mm' ? 'mm → cm' : 'cm → mm';
+    updateTransformInputs();
+  });
+}
 
 function buildPartsList() {
   const rows = [];
@@ -10812,25 +10890,107 @@ function buildPartsList() {
     entry.mesh.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(entry.mesh);
     const sz  = box.getSize(new THREE.Vector3());
-    rows.push({ name: entry.name || KIND_LABEL[entry.kind] || entry.kind, w: Math.round(sz.x), h: Math.round(sz.y), d: Math.round(sz.z) });
+    rows.push({ name: entry.name || KIND_LABEL[entry.kind] || entry.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
   });
   return rows;
 }
 
 function showPartsList() {
   if (!partsListModal || !partsListContent) return;
-  const rows = buildPartsList();
-  if (!rows.length) {
-    partsListContent.innerHTML = '<p style="color:#5c6370;font-size:13px;">No hay piezas en la escena.</p>';
+  const grouped = extractGroupedPanels(buildPartsList());
+  if (!grouped.length) {
+    partsListContent.innerHTML = '<p style="color:#8a929e;font-size:13px;">No hay piezas en la escena.</p>';
   } else {
-    let html = '<table id="partsTable"><thead><tr><th>#</th><th>Nombre</th><th>Ancho mm</th><th>Alto mm</th><th>Prof. mm</th></tr></thead><tbody>';
-    rows.forEach((r, i) => {
-      html += `<tr><td>${i+1}</td><td>${r.name}</td><td class="parts-total">${r.w}</td><td class="parts-total">${r.h}</td><td class="parts-total">${r.d}</td></tr>`;
+    const u = partsUnit;
+    let totalPieces = 0;
+    let html = `<table id="partsTable"><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Esp. (mm)</th></tr></thead><tbody>`;
+    grouped.forEach((p, i) => {
+      totalPieces += p.cantidad;
+      html += `<tr><td>${i+1}</td><td>${p.etiqueta}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td></tr>`;
     });
-    html += '</tbody></table>';
+    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas.</div>`;
     partsListContent.innerHTML = html;
   }
+  if (partsUnitBtn) partsUnitBtn.textContent = `Unidad: ${partsUnit}`;
   partsListModal.classList.add('show');
+}
+
+function runPlanchaOptimization() {
+  if (!planchaResultSummary || !planchaSvgContainer) return;
+  const grouped = extractGroupedPanels(buildPartsList());
+  if (!grouped.length) {
+    planchaResultSummary.textContent = 'Agrega tablas o figuras a la escena primero.';
+    planchaSvgContainer.innerHTML = '';
+    return;
+  }
+  if (!window.CuttingEngine) {
+    planchaResultSummary.textContent = 'Motor EditorPlancha no cargado.';
+    return;
+  }
+  const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
+  const sheetDef = {
+    label: preset.label,
+    material: preset.material,
+    largo: parseFloat(planchaLargoInput && planchaLargoInput.value) || 183,
+    ancho: parseFloat(planchaAnchoInput && planchaAnchoInput.value) || 250
+  };
+  const opts = {
+    kerf: parseFloat(planchaKerfInput && planchaKerfInput.value) || 0,
+    considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked)
+  };
+  const project = buildEditorPlanchaJSON(grouped, sheetDef, opts);
+  const res = window.CuttingEngine.computeBestLayout(project.panels, project.sheets, project.options);
+
+  const usedPct = Math.round((res.globalStats.areaUsedPct || 0) * 1000) / 10;
+  const wastePct = Math.round((res.globalStats.areaWastePct || 0) * 1000) / 10;
+  const unplacedTxt = res.unplaced.length ? ` · <span style="color:#ff8a80;">${res.unplaced.length} sin caber</span>` : '';
+  planchaResultSummary.innerHTML =
+    `Planchas necesarias: <strong style="color:#8ef0ff;">${res.globalStats.sheetCount}</strong> ` +
+    `(${sheetDef.largo}×${sheetDef.ancho} cm) · Uso: <strong>${usedPct}%</strong> · ` +
+    `Desperdicio: <strong>${wastePct}%</strong> · Cortes: <strong>${res.globalStats.totalCuts}</strong>${unplacedTxt}`;
+
+  planchaSvgContainer.innerHTML = res.sheets.map((sh, i) => `
+    <div style="background:#22262d; border:1px solid #353b45; border-radius:6px; padding:6px;">
+      <div style="font-size:11px; color:#b8c0cc; margin-bottom:4px;">Plancha ${i + 1} — ${sh.placements.length} piezas (${Math.round(sh.stats.areaUsedPct * 100)}% aprovechado)</div>
+      ${renderCutSheetSVG(sh, project.options)}
+    </div>
+  `).join('');
+}
+
+if (partsUnitBtn) {
+  partsUnitBtn.addEventListener('click', () => {
+    partsUnit = partsUnit === 'cm' ? 'mm' : 'cm';
+    showPartsList();
+  });
+}
+if (planchaCalcBtn) planchaCalcBtn.addEventListener('click', runPlanchaOptimization);
+if (partsExportPlanchaBtn) {
+  partsExportPlanchaBtn.addEventListener('click', () => {
+    const grouped = extractGroupedPanels(buildPartsList());
+    if (!grouped.length) { showToast('No hay piezas para exportar.', 'info'); return; }
+    const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
+    const sheetDef = {
+      label: preset.label,
+      material: preset.material,
+      largo: parseFloat(planchaLargoInput && planchaLargoInput.value) || 183,
+      ancho: parseFloat(planchaAnchoInput && planchaAnchoInput.value) || 250
+    };
+    const opts = {
+      kerf: parseFloat(planchaKerfInput && planchaKerfInput.value) || 0,
+      considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked)
+    };
+    const json = JSON.stringify(buildEditorPlanchaJSON(grouped, sheetDef, opts), null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `editorplancha-mueble-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`JSON listo para importar en EditorPlancha (${grouped.length} medidas).`, 'success');
+  });
 }
 
 if (partsListBtn)      partsListBtn.addEventListener('click', showPartsList);
@@ -10838,8 +10998,11 @@ if (partsListCloseBtn) partsListCloseBtn.addEventListener('click', () => partsLi
 if (partsListModal)    partsListModal.addEventListener('click', e => { if (e.target === partsListModal) partsListModal.classList.remove('show'); });
 if (partsListCopyBtn) {
   partsListCopyBtn.addEventListener('click', () => {
-    const rows = buildPartsList();
-    const txt  = ['#\tNombre\tAncho\tAlto\tProf.', ...rows.map((r, i) => `${i+1}\t${r.name}\t${r.w}\t${r.h}\t${r.d}`)].join('\n');
+    const grouped = extractGroupedPanels(buildPartsList());
+    const u = partsUnit;
+    const txt = ['#\tPieza\tCant.\tLargo ('+u+')\tAncho ('+u+')\tEsp. (mm)',
+      ...grouped.map((p, i) => `${i+1}\t${p.etiqueta}\t${p.cantidad}\t${fmtDim(p.largoMm, u)}\t${fmtDim(p.anchoMm, u)}\t${Math.round(p.espesorMm)}`)
+    ].join('\n');
     navigator.clipboard.writeText(txt).then(() => {
       partsListCopyBtn.textContent = '✅ Copiado';
       setTimeout(() => { partsListCopyBtn.textContent = '📋 Copiar texto'; }, 2000);
