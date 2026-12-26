@@ -7778,12 +7778,12 @@ function getPointerRayContext(clientX, clientY) {
 
 // Anillos de puntos alrededor del cursor (en pixeles de pantalla) que se
 // prueban SOLO cuando el rayo exacto por el cursor no toca la malla -- ver
-// el comentario largo dentro de sculptRayLocalPoint.
+// el comentario largo dentro de sculptRayHit.
 const SCULPT_RAY_TOLERANCE_OFFSETS = [2, 4, 6, 8].flatMap(r => [
   [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [r, -r], [-r, r], [-r, -r]
 ]);
 
-function sculptRayLocalPoint(entry, clientX, clientY) {
+function sculptRayHit(entry, clientX, clientY, exact) {
   const { rect, cam } = getPointerRayContext(clientX, clientY);
   function rayAt(px, py) {
     pointer.x = ((px - rect.left) / rect.width) * 2 - 1;
@@ -7793,7 +7793,7 @@ function sculptRayLocalPoint(entry, clientX, clientY) {
     return hits.length ? hits[0] : null;
   }
   let hit = rayAt(clientX, clientY);
-  if (!hit) {
+  if (!hit && !exact) {
     // Partes esculpidas muy finas y alargadas (cuernos, orejas estiradas al
     // maximo) pueden quedar de solo unos pocos pixeles de ancho en
     // pantalla -- un unico rayo exacto por el pixel del cursor las puede
@@ -7811,7 +7811,7 @@ function sculptRayLocalPoint(entry, clientX, clientY) {
     }
   }
   if (!hit) return null;
-  return entry.mesh.worldToLocal(hit.point.clone());
+  return { point: entry.mesh.worldToLocal(hit.point.clone()), normal: hit.face.normal.clone() };
 }
 
 // Vecinos directos de cada vertice (a partir de los triangulos de la
@@ -9774,8 +9774,7 @@ wrap.addEventListener('pointerdown', (e) => {
   if (toolMode !== 'sculpt' || selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
   if (!entry || entry.kind === 'null') return; // un Nulo no tiene superficie para esculpir
-  const local = sculptRayLocalPoint(entry, e.clientX, e.clientY);
-  if (!local) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
+  if (!sculptRayHit(entry, e.clientX, e.clientY)) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
   sculptDragging = true;
   sculptStrokeNormal = null; // trazo nuevo -- se vuelve a fijar en el primer dab
   sculptLastDragPoint = null; // trazo nuevo -- el pincel Arrastrar recien tiene "de donde partir" en el 2do dab
@@ -9788,7 +9787,7 @@ window.addEventListener('pointermove', (e) => {
   pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY };
 });
 
-window.addEventListener('pointerup', () => {
+function endSculptStroke() {
   if (!sculptDragging) return;
   sculptDragging = false;
   sculptStrokeNormal = null;
@@ -9796,7 +9795,188 @@ window.addEventListener('pointerup', () => {
   pendingSculptPoint = null;
   orbit.enabled = true;
   pushHistory(); // guarda el estado esculpido para poder deshacerlo
+}
+window.addEventListener('pointerup', endSculptStroke);
+window.addEventListener('pointercancel', endSculptStroke); // la tablet puede cortar el toque sin avisar con pointerup
+
+// --- Brocha visible del Esculpir ---
+// Un circulo apoyado sobre la figura marca donde esta el lapiz y cuanto
+// abarca el Radio; el circulo chico de adentro es la Fuerza. Con Simetria X
+// aparece otro, mas suave, del lado espejado. El color dice que hace:
+// verde saca, azul hunde, blanco acomoda. Punteado = ahi no se esculpe
+// (fondo, u otra figura sin elegir). Muchas tablets no avisan donde esta el
+// lapiz hasta que toca: por eso, sin puntero, queda suave en el ultimo lugar.
+// Se dibuja en un SVG encima de la vista: no sale en las imagenes exportadas.
+const BRUSH_COLORS = { push: '#7dff6a', clay: '#7dff6a', inflate: '#7dff6a', pull: '#4db8ff' };
+const BRUSH_SEGMENTS = 56;
+const BRUSH_HOVER_MAX_TRIS = 20000; // en mallas mas pesadas, al pasar por encima no se prueba alrededor del puntero
+const BRUSH_REST_OPACITY = 0.6;
+const brushSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+brushSvg.id = 'brushCursor';
+const [brushMirrorMark, brushMark] = [0, 1].map(() => {
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const mark = { g };
+  ['halo', 'ring', 'force', 'dot'].forEach(name => {
+    mark[name] = document.createElementNS('http://www.w3.org/2000/svg', name === 'dot' ? 'circle' : 'path');
+    mark[name].setAttribute('class', name);
+    g.appendChild(mark[name]);
+  });
+  mark.dot.setAttribute('r', '3');
+  brushSvg.appendChild(g);
+  return mark;
 });
+wrap.appendChild(brushSvg);
+
+let brushHover = null;      // { clientX, clientY } mientras el puntero pasa por encima sin apretar
+let brushHoverMoved = false;
+let brushOnFigure = false;  // el puntero esta sobre la figura elegida
+let brushSpot = null;       // ultimo lugar tocado: { id, geo, point, normal }, en el espacio propio de la figura
+let brushShowUntil = 0;     // al mover Radio o Fuerza se ve fuerte un momento
+let brushHoverSelected = null;
+const brushHoverView = new THREE.Matrix4();
+
+wrap.addEventListener('pointermove', (e) => {
+  if (toolMode !== 'sculpt' || sculptDragging) return;
+  brushHover = e.buttons === 0 && e.target === renderer.domElement ? { clientX: e.clientX, clientY: e.clientY } : null;
+  brushHoverMoved = true;
+});
+wrap.addEventListener('pointerdown', () => { brushHover = null; });
+wrap.addEventListener('pointerleave', () => { brushHover = null; });
+[brushSizeInput, brushStrengthInput].forEach(input => {
+  if (input) input.addEventListener('input', () => { brushShowUntil = performance.now() + 1200; });
+});
+
+// La direccion de la superficie se promedia en la zona: con la de un solo
+// triangulo el circulo temblaria al pasar de una cara a la otra.
+function setBrushSpot(entry, hit) {
+  const geo = entry.mesh.geometry, P = geo.attributes.position, N = geo.attributes.normal;
+  const reach = (parseFloat(brushSizeInput.value) * 0.5) ** 2, n = hit.normal, sum = n.clone();
+  for (let i = 0; N && i < P.count; i++) {
+    const dx = P.getX(i) - hit.point.x, dy = P.getY(i) - hit.point.y, dz = P.getZ(i) - hit.point.z;
+    if (dx * dx + dy * dy + dz * dz > reach) continue;
+    const nx = N.getX(i), ny = N.getY(i), nz = N.getZ(i);
+    if (nx * n.x + ny * n.y + nz * n.z > 0.2) { sum.x += nx; sum.y += ny; sum.z += nz; }
+  }
+  brushSpot = { id: entry.id, geo, point: hit.point, normal: sum.normalize() };
+}
+
+function hoverBrush(entry, view) {
+  const { clientX, clientY } = brushHover;
+  const { rect, cam } = view;
+  pointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(pointer, cam);
+  const solids = Array.from(sceneObjects.values()).filter(o => o.visible && o.kind !== 'null' && !isAncestorHidden(o)).map(o => o.pickMesh);
+  const front = raycaster.intersectObjects(solids, false).find(h => h.object.userData.ownerId != null);
+  brushOnFigure = false;
+  if (!entry || (front && front.object.userData.ownerId !== entry.id)) return; // otra figura delante: tocar la elige
+  const geo = entry.mesh.geometry;
+  const tris = (geo.index ? geo.index.count : geo.attributes.position.count) / 3;
+  const hit = sculptRayHit(entry, clientX, clientY, tris > BRUSH_HOVER_MAX_TRIS);
+  if (hit) { setBrushSpot(entry, hit); brushOnFigure = true; }
+}
+
+// Sin un ultimo lugar (recien se entra a Esculpir, o se deshizo algo): el
+// centro de la figura tal como se ve.
+function restBrushSpot(entry, view) {
+  if (brushSpot && brushSpot.id === entry.id && brushSpot.geo === entry.mesh.geometry) return;
+  const c = entryWorldBox(entry).getCenter(new THREE.Vector3()).project(view.cam);
+  const hit = sculptRayHit(entry, view.rect.left + (c.x + 1) / 2 * view.rect.width, view.rect.top + (1 - c.y) / 2 * view.rect.height);
+  if (hit) setBrushSpot(entry, hit);
+}
+
+function drawBrushMark(mark, center, u, v, view, off) {
+  const toScreen = (p) => {
+    p.project(view.cam);
+    return p.z < 1 ? [(p.x + 1) / 2 * view.rect.width, (1 - p.y) / 2 * view.rect.height] : null;
+  };
+  const circle = (k) => {
+    let d = '';
+    for (let i = 0; i < BRUSH_SEGMENTS; i++) {
+      const a = i / BRUSH_SEGMENTS * Math.PI * 2;
+      const q = toScreen(center.clone().addScaledVector(u, Math.cos(a) * k).addScaledVector(v, Math.sin(a) * k));
+      if (!q) return '';
+      d += (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1);
+    }
+    return d + 'Z';
+  };
+  const c = toScreen(center.clone()), outer = circle(1);
+  mark.g.style.display = c && outer ? '' : 'none';
+  if (!c || !outer) return;
+  mark.g.classList.toggle('off', off);
+  mark.halo.setAttribute('d', outer);
+  mark.ring.setAttribute('d', outer);
+  mark.force.setAttribute('d', off ? '' : circle(parseFloat(brushStrengthInput.value) / 100));
+  mark.dot.setAttribute('cx', c[0].toFixed(1));
+  mark.dot.setAttribute('cy', c[1].toFixed(1));
+}
+
+function updateBrushCursor() {
+  const sculpting = toolMode === 'sculpt';
+  renderer.domElement.style.cursor = sculpting ? 'crosshair' : '';
+  if (!sculpting) { brushSvg.style.display = 'none'; brushHover = null; brushSpot = null; return; }
+  const chosen = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const entry = chosen && chosen.kind !== 'null' && chosen.mesh.geometry && chosen.visible && !isAncestorHidden(chosen) ? chosen : null;
+  const at = sculptDragging ? pendingSculptPoint : brushHover;
+  const view = at ? getPointerRayContext(at.clientX, at.clientY)
+    : fourViewMode ? { rect: quadrantRectDOM(activeQuadrant), cam: GRID_CAMS[activeQuadrant] }
+    : { rect: renderer.domElement.getBoundingClientRect(), cam: activeCamera };
+  view.cam.updateMatrixWorld();
+
+  if (at && !sculptDragging) {
+    const now = new THREE.Matrix4().multiplyMatrices(view.cam.projectionMatrix, view.cam.matrixWorldInverse);
+    if (brushHoverMoved || brushHoverSelected !== selectedId || !now.equals(brushHoverView)) hoverBrush(entry, view);
+    brushHoverMoved = false;
+    brushHoverSelected = selectedId;
+    brushHoverView.copy(now);
+  }
+  if (!at && entry) restBrushSpot(entry, view);
+
+  const size = parseFloat(brushSizeInput.value);
+  const onFigure = entry && brushSpot && brushSpot.id === entry.id && (!at || brushOnFigure);
+  if (!onFigure && !at) { brushSvg.style.display = 'none'; return; }
+
+  const base = wrap.getBoundingClientRect();
+  brushSvg.style.display = 'block';
+  brushSvg.style.left = (view.rect.left - base.left) + 'px';
+  brushSvg.style.top = (view.rect.top - base.top) + 'px';
+  brushSvg.style.width = view.rect.width + 'px';
+  brushSvg.style.height = view.rect.height + 'px';
+  brushSvg.style.opacity = at || performance.now() < brushShowUntil ? 1 : BRUSH_REST_OPACITY;
+  brushSvg.style.setProperty('--brush-color', onFigure ? (BRUSH_COLORS[brushType] || '#ffffff') : '#c8c8c8');
+
+  if (onFigure) {
+    // El radio se mide en el espacio propio de la figura, igual que en
+    // applySculptStroke: si esta estirada, el circulo se estira con ella.
+    entry.mesh.updateWorldMatrix(true, false);
+    const M = entry.mesh.matrixWorld;
+    const draw = (mark, point, normal) => {
+      const side = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+      const u = side.cross(normal).normalize(), v = normal.clone().cross(u);
+      const center = point.clone().applyMatrix4(M);
+      const axis = (d) => point.clone().addScaledVector(d, size).applyMatrix4(M).sub(center);
+      drawBrushMark(mark, center, axis(u), axis(v), view, false);
+    };
+    draw(brushMark, brushSpot.point, brushSpot.normal);
+    if (symmetryXInput && symmetryXInput.checked) {
+      const flip = new THREE.Vector3(-1, 1, 1);
+      draw(brushMirrorMark, brushSpot.point.clone().multiply(flip), brushSpot.normal.clone().multiply(flip));
+      brushMirrorMark.g.style.opacity = 0.55;
+    } else brushMirrorMark.g.style.display = 'none';
+    return;
+  }
+
+  // Fuera de la figura: circulo plano bajo el puntero, a la distancia de la
+  // figura elegida para que el tamano no salte al entrar en ella.
+  brushMirrorMark.g.style.display = 'none';
+  const depth = (entry ? entryWorldBox(entry).getCenter(new THREE.Vector3()) : orbit.target.clone()).project(view.cam).z;
+  const center = new THREE.Vector3(((at.clientX - view.rect.left) / view.rect.width) * 2 - 1, -((at.clientY - view.rect.top) / view.rect.height) * 2 + 1, Math.min(depth, 0.9999)).unproject(view.cam);
+  const s = entry ? entry.mesh.getWorldScale(new THREE.Vector3()) : new THREE.Vector3(1, 1, 1);
+  const r = size * (Math.abs(s.x) + Math.abs(s.y) + Math.abs(s.z)) / 3;
+  const u = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(r);
+  const v = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 1).setLength(r);
+  drawBrushMark(brushMark, center, u, v, view, true);
+}
+
 
 brushRow.querySelectorAll('[data-brush]').forEach(b => {
   b.addEventListener('click', () => {
@@ -11452,12 +11632,14 @@ function animate() {
   if (sculptDragging && pendingSculptPoint && selectedId != null) {
     const entry = sceneObjects.get(selectedId);
     if (entry && entry.kind !== 'null') {
-      const local = sculptRayLocalPoint(entry, pendingSculptPoint.clientX, pendingSculptPoint.clientY);
+      const hit = sculptRayHit(entry, pendingSculptPoint.clientX, pendingSculptPoint.clientY);
+      if (hit) setBrushSpot(entry, hit);
+      brushOnFigure = !!hit;
       // brushStrengthInput ahora es 1-100% en el HTML (mas suave al
       // arrastrar) -- se reescala /10 aca para que quede en el mismo rango
       // 1-10 que ya esperan las formulas de cada pincel en
       // applySculptStroke (ver updateBrushStrengthLabel mas abajo).
-      if (local) applySculptStroke(entry, local, brushType, parseFloat(brushSizeInput.value), parseFloat(brushStrengthInput.value) / 10);
+      if (hit) applySculptStroke(entry, hit.point, brushType, parseFloat(brushSizeInput.value), parseFloat(brushStrengthInput.value) / 10);
     }
   }
   if (hairDragging && pendingHairPoint) {
@@ -11525,6 +11707,7 @@ function animate() {
     updateAxisGizmo();
   }
   updateHUDPositions();
+  updateBrushCursor();
 }
 animate();
 
@@ -12355,7 +12538,7 @@ window.__dbg = {
   exportToFBX,
   exportSceneToFBXBinary,
   get multiSelectedIds() { return multiSelectedIds; },
-  sculptRayLocalPoint,
+  sculptRayHit,
   renderer,
   perspCam,
   scene,

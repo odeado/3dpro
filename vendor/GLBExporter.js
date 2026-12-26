@@ -84,6 +84,27 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     return accessors.length - 1;
   };
 
+  // A file with a skeleton is written 1 unit tall, feet on the floor and
+  // centred. The video editor's character window resizes a model after reading
+  // its skeleton, so any other size makes it vanish when a move is applied.
+  const fit = new THREE.Matrix4();
+  const fitPoint = (p) => new THREE.Vector3().fromArray(p).applyMatrix4(fit).toArray();
+  const exportable = (entry) => !!(entry && entry.visible && entry.kind !== 'null' && !isLightKind(entry.kind) && entry.kind !== 'spline' &&
+    entry.mesh && entry.mesh.isMesh && entry.mesh.geometry && entry.mesh.geometry.attributes.position);
+  const all = Array.from(sceneObjects.values()).filter(exportable);
+  if (all.some(e => getSkin(e))) {
+    const box = new THREE.Box3(), p = new THREE.Vector3();
+    all.forEach(entry => {
+      const skin = getSkin(entry);
+      entry.mesh.updateMatrixWorld(true);
+      const pos = (skin ? skin.geometry : entry.mesh.geometry).attributes.position;
+      const m = skin ? skin.matrix : entry.mesh.matrixWorld;
+      for (let i = 0; i < pos.count; i++) box.expandByPoint(p.fromBufferAttribute(pos, i).applyMatrix4(m));
+    });
+    const c = box.getCenter(new THREE.Vector3()), k = 1 / (box.max.y - box.min.y || 1);
+    fit.makeScale(k, k, k).multiply(new THREE.Matrix4().makeTranslation(-c.x, -box.min.y, -c.z));
+  }
+
   // One skin per skeleton: joint nodes in rest position (no rotation), so each
   // inverse bind matrix is just the opposite translation.
   const skinCache = new Map();
@@ -91,12 +112,13 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     if (skinCache.has(rig)) return skinCache.get(rig);
     const first = nodes.length;
     const inverse = new Float32Array(rig.bones.length * 16);
+    const joint = rig.bones.map(b => fitPoint(b.pos));
     rig.bones.forEach((b, i) => {
-      const up = b.parent >= 0 ? rig.bones[b.parent].pos : [0, 0, 0];
-      nodes.push({ name: b.name, translation: b.pos.map((v, k) => v - up[k]) });
+      const up = b.parent >= 0 ? joint[b.parent] : [0, 0, 0];
+      nodes.push({ name: b.name, translation: joint[i].map((v, k) => v - up[k]) });
       if (b.parent >= 0) (nodes[first + b.parent].children || (nodes[first + b.parent].children = [])).push(first + i);
       else roots.push(first + i);
-      inverse.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -b.pos[0], -b.pos[1], -b.pos[2], 1], i * 16);
+      inverse.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -joint[i][0], -joint[i][1], -joint[i][2], 1], i * 16);
     });
     const joints = rig.bones.map((_, i) => first + i);
     skins.push({ joints, skeleton: first, inverseBindMatrices: appendAccessor(inverse, 5126, 'MAT4') });
@@ -108,7 +130,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
         samplers.push({ input, output: appendAccessor(new Float32Array(values), 5126, type), interpolation: 'LINEAR' });
         channels.push({ sampler: samplers.length - 1, target: { node, path } });
       };
-      track(first, 'translation', clip.frames.flatMap(f => f.root), 'VEC3');
+      track(first, 'translation', clip.frames.flatMap(f => fitPoint(f.root)), 'VEC3');
       rig.bones.forEach((_, i) => track(first + i, 'rotation', clip.frames.flatMap(f => f.q[i]), 'VEC4'));
       animations.push({ name: clip.name, samplers, channels });
     });
@@ -227,7 +249,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     if (!posAttr || posAttr.count === 0) return;
 
     mesh.updateMatrixWorld(true);
-    const mw = skin ? skin.matrix : mesh.matrixWorld;
+    const mw = fit.clone().multiply(skin ? skin.matrix : mesh.matrixWorld);
     normalMat.getNormalMatrix(mw);
 
     // Positions (world space)

@@ -1,7 +1,7 @@
 // Service worker: red primero con revalidación para HTML/JS (evita que quede
 // mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
 // y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
-const CACHE_NAME = 'editor3d-v74';
+const CACHE_NAME = 'editor3d-v75';
 const ASSETS = [
   './', './index.html', './main.js', './main.js?v=71',
   './vendor/three.module.js', './vendor/three.core.js',
