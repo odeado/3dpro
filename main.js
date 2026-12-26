@@ -28,6 +28,7 @@ import {
 } from './vendor/EditMode.js';
 import { createRigController } from './vendor/RigMode.js';
 import {
+  esc, baseName,
   BOARD_PRESETS,
   SHEET_PRESETS,
   EDGE_BAND_OPTIONS,
@@ -74,13 +75,7 @@ const groupSelectedBtn = document.getElementById('groupSelectedBtn');
 const clearMultiSelectBtn = document.getElementById('clearMultiSelectBtn');
 if (groupSelectedBtn) {
   groupSelectedBtn.addEventListener('click', () => {
-    const ids = Array.from(multiSelectedIds);
-    const groupId = createGroupFromIds(ids);
-    multiSelectedIds.clear();
-    if (groupId == null) { renderLayerList(); return; }
-    renderLayerList();
-    selectObject(groupId);
-    pushHistory();
+    groupSelection();
   });
 }
 if (clearMultiSelectBtn) {
@@ -197,6 +192,12 @@ document.querySelectorAll('.dropdown-content button').forEach(itemBtn => {
     closeAllDropdowns();
     if (typeof itemBtn.blur === 'function') itemBtn.blur();
   });
+});
+
+[['menuGroupBtn', () => groupSelection()], ['menuUngroupBtn', () => ungroupSelection()],
+ ['menuDuplicateBtn', () => duplicateSelection()], ['menuDeleteBtn', () => deleteSelection()]].forEach(([id, fn]) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener('click', fn);
 });
 
 window.addEventListener('pointerdown', (e) => {
@@ -1628,44 +1629,299 @@ function disposeEntry(entry) {
   });
 }
 
-function removeObject(id) {
-  const entry = sceneObjects.get(id);
-  if (!entry) return;
-  if (toolMode === 'edit' && editEntryId === id) {
-    setMode(lastObjectTransformMode || 'translate');
+// =====================================================================
+// CAPAS: la regla es una sola -- lo que esta adentro obedece a lo que esta
+// arriba. Un Clonador o una Simetria son un "generador": tienen adentro la
+// pieza original, y sus copias las maneja el generador (no se listan ni se
+// eligen sueltas; siguen contando en el visor, el despiece y al exportar).
+// =====================================================================
+function isGenerator(entry) {
+  return !!entry && (entry.clonerMode != null || entry.symmetrySourceId != null);
+}
+
+function generatorSourceId(gen) {
+  return gen.clonerMode != null ? gen.clonerSourceId : gen.symmetrySourceId;
+}
+
+// Si la figura es (o esta adentro de) una copia automatica, devuelve el id
+// del generador mas de afuera que la maneja; si no, null.
+function generatorOfCopy(id) {
+  let cur = sceneObjects.get(id), found = null, guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.clonerMode != null ? !!(p.clonerChildIds && p.clonerChildIds.includes(cur.id))
+                             : (p.symmetrySourceId != null && cur.isMirrorOf === p.symmetrySourceId)) found = p.id;
+    cur = p;
   }
-  if (rigEntryId === id) {
+  return found;
+}
+
+function isLocked(entry) {
+  for (let cur = entry, guard = 0; cur && guard++ < 50; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+    if (cur.locked) return true;
+  }
+  return false;
+}
+
+function parentNodeOf(parentId) {
+  const p = parentId != null ? sceneObjects.get(parentId) : null;
+  return p ? p.mesh : scene;
+}
+
+// Primer contenedor hacia arriba que no sea un generador (null = la raiz).
+function plainParentId(entry) {
+  let pid = entry.parentId;
+  while (pid != null && isGenerator(sceneObjects.get(pid))) pid = sceneObjects.get(pid).parentId;
+  return pid != null ? pid : null;
+}
+
+// Cambia de contenedor sin mover la figura de su lugar en el mundo.
+function reparentEntry(entry, parentId) {
+  const node = parentNodeOf(parentId);
+  node.updateWorldMatrix(true, false);
+  node.attach(entry.mesh);
+  entry.parentId = parentId != null ? parentId : null;
+}
+
+function reorderEntry(id, referenceId, insertBefore) {
+  const ids = Array.from(sceneObjects.keys()).filter(k => k !== id);
+  const refIdx = referenceId != null ? ids.indexOf(referenceId) : -1;
+  ids.splice(refIdx === -1 ? ids.length : (insertBefore ? refIdx : refIdx + 1), 0, id);
+  const rebuilt = ids.map(k => [k, sceneObjects.get(k)]);
+  sceneObjects.clear();
+  rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
+}
+
+// Caja en el mundo de una figura con todo lo que tiene adentro, sin contar
+// los ejes ni la esfera invisible de los Nulos.
+function entryWorldBox(entry) {
+  const box = new THREE.Box3(), tmp = new THREE.Box3();
+  entry.mesh.updateWorldMatrix(true, true);
+  getSubtreeIds(entry.id).forEach(id => {
+    const e = sceneObjects.get(id);
+    if (!e.mesh.geometry || (id !== entry.id && !e.visible)) return;
+    if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
+    box.union(tmp.copy(e.mesh.geometry.boundingBox).applyMatrix4(e.mesh.matrixWorld));
+  });
+  return box;
+}
+
+function moveEntryWorld(entry, x, y, z) {
+  const parent = entry.mesh.parent;
+  parent.updateWorldMatrix(true, false);
+  const inv = new THREE.Matrix3().setFromMatrix4(parent.matrixWorld).invert();
+  entry.mesh.position.add(new THREE.Vector3(x, y, z).applyMatrix3(inv));
+}
+
+// --- Seleccion unica: una figura activa (selectedId) y, si hay varias, el
+// conjunto completo en multiSelectedIds (que siempre incluye a la activa).
+function selectionIds() {
+  if (multiSelectedIds.size) return Array.from(multiSelectedIds).filter(id => sceneObjects.has(id));
+  return selectedId != null ? [selectedId] : [];
+}
+
+function dropNested(ids) {
+  return ids.filter(id => !ids.some(o => o !== id && isDescendantOf(id, o)));
+}
+
+// Para agrupar o borrar, la pieza original de un generador y el generador
+// son una sola cosa: se toma el generador entero.
+function wholeUnits(ids) {
+  const out = new Set();
+  ids.forEach(id => {
+    const g = generatorOfCopy(id);
+    let cur = sceneObjects.get(g != null ? g : id);
+    while (cur && cur.parentId != null && isGenerator(sceneObjects.get(cur.parentId))) cur = sceneObjects.get(cur.parentId);
+    if (cur) out.add(cur.id);
+  });
+  return dropNested(Array.from(out));
+}
+
+function toggleInSelection(id) {
+  if (multiSelectedIds.size === 0 && selectedId != null) multiSelectedIds.add(selectedId);
+  if (multiSelectedIds.has(id)) {
+    multiSelectedIds.delete(id);
+    const rest = Array.from(multiSelectedIds);
+    selectObject(id === selectedId ? (rest.length ? rest[rest.length - 1] : null) : selectedId);
+  } else {
+    multiSelectedIds.add(id);
+    selectObject(id);
+  }
+  renderLayerList();
+}
+
+function selectMany(ids) {
+  multiSelectedIds.clear();
+  if (ids.length > 1) ids.forEach(id => multiSelectedIds.add(id));
+  selectObject(ids.length ? ids[ids.length - 1] : null);
+  renderLayerList();
+}
+
+// Saca de la escena una figura con todo lo que tiene adentro (sin historial).
+function removeSubtree(rootId) {
+  const ids = getSubtreeIds(rootId);
+  const gone = new Set(ids);
+  if (toolMode === 'edit' && gone.has(editEntryId)) setMode(lastObjectTransformMode || 'translate');
+  if (gone.has(rigEntryId)) {
     if (activeRig) { activeRig.dispose(null); activeRig = null; }
     rigEntryId = null;
     selectedRigJointId = null;
     if (toolMode === 'rig') setMode(lastObjectTransformMode || 'translate');
   }
-  sceneObjects.forEach(child => {
-    if (child.parentId === id) {
-      scene.attach(child.mesh); // conserva su posicion/rotacion/escala en el mundo
-      child.parentId = null;
-    }
-  });
-  // Si esta figura era el objetivo de algun Texto 3D "adaptado a curva",
-  // ese texto no puede seguir apuntando a algo que ya no existe -- se
-  // despega y vuelve a texto recto en el lugar donde haya quedado.
+  // Un Texto 3D "adaptado" a una curva que se borra vuelve a ser texto recto.
   sceneObjects.forEach(e => {
-    if (e.kind === 'text' && e.textSplineTargetId === id) {
+    if (e.kind === 'text' && gone.has(e.textSplineTargetId) && !gone.has(e.id)) {
       e.textSplineTargetId = null;
       rebuildTextGeometry(e);
     }
   });
-  // Igual que en updateClonerLive(): si esta figura esta adentro de un
-  // grupo/Nulo/clonador, su padre real no es "scene" -- "scene.remove()"
-  // no la encuentra ahi y no hace nada, dejandola visible para siempre
-  // aunque ya se haya borrado del panel. "removeFromParent()" la saca de
-  // donde este colgada de verdad.
-  entry.mesh.removeFromParent();
-  disposeEntry(entry);
-  sceneObjects.delete(id);
-  if (selectedId === id) selectObject(null);
+  if (gone.has(selectedId)) selectObject(null);
+  const root = sceneObjects.get(rootId);
+  root.mesh.removeFromParent();
+  disposeEntry(root); // recorre tambien los hijos
+  ids.forEach(id => { sceneObjects.delete(id); multiSelectedIds.delete(id); });
+}
+
+function deleteEntries(ids) {
+  const units = wholeUnits(ids);
+  const free = units.filter(id => !isLocked(sceneObjects.get(id)));
+  if (free.length < units.length) showToast('Hay piezas bloqueadas: desbloquealas con el candado para borrarlas.', 'info');
+  if (!free.length) return;
+  free.forEach(removeSubtree);
   renderLayerList();
   pushHistory();
+}
+
+function deleteSelection() { deleteEntries(selectionIds()); }
+function removeObject(id) { if (sceneObjects.has(id)) deleteEntries([id]); }
+
+// Copia una figura entera dejandola en el mismo lugar y en el mismo grupo.
+// La copia de una pieza que esta dentro de un Clonador/Simetria sale al lado
+// del generador, porque ahi adentro solo va la original.
+function cloneInPlace(id) {
+  const src = sceneObjects.get(id);
+  const newId = deepCloneSubtree(id);
+  const clone = sceneObjects.get(newId);
+  clone.locked = false;
+  parentNodeOf(src.parentId).add(clone.mesh);
+  clone.parentId = src.parentId;
+  const target = plainParentId(src);
+  if (target !== src.parentId) reparentEntry(clone, target);
+  clone.name = src.name && !/^(🔁|🪞)/.test(src.name) ? baseName(src.name) + ' (copia)' : src.name;
+  reorderEntry(newId, id, false);
+  return newId;
+}
+
+function duplicateSelection() {
+  const ids = dropNested(selectionIds());
+  if (!ids.length) return;
+  const copies = ids.map(id => {
+    const nid = cloneInPlace(id);
+    moveEntryWorld(sceneObjects.get(nid), 24, 0, 24);
+    return nid;
+  });
+  selectMany(copies);
+  pushHistory();
+}
+
+function groupSelection() {
+  const gid = createGroupFromIds(selectionIds());
+  if (gid == null) return;
+  multiSelectedIds.clear();
+  selectObject(gid);
+  pushHistory();
+  startInlineRename(gid);
+}
+
+// Grupo: lo desarma y deja lo de adentro un nivel mas arriba. Pieza suelta
+// dentro de un grupo: sale un nivel.
+function ungroupSelection() {
+  const freed = [];
+  dropNested(selectionIds()).forEach(id => {
+    const entry = sceneObjects.get(id);
+    if (isGenerator(entry) || isGenerator(sceneObjects.get(entry.parentId))) {
+      showToast('Es un Clonador o Simetría: usá "Convertir en piezas" o "Quitar" en su menú.', 'info');
+      return;
+    }
+    if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return; }
+    if (entry.kind === 'null') {
+      const kids = Array.from(sceneObjects.values()).filter(e => e.parentId === id);
+      if (!kids.length) return;
+      kids.forEach(k => { reparentEntry(k, entry.parentId); freed.push(k.id); });
+      removeSubtree(id);
+    } else if (entry.parentId != null) {
+      const g = sceneObjects.get(entry.parentId);
+      reparentEntry(entry, g.parentId);
+      reorderEntry(id, g.id, false);
+      freed.push(id);
+    }
+  });
+  if (!freed.length) return;
+  selectMany(freed);
+  pushHistory();
+}
+
+// "Convertir en piezas": las copias pasan a ser figuras normales en un grupo.
+function convertGeneratorToPieces(gen) {
+  const src = sceneObjects.get(generatorSourceId(gen));
+  sceneObjects.forEach(e => {
+    if (e.parentId !== gen.id) return;
+    e.isMirrorOf = null;
+    e.clonerCloneIndex = null;
+    e.clonerCloneTotal = null;
+    if (e.name) e.name = baseName(e.name);
+  });
+  if (!gen.name || /^(🔁|🪞)/.test(gen.name)) gen.name = src ? 'Grupo ' + baseName(getOutlinerDisplayName(src)) : null;
+  gen.clonerMode = null;
+  gen.clonerChildIds = null;
+  gen.clonerSourceId = null;
+  gen.symmetrySourceId = null;
+  selectObject(gen.id);
+  renderLayerList();
+  pushHistory();
+}
+
+// "Quitar": se va el generador con sus copias y queda solo la original.
+function dissolveGenerator(gen) {
+  const src = sceneObjects.get(generatorSourceId(gen));
+  if (!src) return;
+  if (gen.clonerMode != null && gen.clonerOriginLocal && gen.clonerOriginQuat) {
+    src.mesh.position.set(gen.clonerOriginLocal.x, gen.clonerOriginLocal.y, gen.clonerOriginLocal.z);
+    src.mesh.quaternion.fromArray(gen.clonerOriginQuat);
+  }
+  gen.mesh.updateWorldMatrix(true, true);
+  reparentEntry(src, gen.parentId);
+  reorderEntry(src.id, gen.id, true);
+  removeSubtree(gen.id);
+  selectObject(src.id);
+  renderLayerList();
+  pushHistory();
+}
+
+// Huella de la pieza original (con todo lo de adentro, menos su propia
+// posicion/giro/escala, que ya se siguen en vivo cuadro a cuadro).
+function sourceSignature(srcId) {
+  if (!sceneObjects.has(srcId)) return null;
+  return JSON.stringify(getSubtreeIds(srcId).filter(id => id === srcId || generatorOfCopy(id) == null).map(id => {
+    const s = snapshotEntry(sceneObjects.get(id));
+    delete s.collapsed; delete s.locked; delete s.clonerChildIds;
+    if (id === srcId) ['px', 'py', 'pz', 'rx', 'ry', 'rz', 'sx', 'sy', 'sz', 'parentId'].forEach(k => delete s[k]);
+    return s;
+  }));
+}
+
+function refreshGenerators() {
+  const depth = e => { let d = 0; for (let p = e; p && p.parentId != null && d < 50; d++) p = sceneObjects.get(p.parentId); return d; };
+  Array.from(sceneObjects.values())
+    .filter(e => isGenerator(e) && generatorOfCopy(e.id) == null)
+    .sort((a, b) => depth(b) - depth(a))
+    .forEach(gen => {
+      if (gen.clonerMode != null) syncClonerChildrenLive(gen);
+      if (sourceSignature(generatorSourceId(gen)) === gen._sig) return;
+      if (gen.clonerMode != null) updateClonerLive(gen);
+      else rebuildMirror(gen);
+    });
 }
 
 function copySculptIfAny(srcEntry, destNode) {
@@ -1683,48 +1939,33 @@ function copySculptIfAny(srcEntry, destNode) {
   return true;
 }
 
-function cloneObject(id) {
-  const src = sceneObjects.get(id);
+// Vuelve a armar el espejo de una Simetria a partir de la pieza original.
+// Los dos cuelgan del Nulo de la Simetria, asi que se espeja en sus ejes.
+function rebuildMirror(sym) {
+  const src = sceneObjects.get(sym.symmetrySourceId);
   if (!src) return;
-  // Reporte de Andres: duplicar un Grupo (Nulo) antes solo clonaba la
-  // "cascara" vacia, sin lo que tenia adentro ni si ese Nulo era a su vez
-  // un Clonador/Simetria (ver "Pendiente" y deepCloneSubtree() mas arriba,
-  // en el archivo, junto a snapshotEntry/buildEntryFromSnapshot). Ahora
-  // clona TODO -- para una figura suelta sin hijos, el resultado es
-  // identico a como funcionaba antes.
-  const newId = deepCloneSubtree(id);
-  const clone = sceneObjects.get(newId);
-  clone.mesh.position.add(new THREE.Vector3(24, 0, 24));
-  clone.name = src.name ? (src.name + ' (copia)') : clone.name;
-  renderLayerList();
-  selectObject(newId);
-  pushHistory();
+  Array.from(sceneObjects.values())
+    .filter(e => e.parentId === sym.id && e.isMirrorOf === src.id)
+    .forEach(e => removeSubtree(e.id));
+  const mirrorId = deepCloneSubtree(src.id);
+  const mirror = sceneObjects.get(mirrorId);
+  sym.mesh.add(mirror.mesh);
+  mirror.parentId = sym.id;
+  mirror.isMirrorOf = src.id;
+  mirror.locked = false;
+  mirror.name = `${baseName(getOutlinerDisplayName(src))} (Espejo ${(sym.symAxis || 'x').toUpperCase()})`;
+  mirrorEntrySubtreeInPlace(mirrorId, symAxisIndex(sym.symAxis));
+  syncMirrorTransform(mirror);
+  sym._sig = sourceSignature(src.id);
 }
 
 function cloneObjectSymmetry(id) {
-  const src = sceneObjects.get(id);
+  const unit = wholeUnits([id])[0];
+  const src = sceneObjects.get(unit);
   if (!src) return;
-  const srcLabel = src.name || KIND_LABEL[src.kind] || src.kind;
+  if (unit !== id) showToast('La pieza ya está en un Clonador o Simetría: se aplica al conjunto.', 'info');
 
-  // Reporte de Andres: la Simetria antes se negaba directamente a hacer
-  // nada sobre un Grupo (Nulo) -- ni hablar de un grupo que ya tuviera
-  // adentro un Clonador u otra Simetria. Ahora clona el Grupo ENTERO (con
-  // deepCloneSubtree, ver mas arriba en el archivo) y espeja en X cada
-  // nodo de esa copia (mirrorEntrySubtreeInPlace) -- para una figura suelta
-  // sin hijos, el resultado es identico a como funcionaba antes (mismo
-  // truco de espejar geometria + posicion + rotacion, solo que ahora
-  // factorizado en una funcion aparte para poder aplicarlo nodo por nodo).
-  const mirrorRootId = deepCloneSubtree(id);
-  mirrorEntrySubtreeInPlace(mirrorRootId);
-  const mirrorRoot = sceneObjects.get(mirrorRootId);
-  mirrorRoot.name = srcLabel + ' (Espejo X)';
-  mirrorRoot.isMirrorOf = id;
-  if (mirrorRoot.mesh.material && src.mesh.material) {
-    mirrorRoot.mesh.material.side = THREE.FrontSide;
-  }
-
-  // Crear el Nulo contenedor (Simetría), centrado entre el original y donde
-  // quedo el espejo (en X=0, ver mirrorEntrySubtreeInPlace de arriba).
+  // El Nulo va en X=0 del mundo (el plano del espejo), en el mismo grupo.
   const nullBuilt = buildObject('null', undefined, {});
   const worldPos = new THREE.Vector3();
   src.mesh.getWorldPosition(worldPos);
@@ -1732,24 +1973,19 @@ function cloneObjectSymmetry(id) {
   scene.add(nullBuilt.node);
   const nullId = objIdCounter++;
   nullBuilt.pickMesh.userData.ownerId = nullId;
-  sceneObjects.set(nullId, {
+  const sym = {
     id: nullId, kind: 'null', mesh: nullBuilt.node, pickMesh: nullBuilt.pickMesh,
-    visible: true, parentId: null, sculpted: false,
-    name: `🪞 Simetría (${srcLabel})`, collapsed: false,
-    symmetrySourceId: id   // marca especial para saber cual es el original
-  });
+    visible: true, parentId: null, sculpted: false, name: null, collapsed: false,
+    symmetrySourceId: unit, symAxis: 'x' // symmetrySourceId dice cual es la original
+  };
+  sceneObjects.set(nullId, sym);
+  reparentEntry(sym, src.parentId);
+  reorderEntry(nullId, unit, true);
+  reparentEntry(src, nullId);
+  rebuildMirror(sym);
 
-  // Meter el espejo y el original dentro del Nulo (`.attach()` conserva la
-  // posicion mundo de cada uno -- como el espejo ya quedo, entero, en su
-  // posicion mundo correctamente espejada antes de este paso, no hace
-  // falta ningun recalculo aparte para ubicarlo del lado opuesto).
-  nullBuilt.node.attach(mirrorRoot.mesh);
-  mirrorRoot.parentId = nullId;
-  nullBuilt.node.attach(src.mesh);
-  src.parentId = nullId;
-
-  renderLayerList();
   selectObject(nullId);
+  renderLayerList();
   pushHistory();
 }
 
@@ -1766,32 +2002,9 @@ function isDescendantOf(candidateId, ancestorId) {
 }
 
 function groupInto(childId, parentId) {
-  const child = sceneObjects.get(childId);
-  const parent = sceneObjects.get(parentId);
-  if (!child || !parent || childId === parentId) return;
-  if (isDescendantOf(parentId, childId)) return; // no meter un grupo dentro de si mismo
-  parent.mesh.attach(child.mesh); // conserva su posicion/rotacion/escala en el mundo
-  child.parentId = parentId;
+  if (!moveEntryTo(childId, parentId, null, false)) return;
   renderLayerList();
   pushHistory();
-}
-
-function ungroup(id) {
-  const entry = sceneObjects.get(id);
-  if (!entry || entry.parentId == null) return;
-  scene.attach(entry.mesh); // conserva su posicion/rotacion/escala en el mundo
-  entry.parentId = null;
-  renderLayerList();
-  pushHistory();
-}
-
-function depthOf(entry) {
-  let d = 0, cur = entry, guard = 0;
-  while (cur && cur.parentId != null && guard++ < 50) {
-    d++;
-    cur = sceneObjects.get(cur.parentId);
-  }
-  return d;
 }
 
 // Arma la lista de "raices" (sin padre) y, para cada Nulo, sus hijos
@@ -1803,6 +2016,7 @@ function buildTree() {
   const rootIds = [];
   const childrenOf = new Map();
   sceneObjects.forEach(e => {
+    if (generatorOfCopy(e.id) != null) return; // las copias las maneja su generador
     if (e.parentId != null && sceneObjects.has(e.parentId)) {
       if (!childrenOf.has(e.parentId)) childrenOf.set(e.parentId, []);
       childrenOf.get(e.parentId).push(e.id);
@@ -1824,7 +2038,7 @@ function moveObject(id, direction) {
   if (!entry) return;
   const parentKey = entry.parentId != null ? entry.parentId : null;
   const siblingIds = Array.from(sceneObjects.values())
-    .filter(e => (e.parentId != null ? e.parentId : null) === parentKey)
+    .filter(e => (e.parentId != null ? e.parentId : null) === parentKey && generatorOfCopy(e.id) == null)
     .map(e => e.id);
   const idx = siblingIds.indexOf(id);
   const swapWith = siblingIds[idx + direction];
@@ -1835,16 +2049,6 @@ function moveObject(id, direction) {
   const rebuilt = ids.map(k => [k, sceneObjects.get(k)]);
   sceneObjects.clear();
   rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
-  renderLayerList();
-  pushHistory();
-}
-
-function renameObject(id) {
-  const entry = sceneObjects.get(id);
-  if (!entry) return;
-  const nombre = window.prompt('Nombre para esta figura:', entry.name || '');
-  if (nombre === null) return; // cancelado
-  entry.name = nombre.trim() ? nombre.trim() : null;
   renderLayerList();
   pushHistory();
 }
@@ -1865,7 +2069,7 @@ function toggleVisible(id) {
   if (!entry) return;
   entry.visible = !entry.visible;
   entry.mesh.visible = entry.visible;
-  if (!entry.visible && selectedId === id) selectObject(null);
+  if (!entry.visible && selectedId != null && (selectedId === id || isDescendantOf(selectedId, id))) selectObject(null);
   renderLayerList();
   pushHistory();
 }
@@ -1937,6 +2141,9 @@ function updateTransformInputs() {
   const entry = sceneObjects.get(selectedId);
   if (!entry || !entry.mesh) return;
 
+  const locked = isLocked(entry);
+  [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].forEach(inp => { if (inp) inp.disabled = locked; });
+
   if (document.activeElement && [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].includes(document.activeElement)) {
     return;
   }
@@ -1963,7 +2170,7 @@ function updateTransformInputs() {
     if (sizeZ) sizeZ.value = ((baseD * Math.abs(entry.mesh.scale.z)) / uDiv).toFixed(1).replace(/\.0$/, '');
     if (floorGapInput) {
       entry.mesh.updateMatrixWorld(true);
-      const bWorld = new THREE.Box3().setFromObject(entry.mesh);
+      const bWorld = entryWorldBox(entry);
       floorGapInput.value = (bWorld.min.y / uDiv).toFixed(1).replace(/\.0$/, '');
     }
     if (dimRow) dimRow.style.display = 'flex';
@@ -2021,18 +2228,18 @@ function updateTransformInputs() {
         Math.max(0.1, bb.max.z - bb.min.z)
       ];
       
-      const oldScale = entry.mesh.scale[axes[idx]];
-      const oldSize = baseSizes[idx] * Math.abs(oldScale);
-      const newScale = val / baseSizes[idx];
-      const delta = (val - oldSize);
+      const ax = axes[idx];
+      const oldScale = entry.mesh.scale[ax];
+      const newScale = (val / baseSizes[idx]) * (oldScale < 0 ? -1 : 1);
 
-      // Crece manteniendo fija la base
-      entry.mesh.position[axes[idx]] += delta / 2;
-      entry.mesh.scale[axes[idx]] = newScale;
+      // Crece manteniendo fija la cara de abajo/izquierda/atras, este donde
+      // este el pivote y aunque la pieza este girada.
+      const dirV = new THREE.Vector3();
+      dirV[ax] = 1;
+      dirV.applyQuaternion(entry.mesh.quaternion);
+      entry.mesh.position.addScaledVector(dirV, bb.min[ax] * (oldScale - newScale));
+      entry.mesh.scale[ax] = newScale;
 
-      if (snapEnabled) {
-        applyLiveFurnitureSnap(selectedId);
-      }
       updateTransformInputs();
       updateHandles(selectedId);
       refreshSplinePointHandles();
@@ -2321,7 +2528,7 @@ function applyLoftFromEntries(splineEntries) {
 function syncTransformGizmo(entry) {
   // En modo Curva, Edicion de caras, Huesos, Esculpir o Pelo el gizmo clasico
   // del objeto entero no debe superponerse con los controles propios del modo.
-  if (entry &&
+  if (entry && !isLocked(entry) &&
       toolMode !== 'sculpt' &&
       toolMode !== 'hair' &&
       toolMode !== 'scale' &&
@@ -2335,6 +2542,9 @@ function syncTransformGizmo(entry) {
 }
 
 function selectObject(id) {
+  const gen = id != null ? generatorOfCopy(id) : null;
+  if (gen != null) id = gen; // una copia no se edita suelta: se elige su Clonador/Simetria
+  if (id == null || !multiSelectedIds.has(id)) multiSelectedIds.clear();
   selectedId = id;
   const entry = id != null ? sceneObjects.get(id) : null;
   if (entry) {
@@ -2766,16 +2976,30 @@ function selectObject(id) {
 
 function focusCameraOnSelection() {
   if (selectedId == null) return;
-  const entry = sceneObjects.get(selectedId);
-  if (!entry) return;
-  const targetPos = new THREE.Vector3();
-  entry.mesh.getWorldPosition(targetPos);
-  orbit.target.copy(targetPos);
-  
+  const box = new THREE.Box3();
+  selectionIds().forEach(id => {
+    const e = sceneObjects.get(id);
+    const b = entryWorldBox(e);
+    if (b.isEmpty()) b.expandByPoint(e.mesh.getWorldPosition(new THREE.Vector3()));
+    box.union(b);
+  });
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const radius = Math.max(sphere.radius, 40) * 1.15;
+  const aspect = Math.min(1, wrap.clientWidth / wrap.clientHeight);
+
   const offset = activeCamera.position.clone().sub(orbit.target);
   if (offset.lengthSq() < 1) offset.set(120, 100, 160);
-  else offset.normalize().multiplyScalar(180);
-  activeCamera.position.copy(targetPos).add(offset);
+  offset.normalize();
+  if (activeCamera.isPerspectiveCamera) {
+    const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) * aspect);
+    offset.multiplyScalar(radius / Math.sin(half));
+  } else {
+    offset.multiplyScalar(radius + 300);
+    activeCamera.zoom = (ORTHO_HALF_HEIGHT * aspect) / radius;
+    activeCamera.updateProjectionMatrix();
+  }
+  orbit.target.copy(sphere.center);
+  activeCamera.position.copy(sphere.center).add(offset);
   orbit.update();
 }
 
@@ -3169,7 +3393,7 @@ lightShadowCheck.addEventListener('change', () => {
 alignOriginBtn.addEventListener('click', () => {
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
-  if (!entry) return;
+  if (!entry || isLocked(entry)) return;
   entry.mesh.position.x = 0;
   entry.mesh.position.z = 0;
   updateHandles(selectedId); // los tiradores de Escalar quedan pegados a las caras -- si no se refrescan, se quedan flotando en el lugar viejo
@@ -3180,10 +3404,11 @@ alignOriginBtn.addEventListener('click', () => {
 alignGroundBtn.addEventListener('click', () => {
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
-  if (!entry || entry.kind === 'null') return;
-  const box = new THREE.Box3().setFromObject(entry.mesh);
-  const minY = box.min.y;
-  entry.mesh.position.y -= minY;
+  if (!entry || isLocked(entry)) return;
+  const box = entryWorldBox(entry);
+  if (box.isEmpty()) return;
+  moveEntryWorld(entry, 0, -box.min.y, 0);
+  updateTransformInputs();
   updateHandles(selectedId);
   refreshSplinePointHandles();
   pushHistory();
@@ -3196,6 +3421,11 @@ function setPivot(id, alignX, alignY, alignZ) {
   if (id == null) return;
   const entry = sceneObjects.get(id);
   if (!entry) return;
+  if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return; }
+  if (entry.symmetrySourceId != null) {
+    showToast('El eje de una Simetría es su plano de espejo: usá "Separación Centro".', 'info');
+    return;
+  }
 
   if (entry.kind === 'null') {
     // Para Nulo / Grupo / Clonador / Simetría
@@ -3203,21 +3433,29 @@ function setPivot(id, alignX, alignY, alignZ) {
     if (children.length === 0) return;
 
     const groupBBox = new THREE.Box3();
-    children.forEach(c => groupBBox.expandByObject(c.mesh));
+    children.forEach(c => groupBBox.union(entryWorldBox(c)));
 
-    const targetW = new THREE.Vector3();
-    targetW.x = alignX === 'min' ? groupBBox.min.x : (alignX === 'max' ? groupBBox.max.x : (alignX === 'center' ? (groupBBox.min.x + groupBBox.max.x) / 2 : entry.mesh.position.x));
-    targetW.y = alignY === 'min' ? groupBBox.min.y : (alignY === 'max' ? groupBBox.max.y : (alignY === 'center' ? (groupBBox.min.y + groupBBox.max.y) / 2 : entry.mesh.position.y));
-    targetW.z = alignZ === 'min' ? groupBBox.min.z : (alignZ === 'max' ? groupBBox.max.z : (alignZ === 'center' ? (groupBBox.min.z + groupBBox.max.z) / 2 : entry.mesh.position.z));
+    const targetW = entry.mesh.getWorldPosition(new THREE.Vector3());
+    targetW.x = alignX === 'min' ? groupBBox.min.x : (alignX === 'max' ? groupBBox.max.x : (alignX === 'center' ? (groupBBox.min.x + groupBBox.max.x) / 2 : targetW.x));
+    targetW.y = alignY === 'min' ? groupBBox.min.y : (alignY === 'max' ? groupBBox.max.y : (alignY === 'center' ? (groupBBox.min.y + groupBBox.max.y) / 2 : targetW.y));
+    targetW.z = alignZ === 'min' ? groupBBox.min.z : (alignZ === 'max' ? groupBBox.max.z : (alignZ === 'center' ? (groupBBox.min.z + groupBBox.max.z) / 2 : targetW.z));
 
     // Desacoplar temporalmente los hijos conservando su posición en el mundo
+    const src = entry.clonerMode != null ? sceneObjects.get(entry.clonerSourceId) : null;
+    const before = src ? src.mesh.position.clone() : null;
     children.forEach(c => scene.attach(c.mesh));
-    entry.mesh.position.copy(targetW);
+    entry.mesh.position.copy(entry.mesh.parent.worldToLocal(targetW));
+    entry.mesh.updateWorldMatrix(true, false);
     // Re-acoplar los hijos bajo el nuevo centro del Nulo
     children.forEach(c => {
       entry.mesh.attach(c.mesh);
       c.parentId = id;
     });
+    if (src && entry.clonerOriginLocal) {
+      const o = entry.clonerOriginLocal, now = src.mesh.position;
+      entry.clonerOriginLocal = { x: o.x + now.x - before.x, y: o.y + now.y - before.y, z: o.z + now.z - before.z };
+      entry._lastSrcPos = null; // el original no se movio: que las copias no "sigan" este cambio
+    }
 
   } else if (entry.mesh.geometry) {
     const geo = entry.mesh.geometry;
@@ -3250,7 +3488,7 @@ function setPivot(id, alignX, alignY, alignZ) {
       }
 
       // Compensar la posición del objeto para que visualmente permanezca en su lugar exacto
-      const deltaWorld = targetOffset.clone().applyEuler(entry.mesh.rotation).multiply(entry.mesh.scale);
+      const deltaWorld = targetOffset.clone().multiply(entry.mesh.scale).applyQuaternion(entry.mesh.quaternion);
       entry.mesh.position.add(deltaWorld);
     }
   }
@@ -3475,7 +3713,7 @@ function updateHandles(id) {
     return;
   }
   const entry = sceneObjects.get(id);
-  if (!entry || entry.kind === 'null' || !entry.mesh.geometry) {
+  if (!entry || entry.kind === 'null' || !entry.mesh.geometry || isLocked(entry)) {
     handleGroup.visible = false;
     return;
   }
@@ -3501,7 +3739,7 @@ function updateHandles(id) {
 
     const wPos = lPos.clone().applyMatrix4(entry.mesh.matrixWorld);
     mesh.position.copy(wPos);
-    mesh.quaternion.copy(entry.mesh.quaternion);
+    entry.mesh.getWorldQuaternion(mesh.quaternion);
   });
 
   handleGroup.visible = true;
@@ -3521,7 +3759,10 @@ let dragMmPerPixel = 1;
 // startHandleDrag): es la que se mantiene fija en su lugar mientras se
 // redimensiona, sin importar donde este puesto el pivot en ese momento.
 let dragAnchorLocal = 0;
-let dragAnchorPos = 0;
+const dragAxisLocal = new THREE.Vector3(); // eje que se estira, en el espacio del padre
+let dragWorldAxis = null; // eje del mundo al que apunta el tirador (null si la pieza esta en diagonal)
+let dragWorldSign = 1;
+let dragParentScale = 1;
 
 function startHandleDrag(handleMesh, clientX, clientY) {
   if (selectedId == null) return;
@@ -3567,14 +3808,17 @@ function startHandleDrag(handleMesh, clientX, clientY) {
   // importar el pivot elegido.
   const dir = activeDragHandle.dir;
   dragAnchorLocal = (dir === 1) ? bb.min[axis] : bb.max[axis];
-  dragAnchorPos = dragStartPos[axis] + dragAnchorLocal * dragStartScale[axis];
+  dragAxisLocal.set(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0).applyQuaternion(entry.mesh.quaternion);
 
   // Vector unitario 3D del tirador en coordenadas del mundo
   const handleDirWorld = new THREE.Vector3();
   if (axis === 'x') handleDirWorld.set(activeDragHandle.dir, 0, 0);
   else if (axis === 'y') handleDirWorld.set(0, activeDragHandle.dir, 0);
   else handleDirWorld.set(0, 0, activeDragHandle.dir);
-  handleDirWorld.applyQuaternion(entry.mesh.quaternion).normalize();
+  handleDirWorld.applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion())).normalize();
+  dragWorldAxis = ['x', 'y', 'z'].find(a => Math.abs(handleDirWorld[a]) > 0.9999) || null;
+  dragWorldSign = dragWorldAxis ? Math.sign(handleDirWorld[dragWorldAxis]) : 1;
+  dragParentScale = entry.mesh.getWorldScale(new THREE.Vector3())[axis] / Math.max(1e-6, Math.abs(dragStartScale[axis]));
 
   // Proyectar este vector a la pantalla para mapear el movimiento del cursor 1:1 en mm
   const p0 = project3DToScreen(handleMesh.position);
@@ -3605,7 +3849,7 @@ function onHandleDrag(clientX, clientY) {
     clientY - dragStartPointer.clientY
   );
   const deltaPixels = mouseDelta.dot(dragScreenDir);
-  let deltaMM = deltaPixels * dragMmPerPixel;
+  let deltaMM = deltaPixels * dragMmPerPixel / dragParentScale;
 
   // Nuevo tamaño crudo
   let newSize = Math.max(1, dragStartSize + deltaMM);
@@ -3617,26 +3861,23 @@ function onHandleDrag(clientX, clientY) {
                  : axis === 'y' ? dragBaseDimensions.h
                  : dragBaseDimensions.d;
 
-  // ── Lógica de anclaje en la CARA OPUESTA ─────────────────────────────────
-  // dragAnchorLocal/dragAnchorPos (calculados una vez en startHandleDrag)
-  // son la cara de ENFRENTE de la que se está arrastrando -- es la que se
-  // mantiene fija en su lugar mientras se redimensiona, sin importar dónde
-  // esté puesto el pivot actual. Ver el comentario largo en startHandleDrag.
-  const bb = entry.mesh.geometry.boundingBox;
+  // La cara OPUESTA a la que se arrastra queda fija, este donde este el
+  // pivote y aunque la pieza este girada (se corre sobre su propio eje).
+  const applySize = (size) => {
+    newSize = size;
+    const newScale = size / baseSize;
+    entry.mesh.scale[axis] = newScale;
+    entry.mesh.position.copy(dragStartPos)
+      .addScaledVector(dragAxisLocal, dragAnchorLocal * (dragStartScale[axis] - newScale));
+    entry.mesh.updateMatrixWorld(true);
+  };
+  applySize(newSize);
 
-  // Escala nueva
-  const newScale = newSize / baseSize;
-  entry.mesh.scale[axis] = newScale;
-
-  // La cara opuesta (el ancla) es la que NO se mueve -- se recalcula la
-  // posición para que, con la escala nueva, esa cara quede exactamente
-  // donde estaba antes de empezar a arrastrar.
-  entry.mesh.position[axis] = dragAnchorPos - dragAnchorLocal * newScale;
-
-  // Borde activo en world-space (para HUD y snap)
-  entry.mesh.updateMatrixWorld(true);
-  const currentBox = new THREE.Box3().setFromObject(entry.mesh);
-  const currentEdgePos = dir === 1 ? currentBox.max[axis] : currentBox.min[axis];
+  // Borde activo en el mundo (para HUD y snap): solo tiene sentido si el
+  // tirador apunta derecho a un eje del mundo.
+  const wa = dragWorldAxis;
+  const edgeOf = (box) => dragWorldSign === 1 ? box.max[wa] : box.min[wa];
+  const currentEdgePos = wa ? edgeOf(new THREE.Box3().setFromObject(entry.mesh)) : 0;
 
   // ── Snap a borde vecino y suelo (siempre usa radio magnético real >= 16 mm con Imán ON) ──
   const snapDist = snapEnabled ? (snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18) : 6;
@@ -3644,17 +3885,18 @@ function onHandleDrag(clientX, clientY) {
   let minRemDist = Infinity;
 
   // El suelo (Y = 0) siempre es un tope válido incluso si no hay otros objetos
-  if (axis === 'y') {
+  if (wa === 'y') {
     const floorRem = Math.abs(0 - currentEdgePos);
     if (floorRem < minRemDist) { minRemDist = floorRem; nearestTargetEdge = 0; }
   }
 
-  sceneObjects.forEach((other, otherId) => {
-    if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
+  if (wa) sceneObjects.forEach((other, otherId) => {
+    if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
+    if (isOwnCopy(otherId, selectedId)) return;
     other.mesh.updateMatrixWorld(true);
     const boxB = new THREE.Box3().setFromObject(other.mesh);
-    [boxB.min[axis], boxB.max[axis]].forEach(targetVal => {
+    [boxB.min[wa], boxB.max[wa]].forEach(targetVal => {
       const rem = Math.abs(targetVal - currentEdgePos);
       if (rem < minRemDist) { minRemDist = rem; nearestTargetEdge = targetVal; }
     });
@@ -3663,37 +3905,24 @@ function onHandleDrag(clientX, clientY) {
   let isTope = false;
   if (nearestTargetEdge !== null && minRemDist <= snapDist) {
     isTope = true;
-    // Igual que arriba, pero calculando qué escala hace que el borde
-    // arrastrado llegue EXACTO al borde vecino, mantiniendo la cara
-    // opuesta (el ancla) fija: borde_arrastrado = ancla_pos + dir *
-    // baseSize * scale (la distancia entre ambas caras en espacio local
-    // es siempre baseSize, sea cual sea el lado que se esté arrastrando).
-    if (baseSize > 0.001) {
-      const requiredScale = (dir * (nearestTargetEdge - dragAnchorPos)) / baseSize;
-      if (requiredScale > 0.001) {
-        newSize = requiredScale * baseSize;
-        entry.mesh.scale[axis] = requiredScale;
-        entry.mesh.position[axis] = dragAnchorPos - dragAnchorLocal * requiredScale;
-        entry.mesh.updateMatrixWorld(true);
-      }
-    }
+    const snapped = newSize + (nearestTargetEdge - currentEdgePos) * dragWorldSign / dragParentScale;
+    if (snapped > 0.1) applySize(snapped);
     minRemDist = 0;
   }
 
   // ── HUD badges ───────────────────────────────────────────────────────────
   entry.mesh.updateMatrixWorld(true);
-  const finalBox = new THREE.Box3().setFromObject(entry.mesh);
-  const finalEdgePos = dir === 1 ? finalBox.max[axis] : finalBox.min[axis];
-  const hudCenter = finalBox.getCenter(new THREE.Vector3());
-  const handlePos = hudCenter.clone();
-  handlePos[axis] = finalEdgePos;
+  const bb = entry.mesh.geometry.boundingBox;
+  const handlePos = bb.getCenter(new THREE.Vector3());
+  handlePos[axis] = dir === 1 ? bb.max[axis] : bb.min[axis];
+  handlePos.applyMatrix4(entry.mesh.matrixWorld);
 
   showHudBadge('size', `${Math.round(newSize)} <span class="hud-icon">✎</span>`, handlePos, 'size');
 
   if (nearestTargetEdge !== null) {
     const p1 = handlePos.clone();
     const p2 = handlePos.clone();
-    p2[axis] = nearestTargetEdge;
+    p2[wa] = nearestTargetEdge;
     setDashedLine(p1, p2);
     const midPos = p1.clone().add(p2).multiplyScalar(0.5);
     showHudBadge('rem', isTope ? `0 TOPE` : `${Math.round(minRemDist)} mm`, midPos, 'rem', isTope);
@@ -3722,9 +3951,18 @@ function stopHandleDrag() {
   pushHistory();
 }
 
+// Copia (o espejo) de esta misma pieza: se mueve con ella, asi que no puede
+// servirle de tope al iman.
+function isOwnCopy(otherId, id) {
+  const gen = generatorOfCopy(otherId);
+  return gen != null && isDescendantOf(id, gen);
+}
+
 function applyLiveFurnitureSnap(id) {
   const entry = sceneObjects.get(id);
-  if (!entry || entry.kind === 'null') {
+  // Solo al mover: girando, el iman corria la pieza de su lugar.
+  const boxA = entry && toolMode === 'translate' ? entryWorldBox(entry) : null; // en un grupo, la caja de todo el mueble
+  if (!boxA || boxA.isEmpty()) {
     hideSnapGuides();
     return;
   }
@@ -3734,8 +3972,6 @@ function applyLiveFurnitureSnap(id) {
   // - `nearDist`: área de detección en los otros ejes para no exigir que ya estén alineados.
   const magnetDist = snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18;
   const nearDist = 120;
-  entry.mesh.updateMatrixWorld(true);
-  const boxA = new THREE.Box3().setFromObject(entry.mesh);
   const centerA = boxA.getCenter(new THREE.Vector3());
 
   // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara, bordes a ras y centros).
@@ -3763,8 +3999,10 @@ function applyLiveFurnitureSnap(id) {
 
   // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
   sceneObjects.forEach((other, otherId) => {
-    if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
+    if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return; // se mueven juntas
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
+    if (isOwnCopy(otherId, id)) return;
 
     other.mesh.updateMatrixWorld(true);
     const boxB = new THREE.Box3().setFromObject(other.mesh);
@@ -3812,9 +4050,11 @@ function applyLiveFurnitureSnap(id) {
   });
 
   let guideBox = null;
-  if (bestX) { entry.mesh.position.x -= bestX.diff; guideBox = bestX.box; }
-  if (bestY) { entry.mesh.position.y -= bestY.diff; guideBox = bestY.box; }
-  if (bestZ) { entry.mesh.position.z -= bestZ.diff; guideBox = bestZ.box; }
+  // Con una flecha del gizmo solo se ajusta ese eje; los otros no se tocan.
+  const free = (a) => !transform.axis || transform.axis.includes(a);
+  if (bestX && free('X')) { moveEntryWorld(entry, -bestX.diff, 0, 0); guideBox = bestX.box; }
+  if (bestY && free('Y')) { moveEntryWorld(entry, 0, -bestY.diff, 0); guideBox = bestY.box; }
+  if (bestZ && free('Z')) { moveEntryWorld(entry, 0, 0, -bestZ.diff); guideBox = bestZ.box; }
 
   if (guideBox) {
     showSnapGuide(guideBox);
@@ -3860,6 +4100,38 @@ if (snapGridSelect) {
 
 let rulerDragStartPos = null;
 
+// Mover/rotar varias a la vez: el gizmo mueve la activa y el resto recibe el
+// mismo cambio, en el mundo.
+let multiDrag = null;
+function startMultiDrag() {
+  multiDrag = null;
+  if (multiSelectedIds.size < 2 || selectedId == null) return;
+  if (toolMode !== 'translate' && toolMode !== 'rotate') return;
+  const active = sceneObjects.get(selectedId);
+  active.mesh.updateWorldMatrix(true, false);
+  multiDrag = {
+    inv: active.mesh.matrixWorld.clone().invert(),
+    others: dropNested(selectionIds())
+      .filter(id => id !== selectedId && !isDescendantOf(selectedId, id) && !isLocked(sceneObjects.get(id)))
+      .map(id => {
+        const mesh = sceneObjects.get(id).mesh;
+        mesh.updateWorldMatrix(true, false);
+        return { mesh, world: mesh.matrixWorld.clone() };
+      })
+  };
+}
+function applyMultiDrag() {
+  if (!multiDrag || selectedId == null) return;
+  const active = sceneObjects.get(selectedId).mesh;
+  active.updateWorldMatrix(true, false);
+  const delta = active.matrixWorld.clone().multiply(multiDrag.inv);
+  multiDrag.others.forEach(({ mesh, world }) => {
+    mesh.parent.updateWorldMatrix(true, false);
+    mesh.parent.matrixWorld.clone().invert().multiply(delta).multiply(world)
+      .decompose(mesh.position, mesh.quaternion, mesh.scale);
+  });
+}
+
 function fmtRulerVal(mmVal) {
   const r = Math.round(mmVal);
   const cm = Math.round(r / 10 * 10) / 10;
@@ -3874,6 +4146,12 @@ function hideHudBadge(key) {
 transform.addEventListener('dragging-changed', (e) => {
   orbit.enabled = !e.value;
   if (e.value) {
+    if (altKeyHeld && selectedId != null && toolMode === 'translate') {
+      // Alt + arrastrar: la copia queda en el lugar y se mueve la elegida
+      dropNested(selectionIds()).forEach(cloneInPlace);
+      renderLayerList();
+    }
+    startMultiDrag();
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
       if (entry && entry.mesh) rulerDragStartPos = entry.mesh.position.clone();
@@ -3883,6 +4161,8 @@ transform.addEventListener('dragging-changed', (e) => {
     if (snapEnabled && selectedId != null) {
       applyLiveFurnitureSnap(selectedId);
     }
+    applyMultiDrag();
+    multiDrag = null;
     if (selectedId != null) refreshDependentCloners(selectedId);
     clearDimensionHUD();
     pushHistory();
@@ -3891,13 +4171,15 @@ transform.addEventListener('dragging-changed', (e) => {
 
 // Medición de separación en vivo durante el desplazamiento (Regla estilo Moblo 3D)
 transform.addEventListener('objectChange', () => {
-  if (selectedId == null) return;
+  if (selectedId == null || toolMode === 'rig') return;
   const entry = sceneObjects.get(selectedId);
-  if (!entry || entry.kind === 'null') return;
+  if (!entry) return;
 
   if (snapEnabled) {
     applyLiveFurnitureSnap(selectedId);
   }
+  applyMultiDrag();
+  if (entry.kind === 'null') return;
   updateTransformInputs();
   updateHandles(selectedId);
 
@@ -4038,7 +4320,7 @@ function symAxisIndex(axis) {
 // invirtiendo tambien el orden de vertices (winding) para que las normales
 // sigan apuntando hacia afuera -- espejar sobre CUALQUIER eje invierte la
 // orientacion del mismo modo, asi que el arreglo es igual sin importar el
-// eje. Compartida por remirrorSymmetry() (cambio de eje desde Atributos) y
+// eje. Compartida por rebuildMirror() (cambio de eje desde Atributos) y
 // por syncSymmetryMirrorsFor() (sincronizacion en vivo, cuando la fuente
 // cambio de TOPOLOGIA -- por ejemplo por la Subdivision Dinamica del
 // Esculpir, ver dyntopoSubdivideNearBrush mas abajo -- y ya no alcanza con
@@ -4066,22 +4348,6 @@ function buildMirroredGeometry(srcGeo, ax) {
   return geo;
 }
 
-function remirrorSymmetry(symEntry) {
-  const srcId = symEntry.symmetrySourceId;
-  const src = sceneObjects.get(srcId);
-  if (!src) return;
-  if (isCustomGeomKind(src.kind)) return; // el pelo/curva/revolucion no tienen una formula fija -- no se pueden re-espejar sin repetir el trazo/generador
-  let mirrorEntry = null;
-  sceneObjects.forEach(e => { if (e.parentId === symEntry.id && e.isMirrorOf === srcId) mirrorEntry = e; });
-  if (!mirrorEntry || !mirrorEntry.mesh.geometry || !src.mesh.geometry) return;
-
-  const ax = symAxisIndex(symEntry.symAxis);
-  const geo = buildMirroredGeometry(src.mesh.geometry, ax);
-  mirrorEntry.mesh.geometry.dispose();
-  mirrorEntry.mesh.geometry = geo;
-  mirrorEntry.sculpted = !!src.sculpted;
-}
-
 if (symAxisSelect) {
   symAxisSelect.addEventListener('change', () => {
     if (selectedId == null) return;
@@ -4094,7 +4360,8 @@ if (symAxisSelect) {
       // FORMA del espejo tambien esta invertida sobre un eje especifico
       // (se armo mirando el eje que estaba elegido en ese momento), asi que
       // hay que rehacer esa geometria mirada desde el eje nuevo.
-      remirrorSymmetry(symEntry);
+      rebuildMirror(symEntry);
+      renderLayerList();
       pushHistory();
     }
   });
@@ -4118,14 +4385,7 @@ if (symBakeBtn) {
     const entry = sceneObjects.get(selectedId);
     const symEntry = (entry && entry.symmetrySourceId != null) ? entry : (entry?.parentId ? sceneObjects.get(entry.parentId) : null);
     if (symEntry && symEntry.symmetrySourceId != null) {
-      symEntry.symmetrySourceId = null;
-      sceneObjects.forEach(e => {
-        if (e.parentId === symEntry.id) e.isMirrorOf = null;
-      });
-      symEntry.name = symEntry.name.replace('🪞 Simetría', '🗂️ Grupo');
-      renderLayerList();
-      selectObject(symEntry.id);
-      pushHistory();
+      convertGeneratorToPieces(symEntry);
     }
   });
 }
@@ -4205,7 +4465,39 @@ function clonerChildScaleFactor(clonerEntry, child) {
 }
 
 function updateClonerLive(clonerEntry) {
-  if (!clonerEntry || !clonerEntry.clonerMode) return;
+  if (!clonerEntry || !clonerEntry.clonerMode || !sceneObjects.has(clonerEntry.clonerSourceId)) return;
+  const node = clonerEntry.mesh;
+  node.updateWorldMatrix(true, false);
+  if (!clonerEntry.clonerOriginLocal && clonerEntry.circleCenter) { // diseños viejos
+    const cc = clonerEntry.circleCenter;
+    const lc = node.worldToLocal(new THREE.Vector3(cc.x, cc.y, cc.z));
+    clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+  }
+  if (clonerEntry.clonerMode === 'spline' || clonerEntry.clonerMode === 'object') {
+    rebuildClonerCopies(clonerEntry); // siguen a otra figura: se calculan en el mundo
+  } else {
+    // Fila, circulo y cuadricula se arman en los ejes del propio Clonador:
+    // se lo pone un momento derecho en el origen y despues vuelve a su lugar.
+    // Antes se calculaba en los ejes del mundo y un Clonador girado perdia
+    // el giro al tocar cualquier control.
+    const parent = node.parent;
+    const pos = node.position.clone(), quat = node.quaternion.clone(), scl = node.scale.clone();
+    scene.add(node);
+    node.position.set(0, 0, 0); node.quaternion.identity(); node.scale.set(1, 1, 1);
+    node.updateMatrixWorld(true);
+    try {
+      rebuildClonerCopies(clonerEntry);
+    } finally {
+      parent.add(node);
+      node.position.copy(pos); node.quaternion.copy(quat); node.scale.copy(scl);
+      node.updateWorldMatrix(true, true);
+    }
+  }
+  clonerEntry._sig = sourceSignature(clonerEntry.clonerSourceId);
+  renderLayerList();
+}
+
+function rebuildClonerCopies(clonerEntry) {
   const srcId = clonerEntry.clonerSourceId;
   const src = sceneObjects.get(srcId);
   if (!src) return;
@@ -4226,9 +4518,7 @@ function updateClonerLive(clonerEntry) {
         // "removeFromParent()" saca al mesh de CUALQUIER padre que tenga
         // en ese momento (el Nulo, en este caso), asi que arregla esto sin
         // importar donde este colgado.
-        e.mesh.removeFromParent();
-        disposeEntry(e);
-        sceneObjects.delete(cid);
+        removeSubtree(cid);
       }
     });
   }
@@ -4549,8 +4839,6 @@ function updateClonerLive(clonerEntry) {
       }
     }
   }
-
-  renderLayerList();
 }
 
 // Cada cuadro (60x por segundo): mueve/rota/escala/recolorea los hijos ya
@@ -4593,6 +4881,15 @@ function syncClonerChildrenLive(clonerEntry) {
         c.mesh.position.x += dx; c.mesh.position.y += dy; c.mesh.position.z += dz;
         c.mesh.rotation.x += drx; c.mesh.rotation.y += dry; c.mesh.rotation.z += drz;
       });
+      // El punto de partida del Clonador se corre igual, para que rearmar
+      // las copias no devuelva la original a donde estaba antes.
+      const mode = clonerEntry.clonerMode, o = clonerEntry.clonerOriginLocal;
+      if (o && mode !== 'spline' && mode !== 'object') {
+        clonerEntry.clonerOriginLocal = { x: o.x + dx, y: o.y + dy, z: o.z + dz };
+        const e0 = src.mesh.rotation.clone();
+        if (mode === 'grid') e0[clonerEntry.gridRotAxis || 'y'] -= (clonerEntry.gridRotDeg || 0) * Math.PI / 180;
+        clonerEntry.clonerOriginQuat = new THREE.Quaternion().setFromEuler(e0).toArray();
+      }
       clonerEntry._lastSrcPos.set(curPos.x, curPos.y, curPos.z);
       clonerEntry._lastSrcRot.x = curRot.x; clonerEntry._lastSrcRot.y = curRot.y; clonerEntry._lastSrcRot.z = curRot.z;
     }
@@ -5231,14 +5528,19 @@ if (clonerBakeBtn) {
   clonerBakeBtn.addEventListener('click', () => {
     const cloner = getActiveCloner();
     if (!cloner) return;
-    cloner.clonerMode = null;
-    cloner.clonerChildIds = null;
-    cloner.name = cloner.name.replace('🔁', '🗂️');
-    renderLayerList();
-    selectObject(cloner.id);
-    pushHistory();
+    convertGeneratorToPieces(cloner);
   });
 }
+
+['symRemoveBtn', 'clonerRemoveBtn'].forEach(btnId => {
+  const btn = document.getElementById(btnId);
+  if (btn) btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    const gen = isGenerator(entry) ? entry : sceneObjects.get(entry.parentId);
+    if (isGenerator(gen)) dissolveGenerator(gen);
+  });
+});
 
 const cloneSymBtn = document.getElementById('cloneSymBtn');
 if (cloneSymBtn) {
@@ -5250,7 +5552,7 @@ if (cloneSymBtn) {
 const deleteObjBtn = document.getElementById('deleteObjBtn');
 if (deleteObjBtn) {
   deleteObjBtn.addEventListener('click', () => {
-    if (selectedId != null) removeObject(selectedId);
+    deleteSelection();
   });
 }
 
@@ -5504,13 +5806,18 @@ const OUTLINER_CLEAN_NAMES = {
   cube: 'Cubo', sphere: 'Esfera', cylinder: 'Cilindro', cone: 'Cono',
   plane: 'Plano', torus: 'Toroide', capsule: 'Cápsula', pipe: 'Tubo Hueco',
   pyramid: 'Pirámide', disc: 'Disco', platonic: 'Platónico',
-  null: 'Grupo (Nulo)', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
+  null: 'Grupo', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
   tube: 'Tubo', extrude: 'Extrusión', text: 'Texto 3D',
   boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft',
   'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', decal: 'Calcomanía'
 };
 
 function getOutlinerDisplayName(entry) {
+  if (isGenerator(entry) && (!entry.name || /^(🔁|🪞)/.test(entry.name))) {
+    return entry.clonerMode != null
+      ? `Clonador ×${(entry.clonerChildIds ? entry.clonerChildIds.length : 0) + 1}`
+      : `Simetría ${(entry.symAxis || 'x').toUpperCase()}`;
+  }
   if (entry.name) return entry.name;
   return OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
 }
@@ -5590,6 +5897,7 @@ function toggleObjectLock(id) {
       updateHandles(id);
     }
     updateLockBtn(id);
+    updateTransformInputs();
   }
   renderLayerList();
   pushHistory();
@@ -5632,19 +5940,17 @@ function openOutlinerContextMenu(x, y, id) {
   };
 
   addItem('Renombrar', 'F2', () => startInlineRename(id));
-  addItem('Duplicar', 'Shift+D', () => cloneObject(id));
+  addItem('Duplicar', 'Shift+D', duplicateSelection);
   addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
   addSep();
-  if (multiSelectedIds.size > 0) {
-    addItem('Agrupar marcados (' + multiSelectedIds.size + ')', '', () => {
-      const gid = createGroupFromIds(Array.from(multiSelectedIds));
-      multiSelectedIds.clear();
-      renderLayerList();
-      if (gid != null) { selectObject(gid); pushHistory(); }
-    });
-  }
-  if (entry.parentId != null) {
-    addItem('Sacar a raíz (Desagrupar)', '', () => ungroup(id));
+  addItem('Agrupar', 'Ctrl+G', groupSelection);
+  if (isGenerator(entry)) {
+    addItem('Convertir en piezas', '', () => convertGeneratorToPieces(entry));
+    addItem(entry.clonerMode != null ? 'Quitar Clonador (deja la original)' : 'Quitar Simetría (deja la original)', '', () => dissolveGenerator(entry));
+  } else if (entry.kind === 'null') {
+    addItem('Desagrupar', 'Ctrl+Shift+G', ungroupSelection);
+  } else if (entry.parentId != null && !isGenerator(sceneObjects.get(entry.parentId))) {
+    addItem('Sacar del grupo', 'Ctrl+Shift+G', ungroupSelection);
   }
   addItem('Subir en lista', '', () => moveObject(id, -1));
   addItem('Bajar en lista', '', () => moveObject(id, 1));
@@ -5653,7 +5959,7 @@ function openOutlinerContextMenu(x, y, id) {
   addItem('Aplicar Clonador', '', () => { selectObject(id); if (arrayCloneBtn) arrayCloneBtn.click(); });
   addItem(entry.locked ? 'Desbloquear' : 'Bloquear edición', '', () => toggleObjectLock(id));
   addSep();
-  addItem('Eliminar', 'Del', () => removeObject(id), true);
+  addItem('Eliminar', 'Supr', deleteSelection, true);
 
   outlinerContextMenu.classList.add('open');
   const rect = outlinerContextMenu.getBoundingClientRect();
@@ -5689,11 +5995,8 @@ if (outlinerMultiBtn) {
 }
 if (outlinerNewGroupBtn) {
   outlinerNewGroupBtn.addEventListener('click', () => {
-    if (multiSelectedIds.size > 0) {
-      const gid = createGroupFromIds(Array.from(multiSelectedIds));
-      multiSelectedIds.clear();
-      renderLayerList();
-      if (gid != null) { selectObject(gid); pushHistory(); }
+    if (selectedId != null) {
+      groupSelection();
     } else {
       addPrimitive('null');
     }
@@ -5714,7 +6017,7 @@ if (outlinerCollapseAllBtn) {
 function renderLayerList() {
   layerList.innerHTML = '';
   Array.from(multiSelectedIds).forEach(id => { if (!sceneObjects.has(id)) multiSelectedIds.delete(id); });
-  const items = Array.from(sceneObjects.values());
+  const items = Array.from(sceneObjects.values()).filter(e => generatorOfCopy(e.id) == null);
   if (outlinerCountEl) outlinerCountEl.textContent = String(items.length);
   layerEmpty.style.display = items.length ? 'none' : 'block';
   const { rootIds, childrenOf } = buildTree();
@@ -5788,15 +6091,10 @@ function renderLayerList() {
     const checkBox = document.createElement('input');
     checkBox.type = 'checkbox';
     checkBox.className = 'layer-check';
-    checkBox.checked = multiSelectedIds.has(entry.id);
-    checkBox.title = 'Marcar para agrupar';
+    checkBox.checked = multiSelectedIds.has(entry.id) || selectedId === entry.id;
+    checkBox.title = 'Seleccionar varias';
     checkBox.addEventListener('click', (e) => e.stopPropagation());
-    checkBox.addEventListener('change', () => {
-      if (checkBox.checked) multiSelectedIds.add(entry.id);
-      else multiSelectedIds.delete(entry.id);
-      row.classList.toggle('multi-selected', checkBox.checked);
-      updateMultiSelectToolbar();
-    });
+    checkBox.addEventListener('change', () => toggleInSelection(entry.id));
     row.appendChild(checkBox);
 
     // Collapse/expand caret
@@ -5918,14 +6216,9 @@ function renderLayerList() {
 
     // Row click: select, Ctrl/Cmd toggle multi-select, Shift range select
     row.addEventListener('click', (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        if (multiSelectedIds.has(entry.id)) multiSelectedIds.delete(entry.id);
-        else {
-          if (selectedId != null && multiSelectedIds.size === 0) multiSelectedIds.add(selectedId);
-          multiSelectedIds.add(entry.id);
-        }
+      if (e.ctrlKey || e.metaKey || document.body.classList.contains('outliner-multi-mode')) {
         lastOutlinerClickId = entry.id;
-        renderLayerList();
+        toggleInSelection(entry.id);
         return;
       }
       if (e.shiftKey && lastOutlinerClickId != null) {
@@ -5933,12 +6226,12 @@ function renderLayerList() {
         const b = visibleOrder.indexOf(entry.id);
         if (a !== -1 && b !== -1) {
           const [lo, hi] = a < b ? [a, b] : [b, a];
-          for (let i = lo; i <= hi; i++) multiSelectedIds.add(visibleOrder[i]);
-          renderLayerList();
+          selectMany(visibleOrder.slice(lo, hi + 1).filter(v => v !== entry.id).concat(entry.id));
           return;
         }
       }
       lastOutlinerClickId = entry.id;
+      multiSelectedIds.clear(); // clic normal: queda solo esta
       selectObject(entry.id);
     });
 
@@ -6018,8 +6311,8 @@ if (multiLoftBtn) {
 function updateMultiSelectToolbar() {
   if (!multiSelectToolbar) return;
   const n = multiSelectedIds.size;
-  multiSelectToolbar.classList.toggle('visible', n > 0);
-  if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 marcado' : (n + ' marcados');
+  multiSelectToolbar.classList.toggle('visible', n > 1);
+  if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 elegida' : (n + ' elegidas');
   const selEntries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(Boolean);
   if (multiBoolSubBtn) {
     multiBoolSubBtn.style.display = (selEntries.length === 2 && selEntries.every(isSolidBooleanCandidate)) ? 'inline-block' : 'none';
@@ -6030,34 +6323,42 @@ function updateMultiSelectToolbar() {
 }
 
 function createGroupFromIds(ids) {
-  const filtered = ids.filter(id => sceneObjects.has(id) && !ids.some(other => other !== id && isDescendantOf(id, other)));
-  if (!filtered.length) return null;
+  const units = wholeUnits(ids.filter(id => sceneObjects.has(id)));
+  if (!units.length) return null;
+  const order = Array.from(sceneObjects.keys());
+  units.sort((a, b) => order.indexOf(a) - order.indexOf(b));
 
-  const center = new THREE.Vector3();
-  filtered.forEach(id => {
-    const child = sceneObjects.get(id);
-    const wp = new THREE.Vector3();
-    child.mesh.getWorldPosition(wp);
-    center.add(wp);
+  // El grupo nace donde estaban las piezas: en el contenedor que comparten.
+  const chainOf = (id) => {
+    const out = [];
+    for (let p = sceneObjects.get(id).parentId; p != null && out.length < 50; p = sceneObjects.get(p).parentId) out.push(p);
+    return out;
+  };
+  const chains = units.map(chainOf);
+  let parentId = chains[0].find(p => chains.every(ch => ch.includes(p)));
+  if (parentId === undefined) parentId = null;
+
+  const box = new THREE.Box3();
+  units.forEach(id => {
+    const e = sceneObjects.get(id);
+    const b = entryWorldBox(e);
+    if (b.isEmpty()) b.expandByPoint(e.mesh.getWorldPosition(new THREE.Vector3()));
+    box.union(b);
   });
-  center.divideScalar(filtered.length);
 
-  const nullBuilt = buildObject('null', undefined, {});
-  nullBuilt.node.position.copy(center);
-  scene.add(nullBuilt.node);
+  const built = buildObject('null', undefined, {});
+  const node = parentNodeOf(parentId);
+  node.updateWorldMatrix(true, false);
+  node.add(built.node);
+  built.node.position.copy(node.worldToLocal(box.getCenter(new THREE.Vector3())));
   const groupId = objIdCounter++;
-  nullBuilt.pickMesh.userData.ownerId = groupId;
+  built.pickMesh.userData.ownerId = groupId;
   sceneObjects.set(groupId, {
-    id: groupId, kind: 'null', mesh: nullBuilt.node, pickMesh: nullBuilt.pickMesh,
-    visible: true, parentId: null, sculpted: false, name: null, collapsed: false
+    id: groupId, kind: 'null', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId, sculpted: false, name: null, collapsed: false
   });
-
-  filtered.forEach(id => {
-    const child = sceneObjects.get(id);
-    nullBuilt.node.attach(child.mesh);
-    child.parentId = groupId;
-  });
-
+  reorderEntry(groupId, units[0], true);
+  units.forEach(id => reparentEntry(sceneObjects.get(id), groupId));
   return groupId;
 }
 
@@ -6173,38 +6474,21 @@ function finishRowDrag() {
 // de mirar el orden.
 function moveEntryTo(id, newParentId, referenceId, insertBefore) {
   const entry = sceneObjects.get(id);
-  if (!entry) return;
-  if (id === newParentId) return;
-  if (newParentId != null && isDescendantOf(newParentId, id)) return; // no meter un grupo dentro de si mismo
-
+  if (!entry || id === newParentId) return false;
+  if (newParentId != null && (!sceneObjects.has(newParentId) || isDescendantOf(newParentId, id))) return false; // no meter un grupo dentro de si mismo
   if (entry.parentId !== newParentId) {
-    // attach() conserva la posicion/rotacion/escala en el MUNDO al
-    // re-empadrar -- mismo criterio que groupInto()/ungroup() de arriba.
-    if (newParentId != null) {
-      const parent = sceneObjects.get(newParentId);
-      if (!parent) return;
-      parent.mesh.attach(entry.mesh);
-    } else {
-      scene.attach(entry.mesh);
+    if (isGenerator(sceneObjects.get(entry.parentId))) {
+      showToast('Es la original de un Clonador o Simetría: usá "Quitar" en su menú para sacarla.', 'info');
+      return false;
     }
-    entry.parentId = newParentId;
+    if (isGenerator(sceneObjects.get(newParentId))) {
+      showToast('Un Clonador o Simetría lleva una sola pieza adentro: agrupalas primero (Ctrl+G).', 'info');
+      return false;
+    }
+    reparentEntry(entry, newParentId);
   }
-
-  const ids = Array.from(sceneObjects.keys());
-  const fromIdx = ids.indexOf(id);
-  if (fromIdx === -1) return;
-  ids.splice(fromIdx, 1);
-
-  let insertIdx = ids.length; // por defecto, al final de todo
-  if (referenceId != null) {
-    const refIdx = ids.indexOf(referenceId);
-    if (refIdx !== -1) insertIdx = insertBefore ? refIdx : refIdx + 1;
-  }
-  ids.splice(insertIdx, 0, id);
-
-  const rebuilt = ids.map(k => [k, sceneObjects.get(k)]);
-  sceneObjects.clear();
-  rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
+  reorderEntry(id, referenceId, insertBefore);
+  return true;
 }
 
 // --- Luz (un solo slider, sin azimuth/elevación manual) ---
@@ -6232,6 +6516,7 @@ function snapshotScene() {
 // en dos lugares.
 function snapshotEntry(e) {
     const s = {
+      locked: !!e.locked,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
       name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
       px: e.mesh.position.x, py: e.mesh.position.y, pz: e.mesh.position.z,
@@ -6442,7 +6727,7 @@ function buildEntryFromSnapshot(s) {
   const entry = {
     id: s.id, kind: s.kind, mesh: built.node, pickMesh: built.pickMesh,
     visible: s.visible, parentId: s.parentId != null ? s.parentId : null,
-    sculpted, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
+    sculpted, locked: !!s.locked, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
     textureDataUrl: s.textureDataUrl || null,
     matPreset: s.matPreset || null,
     matClearcoat: s.matClearcoat || 0,
@@ -6582,6 +6867,7 @@ function rebuildSceneFrom(snap) {
     }
   });
   objIdCounter = maxId + 1;
+  sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
 }
 
@@ -6589,8 +6875,10 @@ function restoreSnapshot(snap) {
   const prevSelectedId = selectedId;
   const wasEdit = toolMode === 'edit';
   const wasRig = toolMode === 'rig';
+  const prevMulti = Array.from(multiSelectedIds);
   rebuildSceneFrom(snap);
   if (prevSelectedId != null && sceneObjects.has(prevSelectedId)) {
+    prevMulti.forEach(id => { if (sceneObjects.has(id)) multiSelectedIds.add(id); });
     selectObject(prevSelectedId);
     const restored = sceneObjects.get(prevSelectedId);
     if (wasEdit && restored && isSolidBooleanCandidate(restored)) {
@@ -6705,7 +6993,7 @@ function deepCloneSubtree(rootId) {
   return oldToNew.get(rootId);
 }
 
-// Espeja en X, EN EL LUGAR, cada nodo de un grupo ya clonado (ver
+// Espeja sobre un eje (0=X, 1=Y, 2=Z), EN EL LUGAR, cada nodo de un grupo ya clonado (ver
 // deepCloneSubtree) -- el mismo truco que ya se usaba para espejar una
 // sola figura (negar posicion X, negar rotacion Y/Z, invertir el orden de
 // los vertices de cada triangulo + recalcular normales si tiene geometria
@@ -6715,20 +7003,21 @@ function deepCloneSubtree(rootId) {
 // programa 3D para espejar un grupo/armazon entero, no figura por figura
 // a mano) -- asi la Simetria tambien funciona sobre un Grupo completo,
 // incluyendo cualquier Clonador/Simetria que ya tuviera adentro.
-function mirrorEntrySubtreeInPlace(rootId) {
+function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
   const ids = getSubtreeIds(rootId);
   ids.forEach(id => {
     const e = sceneObjects.get(id);
-    e.mesh.position.x = -e.mesh.position.x;
-    e.mesh.rotation.y = -e.mesh.rotation.y;
-    e.mesh.rotation.z = -e.mesh.rotation.z;
+    e.mesh.position.setComponent(ax, -e.mesh.position.getComponent(ax));
+    const rot = [e.mesh.rotation.x, e.mesh.rotation.y, e.mesh.rotation.z].map((v, i) => (i === ax ? v : -v));
+    e.mesh.rotation.set(rot[0], rot[1], rot[2]);
     // El pelo (hair) queda afuera a proposito, igual que en el espejo de
     // una sola figura de siempre: su geometria no se vuelve a espejar (ver
     // "Pendiente" -- limitacion conocida), solo su posicion/rotacion.
     if (e.kind !== 'hair' && e.mesh.geometry && e.mesh.geometry.attributes.position) {
       const geo = e.mesh.geometry;
       const posAttr = geo.attributes.position;
-      for (let i = 0; i < posAttr.count; i++) posAttr.setX(i, -posAttr.getX(i));
+      for (let i = 0; i < posAttr.count; i++) posAttr.setComponent(i, ax, -posAttr.getComponent(i, ax));
+      if (ax !== 0) e.sculpted = true; // un cono espejado en Y ya no es "de fabrica": hay que guardar su forma
       if (geo.index) {
         const idxArr = geo.index.array;
         for (let t = 0; t < idxArr.length; t += 3) {
@@ -6770,6 +7059,7 @@ function mirrorEntrySubtreeInPlace(rootId) {
 }
 
 function pushHistory() {
+  refreshGenerators(); // si cambio la pieza original, sus copias y espejos cambian con ella
   const nextSnap = snapshotScene();
   if (historyIndex >= 0 && history[historyIndex]) {
     try {
@@ -6784,6 +7074,7 @@ function pushHistory() {
   if (history.length > 60) history.shift();
   historyIndex = history.length - 1;
   updateHistoryButtons();
+  scheduleAutosave();
 }
 
 // Mientras se esta DIBUJANDO un trazo de Curva nuevo (splineEditingId
@@ -6809,6 +7100,7 @@ undoBtn.addEventListener('click', () => {
   if (historyIndex <= 0) return;
   historyIndex--;
   restoreSnapshot(history[historyIndex]);
+  scheduleAutosave();
 });
 redoBtn.addEventListener('click', () => {
   if (toolMode === 'spline' && splineEditingId == null && splineDraftHistoryIndex < splineDraftHistory.length - 1) {
@@ -6818,6 +7110,7 @@ redoBtn.addEventListener('click', () => {
   if (historyIndex >= history.length - 1) return;
   historyIndex++;
   restoreSnapshot(history[historyIndex]);
+  scheduleAutosave();
 });
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
@@ -6826,6 +7119,7 @@ window.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey) {
     if (key === 'z') { e.preventDefault(); undoBtn.click(); return; }
     if (key === 'y') { e.preventDefault(); redoBtn.click(); return; }
+    if (key === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSelection(); else groupSelection(); return; }
     if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('back'); return; }
     if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('left'); return; }
     if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('bottom'); return; }
@@ -6834,7 +7128,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.shiftKey && key === 'd') {
     e.preventDefault();
-    if (selectedId != null) cloneObject(selectedId);
+    duplicateSelection();
     return;
   }
   if (e.shiftKey && key === 'a') {
@@ -6844,8 +7138,15 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Escape') {
+    const menuOpen = (quickAddMenu && quickAddMenu.classList.contains('open')) ||
+      (outlinerContextMenu && outlinerContextMenu.classList.contains('open'));
     closeQuickAddMenu();
     closeOutlinerContextMenu();
+    // Esc sube un nivel: de la pieza a su grupo, y del grupo a nada
+    if (!menuOpen && selectedId != null && ['translate', 'rotate', 'scale'].includes(toolMode)) {
+      const p = sceneObjects.get(selectedId).parentId;
+      selectObject(multiSelectedIds.size > 1 ? null : (p != null ? p : null));
+    }
     return;
   }
   if (e.key === 'F2') {
@@ -6875,7 +7176,7 @@ window.addEventListener('keydown', (e) => {
       runEditDelete();
     } else if (selectedId != null) {
       e.preventDefault();
-      removeObject(selectedId);
+      deleteSelection();
     }
   }
 });
@@ -6888,14 +7189,104 @@ function loadProjectsMap() {
   catch (e) { return {}; }
 }
 function saveProjectsMap(map) {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(map)); }
-  catch (e) { showToast('No se pudo guardar (¿memoria del navegador llena?).', 'error'); }
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(map)); return true; }
+  catch (e) {
+    showToast('No se pudo guardar: la memoria del navegador está llena. Usá "Guardar en PC (.3dpro)".', 'error');
+    return false;
+  }
 }
 
 function saveProjectAs(name) {
   const map = loadProjectsMap();
-  map[name] = { savedAt: Date.now(), data: snapshotScene() };
-  saveProjectsMap(map);
+  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) };
+  return saveProjectsMap(map);
+}
+
+// Nombre con el que esta guardado en el navegador el diseño que esta en
+// pantalla (null = todavia no se guardo). Sirve para avisar antes de pisar
+// OTRO diseño que ya tenga ese nombre.
+let openedProjectName = null;
+
+// Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
+// historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
+// diseño anterior, que no tiene nada que ver con este.
+function loadProjectData(name, data, edgeBands) {
+  rebuildSceneFrom(data);
+  setCurrentProjectName(name);
+  panelEdgeBands.clear();
+  if (Array.isArray(edgeBands)) edgeBands.forEach(([k, v]) => panelEdgeBands.set(k, v));
+  history = [snapshotScene()];
+  historyIndex = 0;
+  updateHistoryButtons();
+}
+
+// --- Autoguardado (IndexedDB) ---
+// Va en IndexedDB y no en localStorage para no gastar el poco espacio de los
+// diseños guardados. Guarda solo el ultimo estado, un momento despues de
+// cada cambio; al volver a abrir la app se ofrece recuperarlo.
+let autosaveTimer = null;
+
+function autosaveStore(mode, run) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('editor3d', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('autosave');
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('autosave', mode);
+      const op = run(tx.objectStore('autosave'));
+      tx.oncomplete = () => { db.close(); resolve(op.result); };
+      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+
+function writeAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  const data = history[historyIndex];
+  if (!data || !data.length) return; // no pisar lo ultimo con una escena vacia
+  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands) };
+  autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
+}
+
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(writeAutosave, 800);
+}
+
+function clearAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  // La marca queda al instante; el borrado puede no alcanzar si la app se cierra ya.
+  try { localStorage.setItem('editor3d_autosave_done', String(Date.now())); } catch {}
+  autosaveStore('readwrite', st => st.delete('last')).catch(err => console.error('Autoguardado:', err));
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && autosaveTimer) writeAutosave();
+});
+
+function offerAutosaveRecovery() {
+  autosaveStore('readonly', st => st.get('last')).then(rec => {
+    const bar = document.getElementById('recoverBar');
+    if (!rec || !Array.isArray(rec.data) || !rec.data.length || !bar) return;
+    if (rec.savedAt <= Number(localStorage.getItem('editor3d_autosave_done') || 0)) return; // ya guardado o descartado
+    const when = new Date(rec.savedAt).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' });
+    document.getElementById('recoverText').textContent = `Hay cambios sin guardar de "${rec.name}" (${when}).`;
+    bar.classList.add('show');
+    document.getElementById('recoverYesBtn').onclick = () => {
+      if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
+      loadProjectData(rec.name, rec.data, rec.edgeBands);
+      openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
+      scheduleAutosave();
+      bar.classList.remove('show');
+    };
+    document.getElementById('recoverNoBtn').onclick = () => {
+      if (!sceneObjects.size) clearAutosave();
+      bar.classList.remove('show');
+    };
+  }).catch(err => console.error('Autoguardado:', err));
 }
 
 function renderProjectListModal() {
@@ -6917,13 +7308,9 @@ function renderProjectListModal() {
     openRowBtn.textContent = '📂';
     openRowBtn.title = 'Abrir';
     openRowBtn.addEventListener('click', () => {
-      rebuildSceneFrom(map[name].data);
-      // Cargar un proyecto arranca un historial de deshacer nuevo — no
-      // tendría sentido "deshacer" hasta el diseño anterior que ni tiene
-      // que ver con este.
-      history = [snapshotScene()];
-      historyIndex = 0;
-      updateHistoryButtons();
+      loadProjectData(name, map[name].data, map[name].edgeBands);
+      openedProjectName = name;
+      clearAutosave();
       openModal.classList.remove('show');
     });
     row.appendChild(openRowBtn);
@@ -6937,6 +7324,7 @@ function renderProjectListModal() {
       const m = loadProjectsMap();
       delete m[name];
       saveProjectsMap(m);
+      if (openedProjectName === name) openedProjectName = null;
       renderProjectListModal();
     });
     row.appendChild(delRowBtn);
@@ -6960,8 +7348,13 @@ function setCurrentProjectName(name) {
 saveBtn.addEventListener('click', () => {
   const raw = prompt('Nombre del proyecto (navegador):', currentProjectName);
   if (raw == null) return;
-  const clean = setCurrentProjectName(raw);
-  saveProjectAs(clean);
+  const clean = String(raw).trim() || 'Mi diseño';
+  if (clean !== openedProjectName && loadProjectsMap()[clean] &&
+      !confirm(`Ya hay otro diseño guardado como "${clean}". ¿Reemplazarlo?`)) return;
+  if (!saveProjectAs(clean)) return;
+  setCurrentProjectName(clean);
+  openedProjectName = clean;
+  clearAutosave();
   showToast(`Guardado en navegador: "${clean}"`, 'success');
 });
 openBtn.addEventListener('click', () => {
@@ -7007,7 +7400,7 @@ function exportToOBJ() {
   let uvOffset = 1;
 
   sceneObjects.forEach((entry, id) => {
-    if (!entry.visible || entry.kind === 'null' || isLightKind(entry.kind) || !entry.mesh) return;
+    if (!entry.visible || isAncestorHidden(entry) || entry.kind === 'null' || isLightKind(entry.kind) || !entry.mesh) return;
 
     const mesh = entry.mesh;
     const name = entry.name || (KIND_LABEL[entry.kind] + '_' + id);
@@ -7138,7 +7531,7 @@ exportJsonBtn.addEventListener('click', () => {
   if (raw == null) return;
   const clean = setCurrentProjectName(raw);
   const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
-  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene() }, null, 2);
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -7163,11 +7556,8 @@ importJsonInput.addEventListener('change', (e) => {
       const data = parsed.data || parsed;
       if (Array.isArray(data)) {
         const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
-        setCurrentProjectName(baseName);
-        rebuildSceneFrom(data);
-        history = [snapshotScene()];
-        historyIndex = 0;
-        updateHistoryButtons();
+        loadProjectData(baseName, data, parsed.edgeBands);
+        openedProjectName = null;
         showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
       } else {
         showToast('Archivo de proyecto no válido.', 'error');
@@ -7205,7 +7595,26 @@ const raycaster = new THREE.Raycaster();
 raycaster.params.Line.threshold = 6; // las Curvas/Splines ahora se ven como una linea fina -- sin esto serian casi imposibles de tocar con el dedo
 const pointer = new THREE.Vector2();
 
-function onPick(clientX, clientY) {
+// Que se elige al tocar una figura que esta dentro de grupos: un toque elige
+// el mueble entero, doble toque entra un nivel. Si ya se esta trabajando
+// adentro de un grupo, un toque elige a sus vecinas directamente.
+let lastPick = { time: 0, x: 0, y: 0 };
+function pickLevel(leafId, isDouble) {
+  const gen = generatorOfCopy(leafId);
+  const chain = [];
+  for (let e = sceneObjects.get(gen != null ? gen : leafId); e && chain.length < 50; e = sceneObjects.get(e.parentId)) chain.unshift(e.id);
+  if (gen != null) chain.push(generatorSourceId(sceneObjects.get(gen))); // doble toque en una copia: su original
+  const at = chain.indexOf(selectedId);
+  if (at !== -1) return chain[isDouble ? Math.min(at + 1, chain.length - 1) : at];
+  const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const near = sel && sel.parentId != null ? chain.find(id => sceneObjects.get(id).parentId === sel.parentId) : undefined;
+  return near !== undefined ? near : chain[0];
+}
+
+function onPick(clientX, clientY, ev) {
+  const now = performance.now();
+  const isDouble = now - lastPick.time < 380 && Math.hypot(clientX - lastPick.x, clientY - lastPick.y) < 16;
+  lastPick = { time: now, x: clientX, y: clientY };
   let rect, cam;
   if (fourViewMode) {
     const q = quadrantAt(clientX, clientY);
@@ -7218,11 +7627,17 @@ function onPick(clientX, clientY) {
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible).map(o => o.pickMesh);
+  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o)).map(o => o.pickMesh);
   const hits = raycaster.intersectObjects(pickable, false);
   if (hits.length) {
     const ownerId = hits[0].object.userData.ownerId;
-    selectObject(ownerId != null ? ownerId : null);
+    if (ownerId == null) selectObject(null);
+    else if (toolMode === 'sculpt') selectObject(ownerId);
+    else {
+      const target = pickLevel(ownerId, isDouble);
+      if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
+      else { multiSelectedIds.clear(); selectObject(target); }
+    }
   } else if (toolMode !== 'sculpt') {
     // en modo Esculpir, tocar el fondo es para orbitar y ver otro angulo --
     // no tiene que deseleccionar la figura que se esta esculpiendo.
@@ -7313,7 +7728,7 @@ function nextHairPoint(clientX, clientY) {
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible).map(o => o.pickMesh);
+  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o)).map(o => o.pickMesh);
   const hits = raycaster.intersectObjects(pickable, false);
   if (hits.length) {
     hairRefDistance = hits[0].distance;
@@ -8539,7 +8954,7 @@ function syncSymmetryMirrorsFor(srcId) {
       // Igual que en animate(): que eje espejar lo dice symAxis del Nulo de
       // Simetria (padre de este espejo), no siempre X. El orden de los
       // triangulos (winding) ya quedo arreglado una vez al crear/rearmar el
-      // espejo (remirrorSymmetry) y no cambia al esculpir, asi que aca solo
+      // espejo (rebuildMirror) y no cambia al esculpir, asi que aca solo
       // hace falta invertir la componente del eje correcto por vertice.
       const symEntry = e.parentId != null ? sceneObjects.get(e.parentId) : null;
       const ax = symAxisIndex(symEntry ? symEntry.symAxis : 'x');
@@ -8564,7 +8979,7 @@ function syncSymmetryMirrorsFor(srcId) {
         // sincronizo este espejo. Copiar por indice ya no tiene sentido
         // con topologias distintas -- se clona la geometria ACTUAL de la
         // fuente entera y se la vuelve a espejar de cero, mismo mecanismo
-        // que remirrorSymmetry() usa al cambiar de eje.
+        // que rebuildMirror() usa al cambiar de eje.
         const geo = buildMirroredGeometry(srcEntry.mesh.geometry, ax);
         e.mesh.geometry.dispose();
         e.mesh.geometry = geo;
@@ -9326,7 +9741,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     handleRigModePick(e.clientX, e.clientY);
     return;
   }
-  onPick(e.clientX, e.clientY);
+  onPick(e.clientX, e.clientY, e);
 });
 
 // En modo "4 vistas", antes de que OrbitControls/TransformControls procesen
@@ -9928,7 +10343,7 @@ function setMode(mode) {
     transform.setMode(mode);
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
-      if (entry) transform.attach(entry.mesh);
+      if (entry) syncTransformGizmo(entry);
     }
   }
   updateHandles(selectedId);
@@ -10322,6 +10737,38 @@ function renderFourView() {
   transformHelper.updateMatrixWorld();
 }
 
+function syncMirrorTransform(entry) {
+  const srcEntry = sceneObjects.get(entry.isMirrorOf);
+  // El Nulo de Simetria (padre de este espejo) guarda que eje usar
+  // (symAxis) y cuanta separacion extra del centro pedir (symOffset) --
+  // antes esto se leia en ningun lado y siempre se espejaba fijo sobre X
+  // sin separacion, por eso "Eje de Espejo" y "Separacion Centro" no
+  // hacian nada visible.
+  const symEntry = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  const ax = symAxisIndex(symEntry ? symEntry.symAxis : 'x');
+  const offset = (symEntry && symEntry.symOffset) ? symEntry.symOffset : 0;
+  // Mirror position: invertir SOLO el eje elegido, y sumarle la separacion
+  // pedida hacia el mismo lado en el que ya esta el original (o hacia +
+  // si el original esta justo en el centro, offset 0 en ese eje).
+  const srcP = [srcEntry.mesh.position.x, srcEntry.mesh.position.y, srcEntry.mesh.position.z];
+  const side = Math.sign(srcP[ax]) || 1;
+  const mirrorP = srcP.slice();
+  mirrorP[ax] = -srcP[ax] - side * offset;
+  entry.mesh.position.set(mirrorP[0], mirrorP[1], mirrorP[2]);
+  // Mirror rotation: negar los DOS componentes que no son el eje elegido
+  // (el mismo truco que antes, pero generalizado: espejar sobre X negaba
+  // Y/Z, espejar sobre Y negaria X/Z, espejar sobre Z negaria X/Y).
+  const srcR = [srcEntry.mesh.rotation.x, srcEntry.mesh.rotation.y, srcEntry.mesh.rotation.z];
+  const mirrorR = srcR.map((v, i) => (i === ax ? v : -v));
+  entry.mesh.rotation.set(mirrorR[0], mirrorR[1], mirrorR[2]);
+  // Mirror scale: positive scale (no negative scale culling)
+  entry.mesh.scale.set(
+    srcEntry.mesh.scale.x,
+    srcEntry.mesh.scale.y,
+    srcEntry.mesh.scale.z
+  );
+}
+
 function animate() {
   requestAnimationFrame(animate);
   orbit.update();
@@ -10349,34 +10796,7 @@ function animate() {
     if (!entry.isMirrorOf) return;
     const srcEntry = sceneObjects.get(entry.isMirrorOf);
     if (!srcEntry) return;
-    // El Nulo de Simetria (padre de este espejo) guarda que eje usar
-    // (symAxis) y cuanta separacion extra del centro pedir (symOffset) --
-    // antes esto se leia en ningun lado y siempre se espejaba fijo sobre X
-    // sin separacion, por eso "Eje de Espejo" y "Separacion Centro" no
-    // hacian nada visible.
-    const symEntry = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
-    const ax = symAxisIndex(symEntry ? symEntry.symAxis : 'x');
-    const offset = (symEntry && symEntry.symOffset) ? symEntry.symOffset : 0;
-    // Mirror position: invertir SOLO el eje elegido, y sumarle la separacion
-    // pedida hacia el mismo lado en el que ya esta el original (o hacia +
-    // si el original esta justo en el centro, offset 0 en ese eje).
-    const srcP = [srcEntry.mesh.position.x, srcEntry.mesh.position.y, srcEntry.mesh.position.z];
-    const side = Math.sign(srcP[ax]) || 1;
-    const mirrorP = srcP.slice();
-    mirrorP[ax] = -srcP[ax] - side * offset;
-    entry.mesh.position.set(mirrorP[0], mirrorP[1], mirrorP[2]);
-    // Mirror rotation: negar los DOS componentes que no son el eje elegido
-    // (el mismo truco que antes, pero generalizado: espejar sobre X negaba
-    // Y/Z, espejar sobre Y negaria X/Z, espejar sobre Z negaria X/Y).
-    const srcR = [srcEntry.mesh.rotation.x, srcEntry.mesh.rotation.y, srcEntry.mesh.rotation.z];
-    const mirrorR = srcR.map((v, i) => (i === ax ? v : -v));
-    entry.mesh.rotation.set(mirrorR[0], mirrorR[1], mirrorR[2]);
-    // Mirror scale: positive scale (no negative scale culling)
-    entry.mesh.scale.set(
-      srcEntry.mesh.scale.x,
-      srcEntry.mesh.scale.y,
-      srcEntry.mesh.scale.z
-    );
+    syncMirrorTransform(entry);
     if (srcEntry.mesh.material && entry.mesh.material) {
       // Una Calcomania extruida tiene DOS materiales (frente y lados, ver
       // applyDecalExtrusion) -- se emparejan por indice para que cada uno
@@ -10434,6 +10854,7 @@ animate();
 syncCanvasTop(); // deja el alto del canvas acorde a la barra de arriba (2 o 3 filas) y los limites de orthoCam listos
 setView('perspective');
 pushHistory(); // estado inicial (escena vacía), para poder deshacer hasta el principio
+offerAutosaveRecovery();
 
 // --- PWA: registrar el service worker para que se pueda instalar ---
 if ('serviceWorker' in navigator) {
@@ -10511,7 +10932,7 @@ if (arrayCloneBtn) {
       const blockedIds = new Set(getSubtreeIds(selectedId));
       let hasTarget = false;
       sceneObjects.forEach(cand => {
-        if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+        if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || generatorOfCopy(cand.id) != null) return;
         hasTarget = true;
         const opt = document.createElement('option');
         opt.value = String(cand.id);
@@ -10547,271 +10968,93 @@ function cloneEntryAt(src, positionWorld) {
   const newId = deepCloneSubtree(src.id);
   const clone = sceneObjects.get(newId);
   clone.mesh.position.copy(positionWorld);
-  clone.name = src.name ? src.name + ' (copia)' : clone.name;
+  clone.name = src.name ? baseName(src.name) + ' (copia)' : clone.name;
   return newId;
 }
 
-// Create a Null group, center its pivot on all children, and parent all given IDs into it
-function groupIds(ids, groupName, metadata = {}) {
-  const nullBuilt = buildObject('null', undefined, {});
-
-  // Calcular el centro geométrico de todas las figuras
-  const groupBBox = new THREE.Box3();
-  ids.forEach(id => {
-    const e = sceneObjects.get(id);
-    if (e) groupBBox.expandByObject(e.mesh);
-  });
-  const center = new THREE.Vector3();
-  groupBBox.getCenter(center);
-  nullBuilt.node.position.copy(center);
-
-  scene.add(nullBuilt.node);
-  const nullId = objIdCounter++;
-  nullBuilt.pickMesh.userData.ownerId = nullId;
-  const nullEntry = {
-    id: nullId, kind: 'null', mesh: nullBuilt.node, pickMesh: nullBuilt.pickMesh,
-    visible: true, parentId: null, sculpted: false,
-    name: groupName, collapsed: false,
-    ...metadata
+// Crea el Clonador en el mismo grupo donde estaba la pieza, con la pieza
+// adentro, y arma las copias.
+function createCloner(srcId, meta) {
+  const src = sceneObjects.get(srcId);
+  const built = buildObject('null', undefined, {});
+  parentNodeOf(src.parentId).add(built.node);
+  built.node.position.copy(src.mesh.position);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  const cloner = {
+    id, kind: 'null', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: src.parentId, sculpted: false, name: null, collapsed: false,
+    clonerSourceId: srcId, clonerChildIds: [], ...meta
   };
-  sceneObjects.set(nullId, nullEntry);
+  sceneObjects.set(id, cloner);
+  reorderEntry(id, srcId, true);
+  reparentEntry(src, id);
+  const p = src.mesh.position;
+  cloner.clonerOriginLocal = { x: p.x, y: p.y, z: p.z };
+  cloner.clonerOriginQuat = src.mesh.quaternion.toArray();
+  updateClonerLive(cloner);
+  selectObject(id);
+  pushHistory();
+}
 
-  ids.forEach(id => {
-    const e = sceneObjects.get(id);
-    if (!e) return;
-    nullBuilt.node.attach(e.mesh);
-    e.parentId = nullId;
-  });
-  return nullId;
+function numField(id, fallback) {
+  const v = parseFloat(document.getElementById(id).value);
+  return Number.isFinite(v) ? v : fallback; // 0 es un valor valido
 }
 
 if (arrayApplyBtn) {
   arrayApplyBtn.addEventListener('click', () => {
-    const src = sceneObjects.get(selectedId);
-    if (!src) { arrayModal.classList.remove('show'); return; }
-
-    const mode  = arrayMode.value;
-    const count = Math.max(1, Math.min(250, parseInt(arrayCount.value) || 3));
-    const srcPos = new THREE.Vector3();
-    src.mesh.getWorldPosition(srcPos);
-    const srcLabel = src.name || KIND_LABEL[src.kind] || src.kind;
-
-    const createdIds = [selectedId]; // include original
+    arrayModal.classList.remove('show');
+    const srcId = selectedId != null ? wholeUnits([selectedId])[0] : null;
+    if (srcId == null) return;
+    const mode = arrayMode.value;
+    const meta = { clonerMode: mode, clonerCount: Math.max(1, Math.min(250, parseInt(arrayCount.value) || 3)) };
 
     if (mode === 'linear') {
-      const ox = parseFloat(document.getElementById('arrayOffsetX').value) || 80;
-      const oy = parseFloat(document.getElementById('arrayOffsetY').value) || 0;
-      const oz = parseFloat(document.getElementById('arrayOffsetZ').value) || 0;
-      const origWorld = srcPos.clone();
-      const origQuat = src.mesh.quaternion.toArray();
-      for (let i = 1; i <= count; i++) {
-        const pos = srcPos.clone().add(new THREE.Vector3(ox * i, oy * i, oz * i));
-        createdIds.push(cloneEntryAt(src, pos));
+      meta.sepX = numField('arrayOffsetX', 80);
+      meta.sepY = numField('arrayOffsetY', 0);
+      meta.sepZ = numField('arrayOffsetZ', 0);
+      if (!meta.sepX && !meta.sepY && !meta.sepZ) {
+        showToast('Poné una separación en X, Y o Z: con todo en 0 las copias quedan encimadas.', 'error');
+        arrayModal.classList.add('show');
+        return;
       }
-      const nullId = groupIds(createdIds, `🔁 Lineal (${srcLabel})`, {
-        clonerMode: 'linear',
-        clonerCount: count,
-        clonerSourceId: selectedId,
-        clonerChildIds: createdIds.filter(id => id !== selectedId),
-        sepX: ox,
-        sepY: oy,
-        sepZ: oz
-      });
-      const nullEntry = sceneObjects.get(nullId);
-      if (nullEntry) {
-        const lc = nullEntry.mesh.worldToLocal(origWorld);
-        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
-        nullEntry.clonerOriginQuat = origQuat;
-      }
-      renderLayerList();
-      selectObject(nullId);
-      pushHistory();
-
     } else if (mode === 'circular') {
-      const radius   = parseFloat(document.getElementById('arrayRadius').value) || 120;
-      const axis     = document.getElementById('arrayAxis').value;
-      const doRotate = document.getElementById('arrayRotateCopies').checked;
+      meta.radius = numField('arrayRadius', 120);
+      meta.clonerAxis = document.getElementById('arrayAxis').value;
+      meta.rotCopies = document.getElementById('arrayRotateCopies').checked;
       const rotAxisEl = document.getElementById('arrayRotAxis');
-      const rotAxis  = rotAxisEl ? rotAxisEl.value : axis;
-      const total    = count + 1; // include original position
-      const angleStep = (Math.PI * 2) / total;
-
-      const circleCenter = srcPos.clone();
-      const origQuat = src.mesh.quaternion.toArray();
-
-      // Reposition the original to first slot on the circle
-      src.mesh.position.copy(circularSlotPosition(circleCenter, axis, radius, 0));
-
-      for (let i = 1; i < total; i++) {
-        const a = angleStep * i;
-        const pos = circularSlotPosition(circleCenter, axis, radius, a);
-        const newId = cloneEntryAt(src, pos);
-        if (doRotate) {
-          const e = sceneObjects.get(newId);
-          if (e) {
-            if (rotAxis === 'x') e.mesh.rotation.x = src.mesh.rotation.x + a;
-            else if (rotAxis === 'z') e.mesh.rotation.z = src.mesh.rotation.z + a;
-            else e.mesh.rotation.y = src.mesh.rotation.y + a;
-          }
-        }
-        createdIds.push(newId);
-      }
-      const nullId = groupIds(createdIds, `🔁 Circular (${srcLabel})`, {
-        clonerMode: 'circular',
-        clonerCount: count,
-        clonerSourceId: selectedId,
-        clonerChildIds: createdIds.filter(id => id !== selectedId),
-        radius: radius,
-        rotCopies: doRotate,
-        clonerAxis: axis,
-        clonerRotAxis: rotAxis,
-        circleCenter: { x: circleCenter.x, y: circleCenter.y, z: circleCenter.z }
-      });
-      const nullEntry = sceneObjects.get(nullId);
-      if (nullEntry) {
-        const lc = nullEntry.mesh.worldToLocal(circleCenter.clone());
-        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
-        nullEntry.clonerOriginQuat = origQuat;
-      }
-      renderLayerList();
-      selectObject(nullId);
-      pushHistory();
-
+      meta.clonerRotAxis = rotAxisEl ? rotAxisEl.value : meta.clonerAxis;
     } else if (mode === 'grid') {
-      const gx = Math.max(1, parseInt(document.getElementById('arrayGridX').value) || 3);
-      const gz = Math.max(1, parseInt(document.getElementById('arrayGridZ').value) || 3);
-      const gy = Math.max(1, parseInt(document.getElementById('arrayGridY').value) || 1);
-      const sx = parseFloat(document.getElementById('arrayGridSepX').value) || 80;
-      const sz = parseFloat(document.getElementById('arrayGridSepZ').value) || 80;
-      const sy = parseFloat(document.getElementById('arrayGridSepY').value) || 80;
-      const gridRotDegEl = document.getElementById('arrayGridRotDeg');
-      const gridRotAxisEl = document.getElementById('arrayGridRotAxis');
-      const gridRotDeg = gridRotDegEl ? (parseFloat(gridRotDegEl.value) || 0) : 0;
-      const gridRotAxis = gridRotAxisEl ? gridRotAxisEl.value : 'y';
-      const gridRotRad = gridRotDeg * Math.PI / 180;
-      const gridCenter = srcPos.clone();
-      const origQuat = src.mesh.quaternion.toArray();
-      const startX = srcPos.x - (gx - 1) * sx / 2;
-      const startY = srcPos.y;
-      const startZ = srcPos.z - (gz - 1) * sz / 2;
-      let slot0World = null;
-      let first = true;
-      for (let iy = 0; iy < gy; iy++) {
-        for (let iz = 0; iz < gz; iz++) {
-          for (let ix = 0; ix < gx; ix++) {
-            const pos = new THREE.Vector3(startX + ix * sx, startY + iy * sy, startZ + iz * sz);
-            if (first) { slot0World = pos; first = false; continue; }
-            const newId = cloneEntryAt(src, pos);
-            if (gridRotRad) {
-              const e = sceneObjects.get(newId);
-              if (e) {
-                if (gridRotAxis === 'x') e.mesh.rotation.x = src.mesh.rotation.x + gridRotRad;
-                else if (gridRotAxis === 'z') e.mesh.rotation.z = src.mesh.rotation.z + gridRotRad;
-                else e.mesh.rotation.y = src.mesh.rotation.y + gridRotRad;
-              }
-            }
-            createdIds.push(newId);
-          }
-        }
-      }
-      if (slot0World) {
-        src.mesh.position.copy(slot0World);
-        if (gridRotRad) {
-          if (gridRotAxis === 'x') src.mesh.rotation.x += gridRotRad;
-          else if (gridRotAxis === 'z') src.mesh.rotation.z += gridRotRad;
-          else src.mesh.rotation.y += gridRotRad;
-        }
-      }
-      const nullId = groupIds(createdIds, `🔁 Cuadrícula (${srcLabel})`, {
-        clonerMode: 'grid',
-        clonerCount: Math.max(0, gx * gy * gz - 1),
-        clonerSourceId: selectedId,
-        clonerChildIds: createdIds.filter(id => id !== selectedId),
-        sepX: 80,
-        sepY: 0,
-        sepZ: 0,
-        gridSepX: sx,
-        gridSepY: sy,
-        gridSepZ: sz,
-        gridX: gx,
-        gridY: gy,
-        gridZ: gz,
-        gridRotDeg: gridRotDeg,
-        gridRotAxis: gridRotAxis
-      });
-      const nullEntry = sceneObjects.get(nullId);
-      if (nullEntry) {
-        const lc = nullEntry.mesh.worldToLocal(gridCenter);
-        nullEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
-        nullEntry.clonerOriginQuat = origQuat;
-      }
-      renderLayerList();
-      selectObject(nullId);
-      pushHistory();
+      meta.gridX = Math.max(1, Math.round(numField('arrayGridX', 3)));
+      meta.gridY = Math.max(1, Math.round(numField('arrayGridY', 1)));
+      meta.gridZ = Math.max(1, Math.round(numField('arrayGridZ', 3)));
+      meta.gridSepX = numField('arrayGridSepX', 80);
+      meta.gridSepY = numField('arrayGridSepY', 80);
+      meta.gridSepZ = numField('arrayGridSepZ', 80);
+      meta.gridRotDeg = numField('arrayGridRotDeg', 0);
+      meta.gridRotAxis = document.getElementById('arrayGridRotAxis').value;
+      meta.clonerCount = meta.gridX * meta.gridY * meta.gridZ - 1;
     } else if (mode === 'spline') {
-      const targetId = arraySplineTarget && arraySplineTarget.value ? parseInt(arraySplineTarget.value, 10) : null;
-      const targetSpline = targetId != null ? sceneObjects.get(targetId) : null;
-      if (!targetSpline || !targetSpline.splinePoints || targetSpline.splinePoints.length < 2) {
+      const target = sceneObjects.get(parseInt(arraySplineTarget && arraySplineTarget.value, 10));
+      if (!target || !target.splinePoints || target.splinePoints.length < 2) {
         showToast('Dibujá primero una Curva para clonar sobre ella.', 'error');
-        arrayModal.classList.remove('show');
         return;
       }
-      const align = arraySplineAlign ? arraySplineAlign.checked : true;
-      const origWorld = srcPos.clone();
-      const origQuat = src.mesh.quaternion.toArray();
-      const nullId = groupIds([selectedId], `🔁 Sobre Curva (${srcLabel})`, {
-        clonerMode: 'spline',
-        clonerCount: count,
-        clonerSourceId: selectedId,
-        clonerChildIds: [],
-        clonerSplineId: targetId,
-        clonerSplineAlign: align
-      });
-      const clonerEntry = sceneObjects.get(nullId);
-      if (clonerEntry) {
-        const lc = clonerEntry.mesh.worldToLocal(origWorld);
-        clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
-        clonerEntry.clonerOriginQuat = origQuat;
-      }
-      updateClonerLive(clonerEntry);
-      renderLayerList();
-      selectObject(nullId);
-      pushHistory();
+      meta.clonerSplineId = target.id;
+      meta.clonerSplineAlign = arraySplineAlign ? arraySplineAlign.checked : true;
     } else if (mode === 'object') {
-      const targetId = arrayObjTarget && arrayObjTarget.value ? parseInt(arrayObjTarget.value, 10) : null;
-      const targetObj = targetId != null ? sceneObjects.get(targetId) : null;
-      if (!targetObj || !targetObj.mesh) {
+      const target = sceneObjects.get(parseInt(arrayObjTarget && arrayObjTarget.value, 10));
+      if (!target) {
         showToast('Elegí otro objeto sólido (ej: Esfera) para clonar encima.', 'error');
-        arrayModal.classList.remove('show');
         return;
       }
-      const distMode = arrayObjDist ? arrayObjDist.value : 'vertices';
-      const align = arrayObjAlign ? arrayObjAlign.checked : true;
-      const origWorld = srcPos.clone();
-      const origQuat = src.mesh.quaternion.toArray();
-      const nullId = groupIds([selectedId], `🔁 Sobre Objeto (${srcLabel})`, {
-        clonerMode: 'object',
-        clonerCount: count,
-        clonerSourceId: selectedId,
-        clonerChildIds: [],
-        clonerObjId: targetId,
-        clonerObjDist: distMode,
-        clonerObjAlign: align,
-        clonerObjOffset: 0
-      });
-      const clonerEntry = sceneObjects.get(nullId);
-      if (clonerEntry) {
-        const lc = clonerEntry.mesh.worldToLocal(origWorld);
-        clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
-        clonerEntry.clonerOriginQuat = origQuat;
-      }
-      updateClonerLive(clonerEntry);
-      renderLayerList();
-      selectObject(nullId);
-      pushHistory();
+      meta.clonerObjId = target.id;
+      meta.clonerObjDist = arrayObjDist ? arrayObjDist.value : 'vertices';
+      meta.clonerObjAlign = arrayObjAlign ? arrayObjAlign.checked : true;
+      meta.clonerObjOffset = 0;
     }
-
-    arrayModal.classList.remove('show');
+    createCloner(srcId, meta);
   });
 }
 
@@ -10830,21 +11073,7 @@ function updateLockBtn(id) {
 }
 
 if (lockToggleBtn) {
-  lockToggleBtn.addEventListener('click', () => {
-    if (selectedId == null) return;
-    const entry = sceneObjects.get(selectedId);
-    if (!entry) return;
-    entry.locked = !entry.locked;
-    if (entry.locked) {
-      transform.detach();
-      handleGroup.visible = false;
-    } else {
-      syncTransformGizmo(entry);
-      updateHandles(selectedId);
-    }
-    updateLockBtn(selectedId);
-    pushHistory();
-  });
+  lockToggleBtn.addEventListener('click', () => { if (selectedId != null) toggleObjectLock(selectedId); });
 }
 
 transform.addEventListener('mouseDown', () => {
@@ -10902,58 +11131,6 @@ window.addEventListener('keyup', e => {
     if (altDragTooltip) altDragTooltip.style.display = 'none';
   }
 });
-
-function cloneEntryByEntry(src) {
-  // Nota: igual que ya pasaba con la textura de una Calcomania (limitacion
-  // conocida, ver "Pendiente"), Alt+arrastrar para duplicar tampoco conserva
-  // la Extrusion -- usa solo "la" materia (frente, si es un array) para no
-  // romper con .color.getHex() sobre un array.
-  const srcMat = src.mesh.material ? getFrontMaterial(src) : null;
-  const colorHex = srcMat ? srcMat.color.getHex() : undefined;
-  const opts = {
-    roughness: srcMat ? srcMat.roughness : undefined,
-    metalness: srcMat ? srcMat.metalness : undefined,
-    opacity:   srcMat ? srcMat.opacity   : undefined,
-    wireframe: srcMat ? srcMat.wireframe : undefined,
-  };
-  if (isCustomGeomKind(src.kind)) opts.geometryData = serializeGeometry(src.mesh.geometry);
-  const built = buildObject(src.kind, colorHex, opts);
-  built.node.position.copy(src.mesh.position);
-  built.node.rotation.copy(src.mesh.rotation);
-  built.node.scale.copy(src.mesh.scale);
-  if (!isCustomGeomKind(src.kind)) copySculptIfAny(src, built.node);
-  const parentEntry = src.parentId != null ? sceneObjects.get(src.parentId) : null;
-  if (parentEntry) { parentEntry.mesh.attach(built.node); } else { scene.add(built.node); }
-  const newId = objIdCounter++;
-  built.pickMesh.userData.ownerId = newId;
-  sceneObjects.set(newId, {
-    id: newId, kind: src.kind, mesh: built.node, pickMesh: built.pickMesh,
-    visible: true, parentId: src.parentId, sculpted: !!src.sculpted,
-    name: src.name ? src.name + ' (copia)' : null, collapsed: false
-  });
-  renderLayerList();
-  return newId;
-}
-
-wrap.addEventListener('pointerdown', (e) => {
-  if (!altKeyHeld || toolMode !== 'translate' || selectedId == null) return;
-  const entry = sceneObjects.get(selectedId);
-  if (!entry || entry.locked || entry.kind === 'null') return;
-  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
-  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((e.clientY - rect.top)  / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, cam);
-  const allPick = [];
-  sceneObjects.forEach(ent => { if (ent.pickMesh) allPick.push(ent.pickMesh); });
-  const hits = raycaster.intersectObjects(allPick, false);
-  if (!hits.length || hits[0].object.userData.ownerId !== selectedId) return;
-  e.stopPropagation();
-  const newId = cloneEntryByEntry(entry);
-  selectObject(newId);
-  altKeyHeld = false;
-  if (altDragTooltip) altDragTooltip.style.display = 'none';
-  pushHistory();
-}, { capture: true });
 
 // =====================================================================
 // FEATURE 4: LISTA DE PIEZAS
@@ -11043,13 +11220,14 @@ document.querySelectorAll('.exact-nudge-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     if (selectedId == null) return;
     const entry = sceneObjects.get(selectedId);
-    if (!entry || entry.locked) return;
+    if (!entry || isLocked(entry)) return;
     const axis = btn.dataset.nudgeAxis;
     const dir = parseFloat(btn.dataset.nudgeDir) || 1;
     const rawStep = parseFloat(exactStepInput && exactStepInput.value);
     if (!Number.isFinite(rawStep) || rawStep <= 0) return;
     const stepMm = (displayUnit === 'cm' ? rawStep * 10 : rawStep) * dir;
-    entry.mesh.position[axis] += stepMm;
+    dropNested(selectionIds()).map(id => sceneObjects.get(id)).filter(e => !isLocked(e))
+      .forEach(e => { e.mesh.position[axis] += stepMm; });
     updateTransformInputs();
     updateHandles(selectedId);
     refreshSplinePointHandles();
@@ -11062,14 +11240,13 @@ if (floorGapInput) {
   const applyFloorHeight = () => {
     if (selectedId == null) return;
     const entry = sceneObjects.get(selectedId);
-    if (!entry || entry.locked || !entry.mesh) return;
+    if (!entry || isLocked(entry)) return;
     const raw = parseFloat(floorGapInput.value);
     if (!Number.isFinite(raw)) return;
     const targetMinY = displayUnit === 'cm' ? raw * 10 : raw;
-    entry.mesh.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(entry.mesh);
-    const diff = targetMinY - box.min.y;
-    entry.mesh.position.y += diff;
+    const box = entryWorldBox(entry);
+    if (box.isEmpty()) return;
+    moveEntryWorld(entry, 0, targetMinY - box.min.y, 0);
     updateTransformInputs();
     updateHandles(selectedId);
     refreshDependentCloners(entry.id);
@@ -11081,12 +11258,19 @@ if (floorGapInput) {
 function buildPartsList() {
   const rows = [];
   sceneObjects.forEach(entry => {
-    if (!entry.visible || entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
+    if (!entry.visible || isAncestorHidden(entry)) return;
+    if (entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
     if (!entry.mesh.geometry) return;
-    entry.mesh.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(entry.mesh);
-    const sz  = box.getSize(new THREE.Vector3());
-    rows.push({ name: entry.name || KIND_LABEL[entry.kind] || entry.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
+    // Se mide en los ejes de la propia tabla: con la caja del mundo, una
+    // repisa girada salia mas grande de lo que es.
+    entry.mesh.updateWorldMatrix(true, false);
+    if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+    const ws = new THREE.Vector3().setFromMatrixScale(entry.mesh.matrixWorld);
+    const sz = entry.mesh.geometry.boundingBox.getSize(new THREE.Vector3()).multiply(ws);
+    // Una copia se llama como su original, para que salgan juntas en la lista
+    const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+    const named = (isGenerator(parent) && sceneObjects.get(generatorSourceId(parent))) || entry;
+    rows.push({ name: named.name || KIND_LABEL[entry.kind] || entry.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
   });
   return rows;
 }
@@ -11145,7 +11329,7 @@ function showPartsList() {
       const col = getPanelColor(p.id);
       const bk = panelBandKey(p);
       const curBand = panelEdgeBands.get(bk) || 'none';
-      html += `<tr class="parts-row" data-panel-id="${p.id}"><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${p.etiqueta}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${bk}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
+      html += `<tr class="parts-row" data-panel-id="${p.id}"><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${esc(p.etiqueta)}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${esc(bk)}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
     });
     html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas. <span style="color:#777;">(Toca una fila o pieza para resaltarla)</span></div>`;
     partsListContent.innerHTML = html;
@@ -11154,6 +11338,7 @@ function showPartsList() {
       sel.addEventListener('click', (e) => e.stopPropagation());
       sel.addEventListener('change', () => {
         panelEdgeBands.set(sel.dataset.bandKey, sel.value);
+        scheduleAutosave();
         updateEdgeBandSummary(extractGroupedPanels(buildPartsList()));
         if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
       });
@@ -11276,13 +11461,13 @@ if (partsPrintBtn) {
       const mode = panelEdgeBands.get(panelBandKey(p)) || 'none';
       const opt = EDGE_BAND_OPTIONS.find(o => o.id === mode) || EDGE_BAND_OPTIONS[0];
       totalBandM += computeEdgeBandMeters(p, mode);
-      return `<tr><td>${i+1}</td><td>${p.etiqueta}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td><td>${opt.label}</td></tr>`;
+      return `<tr><td>${i+1}</td><td>${esc(p.etiqueta)}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td><td>${opt.label}</td></tr>`;
     }).join('');
     const svgsHtml = planchaSvgContainer ? planchaSvgContainer.innerHTML : '';
     const summaryTxt = planchaResultSummary ? planchaResultSummary.textContent : '';
     const win = window.open('', '_blank', 'width=960,height=780');
     if (!win) { showToast('Permite ventanas emergentes para imprimir/PDF.', 'info'); return; }
-    win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Despiece - ${currentProjectName}</title>
+    win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Despiece - ${esc(currentProjectName)}</title>
       <style>
         body { font-family: Arial, sans-serif; color: #111; margin: 20px; }
         h1 { font-size: 20px; margin: 0 0 6px; }
@@ -11293,7 +11478,7 @@ if (partsPrintBtn) {
         svg { max-width: 100% !important; max-height: none !important; background: #fff !important; margin-bottom: 12px; }
         @media print { button { display: none; } body { margin: 8mm; } }
       </style></head><body>
-      <h1>Despiece y Plano de Corte — ${currentProjectName}</h1>
+      <h1>Despiece y Plano de Corte — ${esc(currentProjectName)}</h1>
       <div class="sub">${summaryTxt}${totalBandM > 0 ? ` · Tapacanto: ${totalBandM.toFixed(2)} m (+10%: ${(totalBandM * 1.1).toFixed(2)} m)` : ''}</div>
       <table><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Espesor</th><th>Tapacanto</th></tr></thead><tbody>${rowsHtml}</tbody></table>
       ${svgsHtml}
@@ -11410,7 +11595,6 @@ window.__dbg = {
   DYNTOPO_MAX_TRIS,
   createGroupFromIds,
   groupInto,
-  ungroup,
   moveEntryTo,
   isDescendantOf,
   renderLayerList,

@@ -30,7 +30,7 @@ export function getPanelColor(panelId) {
   };
 }
 
-function esc(s) {
+export function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ));
@@ -79,6 +79,11 @@ export function getSheetForThickness(espesorMm, mainSheetDef) {
   };
 }
 
+/** Nombre sin los agregados automaticos: "Lateral (copia) (Espejo X)" -> "Lateral". */
+export function baseName(name) {
+  return String(name || '').replace(/(\s*\((copia|espejo [xyz])\))+\s*$/i, '').trim();
+}
+
 export function extractGroupedPanels(rawItems) {
   const groups = new Map();
   let nextId = 1;
@@ -89,7 +94,7 @@ export function extractGroupedPanels(rawItems) {
     const largoMm = Math.round(sorted[0] * 10) / 10;
     const anchoMm = Math.round(sorted[1] * 10) / 10;
     const espesorMm = Math.round(sorted[2] * 10) / 10;
-    const cleanName = String(item.name || 'Pieza').replace(/\s*\(copia\)\s*$/i, '').trim() || 'Pieza';
+    const cleanName = baseName(item.name) || 'Pieza';
     const key = `${cleanName.toLowerCase()}|${Math.round(largoMm)}|${Math.round(anchoMm)}|${Math.round(espesorMm)}`;
 
     let g = groups.get(key);
@@ -118,11 +123,16 @@ export function extractGroupedPanels(rawItems) {
  * Construye el JSON compatible con `C:\Scripts\EditorPlancha` (botón Importar).
  */
 export function buildEditorPlanchaJSON(groupedPanels, sheetDef, options = {}) {
+  let largo = Number(sheetDef.largo) || 183;
+  let ancho = Number(sheetDef.ancho) || 250;
+  // La veta corre por el lado mas largo de la plancha y el largo de cada
+  // pieza va en ese mismo sentido, asi que la plancha se pone acostada.
+  if (options.considerarGrano && ancho > largo) [largo, ancho] = [ancho, largo];
   const sheets = [
     {
       id: 1,
-      largo: Number(sheetDef.largo) || 183,
-      ancho: Number(sheetDef.ancho) || 250,
+      largo,
+      ancho,
       cantidad: 50,
       etiqueta: sheetDef.label || 'Plancha',
       material: sheetDef.material || 'Melamina',
@@ -211,7 +221,7 @@ export function renderCutSheetSVG(sheet, options = {}) {
   out.push(`<text x="${pad + sheet.w / 2}" y="${pad * 0.52}" font-size="${fs.toFixed(1)}" fill="#ff9f68" text-anchor="middle" dominant-baseline="middle">${cTop}</text>`);
   out.push(`<text x="${pad * 0.45}" y="${pad + sheet.h / 2}" font-size="${fs.toFixed(1)}" fill="#ff9f68" text-anchor="middle" dominant-baseline="middle" transform="rotate(-90 ${pad * 0.45} ${pad + sheet.h / 2})">${cSide}</text>`);
   if (options.considerarGrano) {
-    out.push(`<text x="${pad + sheet.w - 4}" y="${pad + fs + 2}" font-size="${(fs * 0.8).toFixed(1)}" fill="#495057" text-anchor="end">↕ veta</text>`);
+    out.push(`<text x="${pad + sheet.w - 4}" y="${pad + fs + 2}" font-size="${(fs * 0.8).toFixed(1)}" fill="#495057" text-anchor="end">↔ veta</text>`);
   }
 
   out.push('</svg>');
