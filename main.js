@@ -26,7 +26,10 @@ import {
   buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
-import { createRigController } from './vendor/RigMode.js';
+import {
+  MOVES, MY_MOVE, clipFrames, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
+  handlePoint, isHuman, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
+} from './vendor/RigMode.js';
 import {
   esc, baseName,
   BOARD_PRESETS,
@@ -944,6 +947,8 @@ function addBoardPreset(boardKey) {
 }
 
 function addPrimitive(kind) {
+  if (kind === 'mono-guide') { showMonoGuide(0); return; }
+  if (kind === 'mono' || kind === 'mono-cube') { ensureObjectModeForInsert(); addMono(kind); return; }
   if (kind && kind.startsWith('board-')) { addBoardPreset(kind); return; }
   if (kind && kind.startsWith('spline-')) { addSplinePreset(kind); return; }
   ensureObjectModeForInsert();
@@ -1621,6 +1626,7 @@ function rebuildTextGeometry(entry) {
 }
 
 function disposeEntry(entry) {
+  if (entry._rig) entry._rig.base.dispose();
   entry.mesh.traverse(obj => {
     if (obj.geometry) obj.geometry.dispose();
     // Una Calcomania extruida tiene un ARRAY de 2 materiales (ver
@@ -1764,10 +1770,8 @@ function removeSubtree(rootId) {
   const gone = new Set(ids);
   if (toolMode === 'edit' && gone.has(editEntryId)) setMode(lastObjectTransformMode || 'translate');
   if (gone.has(rigEntryId)) {
-    if (activeRig) { activeRig.dispose(null); activeRig = null; }
-    rigEntryId = null;
-    selectedRigJointId = null;
     if (toolMode === 'rig') setMode(lastObjectTransformMode || 'translate');
+    rigEntryId = null;
   }
   // Un Texto 3D "adaptado" a una curva que se borra vuelve a ser texto recto.
   sceneObjects.forEach(e => {
@@ -2250,13 +2254,7 @@ function updateTransformInputs() {
 });
 
 transform.addEventListener('objectChange', () => {
-  if (toolMode === 'rig' && activeRig && activeRig.bound && rigEntryId != null && selectedRigJointId != null) {
-    const rEntry = sceneObjects.get(rigEntryId);
-    if (rEntry && rEntry.mesh && rEntry.mesh.geometry) {
-      activeRig.applyDeformation(rEntry.mesh.geometry);
-    }
-    return;
-  }
+  if (toolMode === 'rig') { onRigGizmoChange(); return; }
   if (snapEnabled && selectedId != null) {
     applyLiveFurnitureSnap(selectedId);
   }
@@ -2477,8 +2475,10 @@ function applyBooleanOp(entryA, entryB, op, hideCutter = true) {
 
 function applySubdivisionSurface(entry) {
   if (!isSolidBooleanCandidate(entry)) return false;
+  hideRig(entry); // se suaviza la malla sin doblar y el esqueleto se conserva
   const subGeo = subdivideSurfaceGeometry(entry.mesh.geometry);
   if (!subGeo) {
+    if (toolMode !== 'edit') showRig(entry, true);
     showToast('No se pudo subdividir (la malla ya tiene demasiados polígonos).', 'info');
     return false;
   }
@@ -2487,6 +2487,7 @@ function applySubdivisionSurface(entry) {
   entry.kind = 'subdiv';
   entry.sculpted = false;
   entry.primParams = undefined;
+  if (toolMode !== 'edit') showRig(entry, true);
   renderLayerList();
   selectObject(entry.id);
   pushHistory();
@@ -4174,6 +4175,7 @@ function hideHudBadge(key) {
 }
 
 transform.addEventListener('dragging-changed', (e) => {
+  if (toolMode === 'rig') return; // el gizmo esta girando un hueso, no la figura
   orbit.enabled = !e.value;
   if (e.value) {
     if (altKeyHeld && selectedId != null && toolMode === 'translate') {
@@ -6535,6 +6537,7 @@ let history = [];
 let historyIndex = -1;
 
 function snapshotScene() {
+  stopRigPlay(); // que no se guarde un cuadro del medio del movimiento
   return Array.from(sceneObjects.values()).map(snapshotEntry);
 }
 
@@ -6545,6 +6548,8 @@ function snapshotScene() {
 // que tiene adentro, ver mas abajo) sin repetir esta lista larga de campos
 // en dos lugares.
 function snapshotEntry(e) {
+    // Con esqueleto se guarda la malla sin doblar: la doblada se recalcula.
+    const geometry = e._rig ? e._rig.base : e.mesh.geometry;
     const s = {
       locked: !!e.locked,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
@@ -6639,8 +6644,8 @@ function snapshotEntry(e) {
       lightPenumbra: e.lightPenumbra != null ? e.lightPenumbra : null,
       lightCastShadow: e.lightCastShadow != null ? !!e.lightCastShadow : null
     };
-    if (isCustomGeomKind(e.kind) && e.mesh.geometry) {
-      s.hairGeometry = serializeGeometry(e.mesh.geometry);
+    if (isCustomGeomKind(e.kind) && geometry) {
+      s.hairGeometry = serializeGeometry(geometry);
       if (e.splinePoints) {
         s.splinePoints = e.splinePoints.map(p => [p.x, p.y, p.z]);
         s.splineSharp = e.splineSharp ? e.splineSharp.slice() : e.splinePoints.map(() => false);
@@ -6671,23 +6676,26 @@ function snapshotEntry(e) {
         s.textReverseDirection = !!e.textReverseDirection;
         s.textTiltDeg = e.textTiltDeg != null ? e.textTiltDeg : null;
       }
-    } else if (e.sculpted && e.mesh.geometry && e.mesh.geometry.attributes.position) {
+    } else if (e.sculpted && geometry && geometry.attributes.position) {
       // Solo se guardan los vertices de las figuras que de verdad se
       // esculpieron -- las demas se reconstruyen con su geometria de
       // siempre, mas liviano para el historial de deshacer/rehacer.
-      s.sculptPositions = Array.from(e.mesh.geometry.attributes.position.array);
+      s.sculptPositions = Array.from(geometry.attributes.position.array);
       // Subdivision Dinamica (ver dyntopoSubdivideNearBrush mas abajo)
       // puede haber cambiado la TOPOLOGIA (mas vertices/triangulos que la
       // version "de fabrica" del kind) -- sin guardar tambien el indice
       // (y el UV, si tiene) no habria forma de reconstruir esos triangulos
       // nuevos al deshacer/rehacer o al guardar/abrir el diseño.
-      if (e.mesh.geometry.index) {
-        s.sculptIndex = Array.from(e.mesh.geometry.index.array);
+      if (geometry.index) {
+        s.sculptIndex = Array.from(geometry.index.array);
+      } else {
+        s.sculptLoose = true; // Edicion de caras: triangulos sueltos, sin indice
       }
-      if (e.mesh.geometry.attributes.uv) {
-        s.sculptUv = Array.from(e.mesh.geometry.attributes.uv.array);
+      if (geometry.attributes.uv) {
+        s.sculptUv = Array.from(geometry.attributes.uv.array);
       }
     }
+    if (e.rig) s.rig = { ...JSON.parse(JSON.stringify(e.rig)), atRest: !e._rig };
     return s;
 }
 
@@ -6723,7 +6731,10 @@ function buildEntryFromSnapshot(s) {
   let sculpted = false;
   if (!isCustomGeomKind(s.kind) && s.sculptPositions && built.node.geometry && built.node.geometry.attributes.position) {
     const geo = built.node.geometry;
-    if (s.sculptIndex) {
+    // Los diseños guardados antes de "sculptLoose" se reconocen porque la
+    // cantidad de vertices no es la de fabrica.
+    const loose = s.sculptLoose || (!s.sculptIndex && geo.attributes.position.array.length !== s.sculptPositions.length && s.sculptPositions.length % 9 === 0);
+    if (s.sculptIndex || loose) {
       // La topologia pudo haber crecido (Subdivision Dinamica del
       // Esculpir) -- en vez de pisar solo las posiciones de la geometria
       // "de fabrica" recien construida (que ya no tiene la cantidad
@@ -6731,7 +6742,9 @@ function buildEntryFromSnapshot(s) {
       // enteros por los que quedaron guardados.
       geo.setAttribute('position', new THREE.Float32BufferAttribute(s.sculptPositions, 3));
       if (s.sculptUv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(s.sculptUv, 2));
-      geo.setIndex(s.sculptIndex);
+      else geo.deleteAttribute('uv');
+      geo.setIndex(s.sculptIndex || null);
+      geo.clearGroups();
       geo.computeVertexNormals();
       geo.computeBoundingSphere();
       sculpted = true;
@@ -6776,6 +6789,7 @@ function buildEntryFromSnapshot(s) {
     texBump: s.texBump != null ? s.texBump : 0.35,
     textureAspect: s.textureAspect || null,
     decalExtrusion: s.decalExtrusion || null,
+    rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
     clonerMode: s.clonerMode || null,
     clonerCount: s.clonerCount != null ? s.clonerCount : null,
@@ -6874,12 +6888,8 @@ function buildEntryFromSnapshot(s) {
 function rebuildSceneFrom(snap) {
   transform.detach();
   clearEditOverlays();
-  if (activeRig) {
-    activeRig.dispose(null);
-    activeRig = null;
-    rigEntryId = null;
-    selectedRigJointId = null;
-  }
+  stopRigPlay();
+  rigEntryId = null;
   sceneObjects.forEach(e => { scene.remove(e.mesh); disposeEntry(e); });
   sceneObjects.clear();
   hairGroupId = null;
@@ -6897,6 +6907,7 @@ function rebuildSceneFrom(snap) {
     }
   });
   objIdCounter = maxId + 1;
+  loadRigs(sceneObjects.values());
   sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
 }
@@ -6912,11 +6923,14 @@ function restoreSnapshot(snap) {
     selectObject(prevSelectedId);
     const restored = sceneObjects.get(prevSelectedId);
     if (wasEdit && restored && isSolidBooleanCandidate(restored)) {
+      hideAllRigs();
       editEntryId = restored.id;
       editSelectedGroups = new Set();
       refreshEditOverlays();
-    } else if (wasRig && restored && isSolidBooleanCandidate(restored)) {
+    } else if (wasRig && restored && rigBodyFor(restored.id)) {
       enterRigMode(restored);
+      rebuildRigOverlay();
+      updateRigUI();
     } else if (wasEdit || wasRig) {
       setMode(lastObjectTransformMode || 'translate');
     }
@@ -6962,6 +6976,17 @@ function getSubtreeIds(rootId) {
 // Simetria la espeja entera con mirrorEntrySubtreeInPlace, ver abajo). La
 // raiz queda SUELTA (agregada directo a `scene`, sin padre) -- reparentarla
 // es responsabilidad de quien llama.
+// Vuelve a doblar las figuras con esqueleto recien reconstruidas (cuando ya
+// estan todas en su grupo).
+function loadRigs(entries) {
+  Array.from(entries).forEach(e => {
+    if (!hasRig(e) || e._rig) return;
+    const atRest = !!e.rig.atRest;
+    delete e.rig.atRest;
+    showRig(e, atRest);
+  });
+}
+
 function deepCloneSubtree(rootId) {
   const ids = getSubtreeIds(rootId);
   const oldToNew = new Map();
@@ -7018,7 +7043,9 @@ function deepCloneSubtree(rootId) {
     dst.symmetrySourceId = remap(dst.symmetrySourceId);
     dst.isMirrorOf = remap(dst.isMirrorOf);
     dst.textSplineTargetId = remap(dst.textSplineTargetId);
+    if (dst.rig) dst.rig.attach = dst.rig.attach.map(a => ({ ...a, id: remap(a.id) })).filter(a => a.id != null);
   });
+  loadRigs(Array.from(oldToNew.values()).map(id => sceneObjects.get(id)));
 
   return oldToNew.get(rootId);
 }
@@ -7037,6 +7064,7 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
   const ids = getSubtreeIds(rootId);
   ids.forEach(id => {
     const e = sceneObjects.get(id);
+    bakeRig(e); // el espejo es una copia de lo que se ve; los huesos los lleva la original
     e.mesh.position.setComponent(ax, -e.mesh.position.getComponent(ax));
     const rot = [e.mesh.rotation.x, e.mesh.rotation.y, e.mesh.rotation.z].map((v, i) => (i === ax ? v : -v));
     e.mesh.rotation.set(rot[0], rot[1], rot[2]);
@@ -7089,6 +7117,8 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
 }
 
 function pushHistory() {
+  stopRigPlay();
+  dropStaleRigs();
   refreshGenerators(); // si cambio la pieza original, sus copias y espejos cambian con ella
   const nextSnap = snapshotScene();
   if (historyIndex >= 0 && history[historyIndex]) {
@@ -7533,10 +7563,13 @@ function exportToFBX() {
 
 if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 
-function exportToGLB() {
-  const { bytes, exportedCount } = exportSceneToGLBBinary(sceneObjects, {
+function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`) {
+  stopRigPlay();
+  rigExportCache.clear();
+  const { bytes, exportedCount } = exportSceneToGLBBinary(objects, {
     getLabel: (e) => getOutlinerDisplayName(e),
-    isLightKind
+    isLightKind,
+    getSkin: rigSkinForExport
   });
   if (!exportedCount) {
     showToast('No hay objetos visibles para exportar a GLB.', 'info');
@@ -7546,7 +7579,7 @@ function exportToGLB() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `mi-modelo-3d-${Date.now()}.glb`;
+  a.download = `${fileName.replace(/[<>:"/\\|?*]+/g, '-').trim() || 'mono'}.glb`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -7554,7 +7587,7 @@ function exportToGLB() {
   showToast(`GLB exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
 }
 
-if (exportGlbBtn) exportGlbBtn.addEventListener('click', exportToGLB);
+if (exportGlbBtn) exportGlbBtn.addEventListener('click', () => exportToGLB());
 
 exportJsonBtn.addEventListener('click', () => {
   const raw = prompt('Nombre del archivo para guardar en tu PC:', currentProjectName);
@@ -9954,200 +9987,704 @@ const MODE_NAMES = {
   spline: 'Curva / Spline'
 };
 
-// --- Rig Mode (Huesos simples & Pose) ---
+// --- Huesos: ponerle un esqueleto a un "mono", moverlo y mandarlo al video ---
+// Una figura con esqueleto guarda en entry.rig: { on, bones, pose, keys, attach }
+//   on      = esta activado (la malla se dobla)
+//   bones   = articulaciones, en las medidas propias de la figura
+//   pose    = como esta parado ahora; keys = poses guardadas de "Mi movimiento"
+//   attach  = piezas sueltas del mismo grupo (ojos, gorro...) y que hueso siguen
+// entry._rig es lo calculado (no se guarda): la malla sin doblar, la doblada y
+// cuanto obedece cada vertice. Al editar o esculpir se vuelve a la malla sin
+// doblar, y al salir se recalcula solo.
 const rigRow = document.getElementById('rigRow');
-const rigQuickBtn = document.getElementById('rigQuickBtn');
-const rigAddJointBtn = document.getElementById('rigAddJointBtn');
-const rigBindBtn = document.getElementById('rigBindBtn');
-const rigResetBtn = document.getElementById('rigResetBtn');
-const rigBakeBtn = document.getElementById('rigBakeBtn');
-const rigClearBtn = document.getElementById('rigClearBtn');
 const rigStatusLabel = document.getElementById('rigStatusLabel');
-const rigExitBtn = document.getElementById('rigExitBtn');
+const rigMoveSelect = document.getElementById('rigMoveSelect');
+const rigPlayBtn = document.getElementById('rigPlayBtn');
+const rigSymX = document.getElementById('rigSymX');
 
 let rigEntryId = null;
-let activeRig = null;
-let selectedRigJointId = null;
+let selectedRigBone = null;
 let rigAddJointMode = false;
+let rigPlay = null;   // { name, start }
+let rigDrag = null;
 
-function updateRigStatus() {
-  if (!rigStatusLabel) return;
-  if (!activeRig || !activeRig.joints.length) {
-    rigStatusLabel.textContent = 'Sin huesos';
-  } else if (activeRig.bound) {
-    const selJ = selectedRigJointId != null ? activeRig.jointById(selectedRigJointId) : null;
-    rigStatusLabel.textContent = selJ ? `Pose · ${selJ.name}` : `Pose activa (${activeRig.joints.length} huesos)`;
-  } else {
-    rigStatusLabel.textContent = `${activeRig.joints.length} articulaciones`;
-  }
-  if (rigAddJointBtn) rigAddJointBtn.classList.toggle('active', rigAddJointMode);
+const rigEntry = () => (rigEntryId != null ? sceneObjects.get(rigEntryId) || null : null);
+const hasRig = (entry) => !!(entry && entry.rig);
+
+// --- calculo ---
+function rigScaleOf(entry) { return entry.mesh.scale; }
+
+// Huesos y poses guardadas, ya con la escala de la figura aplicada.
+function rigBody(entry) {
+  const s = rigScaleOf(entry).toArray(), mul = v => v && v.map((x, k) => x * s[k]);
+  return {
+    bones: entry.rig.bones.map(b => ({ ...b, pos: mul(b.pos), tip: mul(b.tip), fill: (b.fill || []).map(s => s.map(mul)) })),
+    keys: entry.rig.keys.map(k => ({ q: k.q, p: mul(k.p) }))
+  };
+}
+function rigPoseBody(entry) {
+  const s = rigScaleOf(entry).toArray(), p = entry.rig.pose || emptyPose();
+  return { q: p.q, p: p.p.map((x, k) => x * s[k]) };
+}
+function setRigPose(entry, bodyPose) {
+  const s = rigScaleOf(entry).toArray(), pose = clonePose(bodyPose);
+  pose.p = pose.p.map((x, k) => x / (s[k] || 1));
+  entry.rig.pose = pose;
 }
 
-function selectRigJoint(jointId) {
-  selectedRigJointId = jointId;
-  if (!activeRig) { transform.detach(); updateRigStatus(); return; }
-  activeRig.highlightJoint(jointId);
-  const joint = jointId != null ? activeRig.jointById(jointId) : null;
-  if (joint) {
-    transform.setMode(activeRig.bound ? 'rotate' : 'translate');
-    transform.attach(joint.node);
-  } else {
-    transform.detach();
-  }
-  updateRigStatus();
+// Ejes de la figura sin su escala: el espacio donde viven los huesos.
+function rigBodyMatrix(entry) {
+  entry.mesh.updateWorldMatrix(true, false);
+  const s = rigScaleOf(entry);
+  return entry.mesh.matrixWorld.clone().scale(new THREE.Vector3(1 / (s.x || 1), 1 / (s.y || 1), 1 / (s.z || 1)));
 }
 
-function enterRigMode(entry) {
-  if (!entry || !isSolidBooleanCandidate(entry)) {
-    showToast('Elegí una figura sólida para colocarle huesos.', 'info');
-    return false;
-  }
-  if (rigEntryId !== entry.id || !activeRig) {
-    if (activeRig) activeRig.dispose(null);
-    rigEntryId = entry.id;
-    activeRig = createRigController(entry.mesh);
-    selectedRigJointId = null;
-  }
-  rigAddJointMode = false;
-  updateRigStatus();
-  return true;
+// Piezas sueltas que acompañan al cuerpo: las del mismo grupo.
+function rigPieces(entry) {
+  const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  return Array.from(sceneObjects.values()).filter(e => e.id !== entry.id && !isLightKind(e.kind) &&
+    (e.parentId === entry.id || (parent && !isGenerator(parent) && e.parentId === parent.id && !hasRig(e))));
 }
 
-function exitRigMode(bake = false) {
-  transform.detach();
-  rigAddJointMode = false;
-  if (activeRig) {
-    const entry = rigEntryId != null ? sceneObjects.get(rigEntryId) : null;
-    if (bake && entry && entry.mesh && entry.mesh.geometry) {
-      entry.sculpted = true;
-      entry.primParams = undefined;
-      activeRig.dispose(null); // keep current deformed vertices!
-      pushHistory();
-    } else if (activeRig.bound && entry && entry.mesh && entry.mesh.geometry) {
-      // Keep current pose visible without destroying user's bend unless Clear was clicked
-      activeRig.rootGroup.visible = false;
-    } else {
-      activeRig.rootGroup.visible = false;
+function syncRigAttach(entry) {
+  const rig = entry.rig, known = new Map(rig.attach.map(a => [a.id, a])), pieces = rigPieces(entry);
+  const inv = rigBodyMatrix(entry).invert(), bones = rigBody(entry).bones, mats = entry._rig ? entry._rig.mats : null;
+  rig.attach = pieces.map(p => {
+    if (known.has(p.id)) return known.get(p.id);
+    const c = entryWorldBox(p).getCenter(new THREE.Vector3()).applyMatrix4(inv);
+    // Si el mono ya esta en una pose, se busca el hueso donde esta ahora.
+    if (mats) {
+      let best = 0, d = Infinity;
+      mats.forEach((m, i) => {
+        const r = c.clone().applyMatrix4(m.clone().invert());
+        const q = distToBone(bones, i, r.toArray());
+        if (q < d) { d = q; best = i; }
+      });
+      return { id: p.id, key: bones[best].key };
     }
-  }
-  selectedRigJointId = null;
-  updateRigStatus();
+    return { id: p.id, key: bones[nearestBone(bones, c.toArray())].key };
+  });
 }
 
-function handleRigModePick(clientX, clientY) {
-  if (!activeRig || rigEntryId == null) return false;
-  const entry = sceneObjects.get(rigEntryId);
-  if (!entry || !entry.mesh) return false;
+const rigCache = new Map(); // los ultimos calculos, para que deshacer sea inmediato
+function rigCompute(entry) {
+  const geo = entry.mesh.geometry, s = rigScaleOf(entry), P = geo.attributes.position.array, bones = rigBody(entry).bones;
+  let hash = 0;
+  for (let i = 0; i < P.length; i++) hash = (hash * 31 + Math.round(P[i] * 100)) | 0;
+  if (geo.index) for (let i = 0; i < geo.index.count; i++) hash = (hash * 31 + geo.index.getX(i)) | 0;
+  const key = `${hash}|${P.length}|${s.toArray().map(v => v.toFixed(4))}|${bones.map(b => b.key + b.pos.map(v => v.toFixed(2)) + (b.tip || []).map(v => v.toFixed(2))).join(';')}`;
+  let hit = rigCache.get(key);
+  if (!hit) {
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const size = geo.boundingBox.getSize(new THREE.Vector3()).multiply(s);
+    const dense = densify(geo, s, Math.max(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z)) / 24);
+    const body = new Float32Array(dense.attributes.position.array);
+    for (let i = 0; i < body.length; i += 3) { body[i] *= s.x; body[i + 1] *= s.y; body[i + 2] *= s.z; }
+    hit = { dense, rest: { position: dense.attributes.position.array, normal: dense.attributes.normal.array }, skin: computeWeights(body, bones) };
+    rigCache.set(key, hit);
+    if (rigCache.size > 4) rigCache.delete(rigCache.keys().next().value);
+  }
+  return hit;
+}
 
+// Pasa a mostrar la malla doblada. `atRest`: las piezas sueltas estan todavia
+// en su lugar de reposo (y no en el de la pose guardada).
+function showRig(entry, atRest = false) {
+  if (!hasRig(entry) || !entry.rig.on || entry._rig) return;
+  const c = rigCompute(entry), bones = rigBody(entry).bones;
+  const base = entry.mesh.geometry, geo = c.dense.clone();
+  entry._rig = { base, geo, rest: c.rest, skin: c.skin, mats: skinMatrices(bones, atRest ? null : rigPoseBody(entry)) };
+  entry.mesh.geometry = geo;
+  syncRigAttach(entry);
+  applyRigPose(entry);
+}
+
+// Vuelve a la malla sin doblar (para editarla), con sus piezas en reposo.
+function hideRig(entry) {
+  if (!entry._rig) return;
+  applyRigPose(entry, emptyPose());
+  const rt = entry._rig;
+  entry._rig = null;
+  if (entry.mesh.geometry === rt.geo) entry.mesh.geometry = rt.base;
+  rt.geo.dispose();
+}
+function hideAllRigs() { sceneObjects.forEach(hideRig); }
+function showAllRigs() { sceneObjects.forEach(e => showRig(e, true)); }
+
+function applyRigPose(entry, bodyPose, live = false) {
+  const rt = entry._rig;
+  if (!rt) return;
+  const bones = rigBody(entry).bones, mats = skinMatrices(bones, bodyPose || rigPoseBody(entry)), body = rigBodyMatrix(entry), inv = body.clone().invert();
+  entry.rig.attach.forEach(a => {
+    const piece = sceneObjects.get(a.id), k = bones.findIndex(b => b.key === a.key);
+    if (!piece || k < 0) return;
+    piece.mesh.updateWorldMatrix(true, false);
+    const now = inv.clone().multiply(piece.mesh.matrixWorld), last = rt.last && rt.last.get(a.id);
+    // Donde va en reposo; si la movieron a mano, vale el lugar nuevo.
+    const rest = last && now.elements.every((v, i) => Math.abs(v - last.set.elements[i]) < 1e-4) ? last.rest : rt.mats[k].clone().invert().multiply(now);
+    const next = mats[k].clone().multiply(rest);
+    new THREE.Matrix4().copy(piece.mesh.parent.matrixWorld).invert().multiply(body).multiply(next).decompose(piece.mesh.position, piece.mesh.quaternion, piece.mesh.scale);
+    piece.mesh.updateWorldMatrix(true, true);
+    (rt.last || (rt.last = new Map())).set(a.id, { set: next, rest });
+  });
+  rt.mats = mats;
+  deform(rt.geo, rt.rest, rt.skin, mats, rigScaleOf(entry));
+  if (live) {
+    if (!rt.geo.boundingSphere) rt.geo.computeBoundingSphere();
+    rt.geo.boundingSphere.radius = Math.max(rt.geo.boundingSphere.radius, 1e5); // en movimiento no se recorta de la vista
+  } else {
+    rt.geo.computeBoundingBox();
+    rt.geo.computeBoundingSphere();
+  }
+}
+
+// La malla doblada pasa a ser la figura y el esqueleto se va.
+function bakeRig(entry) {
+  if (!hasRig(entry)) return;
+  if (entry._rig) { if (entry.mesh.geometry === entry._rig.geo) entry._rig.base.dispose(); entry._rig = null; }
+  entry.rig = null;
+  entry.sculpted = true;
+  entry.primParams = undefined;
+}
+
+// Si otra herramienta cambio la malla mientras estaba doblada (un corte, un
+// booleano), lo que se ve es lo que queda: el esqueleto ya no le corresponde.
+function dropStaleRigs() {
+  sceneObjects.forEach(e => {
+    if (!e._rig || e.mesh.geometry === e._rig.geo) return;
+    e._rig.base.dispose();
+    e._rig = null;
+    e.rig = null;
+    showToast('La figura cambió de forma: ponle el esqueleto de nuevo en Huesos.', 'info');
+    updateRigUI();
+  });
+}
+
+// --- bolitas y palitos ---
+const rigOverlay = new THREE.Group();
+rigOverlay.userData.isEditorOverlay = true;
+rigOverlay.matrixAutoUpdate = false;
+rigOverlay.visible = false;
+scene.add(rigOverlay);
+const rigProxy = new THREE.Object3D(); // lo que agarra el gizmo de girar
+rigOverlay.add(rigProxy);
+const rigBallGeo = new THREE.SphereGeometry(1, 18, 14);
+const rigLines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.75 }));
+rigLines.renderOrder = 19;
+rigLines.frustumCulled = false;
+rigLines.raycast = () => {};
+rigOverlay.add(rigLines);
+let rigBalls = [];
+
+function shownRigPose(entry) {
+  if (!entry.rig.on) return null;
+  return rigPlay && entry.id === rigEntryId ? movePoseOf(entry) : rigPoseBody(entry);
+}
+
+function rebuildRigOverlay() {
+  rigBalls.forEach(b => { b.removeFromParent(); b.material.dispose(); });
+  rigBalls = [];
+  const entry = rigEntry();
+  rigOverlay.visible = toolMode === 'rig' && hasRig(entry);
+  if (!hasRig(entry)) return;
+  rigBalls = entry.rig.bones.map(b => {
+    const m = new THREE.Mesh(rigBallGeo, new THREE.MeshBasicMaterial({ depthTest: false, transparent: true, opacity: 0.95 }));
+    m.renderOrder = 20;
+    m.raycast = () => {};
+    m.userData.rigKey = b.key;
+    rigOverlay.add(m);
+    return m;
+  });
+  updateRigOverlay();
+}
+
+function updateRigOverlay() {
+  const entry = rigEntry();
+  if (!rigOverlay.visible || !hasRig(entry)) return;
+  const { bones } = rigBody(entry), at = solve(bones, shownRigPose(entry)), body = rigBodyMatrix(entry), pts = [];
+  rigOverlay.matrix.copy(body);
+  rigOverlay.matrixWorldNeedsUpdate = true;
+  bones.forEach((b, i) => {
+    const ball = rigBalls[i];
+    if (!ball) return;
+    ball.position.copy(entry.rig.on ? handlePoint(bones, at, b) : at.get(b.key).pos);
+    const on = b.key === selectedRigBone;
+    ball.material.color.setHex(on ? 0xff5252 : b.parent == null ? 0xffd54f : 0x00e5ff);
+    const px = (on ? 10 : 7.5) * rigPixelSize(ball.position.clone().applyMatrix4(body));
+    ball.scale.setScalar(px / (body.getMaxScaleOnAxis() || 1));
+    if (b.parent != null) pts.push(at.get(b.parent).pos, at.get(b.key).pos);
+    if (b.tip) pts.push(at.get(b.key).pos, new THREE.Vector3().fromArray(b.tip).sub(at.get(b.key).rest).applyQuaternion(at.get(b.key).quat).add(at.get(b.key).pos));
+  });
+  if (rigLines.geometry.attributes.position && rigLines.geometry.attributes.position.count === pts.length) rigLines.geometry.setFromPoints(pts);
+  else { rigLines.geometry.dispose(); rigLines.geometry = new THREE.BufferGeometry().setFromPoints(pts); }
+  if (selectedRigBone && !transform.dragging) placeRigProxy(entry, at);
+}
+
+// Milimetros que mide un pixel de pantalla a la altura de un punto.
+function rigPixelSize(world) {
+  const cam = activeCamera, hpx = renderer.domElement.clientHeight || 600;
+  if (cam.isOrthographicCamera) return (cam.top - cam.bottom) / (cam.zoom || 1) / hpx;
+  const depth = Math.max(1, -world.clone().applyMatrix4(cam.matrixWorldInverse).z);
+  return 2 * depth * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom || 1) / hpx;
+}
+
+function placeRigProxy(entry, at) {
+  const s = at.get(selectedRigBone);
+  if (!s) return;
+  rigProxy.position.copy(s.pos);
+  rigProxy.quaternion.copy(s.quat);
+}
+
+function selectRigBone(key) {
+  selectedRigBone = key;
+  const entry = rigEntry();
+  if (key == null || !hasRig(entry) || toolMode !== 'rig') { transform.detach(); }
+  else {
+    updateRigOverlay();
+    transform.setMode(entry.rig.on ? 'rotate' : 'translate');
+    transform.attach(rigProxy);
+  }
+  updateRigUI();
+}
+
+// El gizmo movio el proxy: pasarlo al hueso.
+function onRigGizmoChange() {
+  const entry = rigEntry();
+  if (!hasRig(entry) || !selectedRigBone || !transform.dragging) return;
+  if (!entry.rig.on) { moveRigJoint(entry, selectedRigBone, rigProxy.position); updateRigOverlay(); return; }
+  const { bones } = rigBody(entry), pose = clonePose(rigPoseBody(entry)), bone = bones.find(b => b.key === selectedRigBone);
+  const up = bone.parent != null ? solve(bones, pose).get(bone.parent).quat : new THREE.Quaternion();
+  pose.q[bone.key] = up.clone().invert().multiply(rigProxy.quaternion).normalize().toArray();
+  setRigPose(entry, pose);
+  applyRigPose(entry);
+  updateRigOverlay();
+}
+
+// Acomodar una articulacion antes de activar (con su par del otro lado).
+function moveRigJoint(entry, key, bodyPos) {
+  const s = rigScaleOf(entry).toArray(), bones = entry.rig.bones, bone = bones.find(b => b.key === key);
+  const next = bodyPos.toArray().map((v, k) => v / (s[k] || 1));
+  const shift = (b, d) => {
+    const add = p => p.map((v, k) => v + d[k]);
+    b.pos = add(b.pos);
+    if (b.tip) b.tip = add(b.tip);
+    if (b.fill) b.fill = b.fill.map(s => s.map(add));
+  };
+  const d = next.map((v, k) => v - bone.pos[k]);
+  const other = rigSymX.checked && mirrorKey(key) ? bones.find(b => b.key === mirrorKey(key)) : null;
+  shift(bone, d);
+  if (other) {
+    const cx = (bones.find(b => b.parent == null) || bone).pos[0];
+    shift(other, [2 * cx - bone.pos[0] - other.pos[0], bone.pos[1] - other.pos[1], bone.pos[2] - other.pos[2]]);
+  }
+}
+
+// --- tocar y arrastrar las bolitas ---
+function rigBallAt(clientX, clientY, type) {
+  const entry = rigEntry();
+  if (!hasRig(entry) || !rigOverlay.visible) return null;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  cam.updateMatrixWorld();
+  let best = null, reach = type === 'mouse' ? 13 : 24;
+  rigBalls.forEach(b => {
+    const p = b.position.clone().applyMatrix4(rigOverlay.matrix).project(cam);
+    const d = Math.hypot(rect.left + (p.x + 1) / 2 * rect.width - clientX, rect.top + (1 - p.y) / 2 * rect.height - clientY);
+    if (d < reach) { reach = d; best = b; }
+  });
+  return best;
+}
+
+function rigPointOnPlane(clientX, clientY, plane) {
   const { rect, cam } = getPointerRayContext(clientX, clientY);
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
+  return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+}
 
-  // 1. Check joint spheres first
-  const spheres = activeRig.joints.map(j => j.sphere);
-  if (spheres.length > 0 && !rigAddJointMode) {
-    const jHits = raycaster.intersectObjects(spheres, false);
-    if (jHits.length > 0) {
-      const jid = jHits[0].object.userData.rigJointId;
-      selectRigJoint(jid);
-      return true;
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'rig' || rigAddJointMode || rigDrag || e.button !== 0 || !e.isPrimary || e.target !== renderer.domElement) return;
+  const ball = rigBallAt(e.clientX, e.clientY, e.pointerType);
+  if (!ball) return;
+  // La bolita gana: ni el gizmo ni el giro de la vista ven este toque.
+  e.stopPropagation();
+  e.preventDefault();
+  stopRigPlay();
+  const { cam } = getPointerRayContext(e.clientX, e.clientY), world = ball.position.clone().applyMatrix4(rigOverlay.matrix);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(cam.getWorldDirection(new THREE.Vector3()), world);
+  const hit = rigPointOnPlane(e.clientX, e.clientY, plane) || world.clone();
+  rigDrag = { id: e.pointerId, key: ball.userData.rigKey, plane, grab: world.clone().sub(hit), x: e.clientX, y: e.clientY, slop: e.pointerType === 'mouse' ? 3 : 7, moved: false };
+  orbit.enabled = false;
+}, { capture: true });
+
+window.addEventListener('pointermove', (e) => {
+  if (!rigDrag || e.pointerId !== rigDrag.id) return;
+  const entry = rigEntry();
+  if (!hasRig(entry)) return;
+  if (!rigDrag.moved) {
+    if (Math.hypot(e.clientX - rigDrag.x, e.clientY - rigDrag.y) < rigDrag.slop) return;
+    rigDrag.moved = true;
+    selectRigBone(null);
+    selectedRigBone = rigDrag.key;
+  }
+  const p = rigPointOnPlane(e.clientX, e.clientY, rigDrag.plane);
+  if (!p) return;
+  p.add(rigDrag.grab).applyMatrix4(rigOverlay.matrix.clone().invert());
+  if (entry.rig.on) {
+    setRigPose(entry, dragBone(rigBody(entry).bones, rigPoseBody(entry), rigDrag.key, p));
+    applyRigPose(entry);
+  } else moveRigJoint(entry, rigDrag.key, p);
+  updateRigOverlay();
+});
+function endRigDrag(e) {
+  if (!rigDrag || e.pointerId !== rigDrag.id) return;
+  const d = rigDrag;
+  rigDrag = null;
+  orbit.enabled = true;
+  selectRigBone(d.key);
+  if (d.moved) pushHistory();
+}
+window.addEventListener('pointerup', endRigDrag);
+window.addEventListener('pointercancel', endRigDrag);
+
+// "Añadir punto": un hueso mas (una cola, una oreja), por dentro de la figura.
+function handleRigModePick(clientX, clientY) {
+  const entry = rigEntry();
+  if (!rigAddJointMode || !entry) return false;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const front = raycaster.intersectObject(entry.mesh, false)[0];
+  if (!front) return false;
+  const dir = raycaster.ray.direction.clone();
+  raycaster.set(front.point.clone().addScaledVector(dir, 1e5), dir.negate());
+  const back = raycaster.intersectObject(entry.mesh, false)[0];
+  const p = entry.mesh.worldToLocal(back ? front.point.clone().add(back.point).multiplyScalar(0.5) : front.point.clone());
+  if (!hasRig(entry)) entry.rig = { on: false, bones: [], pose: null, keys: [], attach: [] };
+  const bones = entry.rig.bones;
+  const n = bones.reduce((m, b) => Math.max(m, /^x\d+$/.test(b.key) ? +b.key.slice(1) : 0), 0) + 1;
+  const parent = bones.length ? (bones.some(b => b.key === selectedRigBone) ? selectedRigBone : bones[0].key) : null;
+  bones.push({ key: 'x' + n, name: 'Punto ' + n, bone: 'Punto' + n, parent, pos: p.toArray(), tip: null });
+  selectedRigBone = 'x' + n;
+  rebuildRigOverlay();
+  updateRigUI();
+  pushHistory();
+  return true;
+}
+
+// --- entrar y salir ---
+// Que figura lleva el esqueleto: la elegida, o el cuerpo de su grupo.
+function rigBodyFor(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return null;
+  if (hasRig(entry)) return entry;
+  const volume = e => { const s = entryWorldBox(e).getSize(new THREE.Vector3()); return s.x * s.y * s.z; };
+  const parent = entry.kind === 'null' ? entry : (entry.parentId != null ? sceneObjects.get(entry.parentId) : null);
+  if (!parent || isGenerator(parent)) return isSolidBooleanCandidate(entry) ? entry : null;
+  const mates = Array.from(sceneObjects.values()).filter(e => e.parentId === parent.id && isSolidBooleanCandidate(e));
+  const rigged = mates.find(hasRig);
+  if (rigged) return rigged;
+  const largest = mates.sort((a, b) => volume(b) - volume(a))[0] || null;
+  return isSolidBooleanCandidate(entry) && largest && volume(entry) > volume(largest) * 0.25 ? entry : largest;
+}
+
+function enterRigMode(entry) {
+  const body = entry ? rigBodyFor(entry.id) : null;
+  if (!body) {
+    showToast('Toca primero tu mono. Si no tienes, usa Agregar > Mono listo.', 'info');
+    return false;
+  }
+  if (isLocked(body)) { showToast('Está bloqueado: desbloquéalo con el candado.', 'info'); return false; }
+  rigEntryId = body.id;
+  selectedRigBone = null;
+  rigAddJointMode = false;
+  if (body._rig) syncRigAttach(body);
+  return true;
+}
+
+function exitRigMode() {
+  stopRigPlay();
+  transform.detach();
+  rigDrag = null;
+  rigAddJointMode = false;
+  selectedRigBone = null;
+  rigOverlay.visible = false;
+}
+
+function updateRigUI() {
+  if (!rigRow) return;
+  const entry = rigEntry(), rig = entry && entry.rig, state = !rig ? 'none' : rig.on ? 'on' : 'fit';
+  rigRow.querySelectorAll('[data-rig-state]').forEach(el => { el.style.display = el.dataset.rigState.split(' ').includes(state) ? '' : 'none'; });
+  document.getElementById('rigAddJointBtn').classList.toggle('active', rigAddJointMode);
+  if (rig) {
+    const human = isHuman(rig.bones), names = [...(rig.keys.length > 1 ? [MY_MOVE] : []), ...(human ? MOVES.map(m => m[0]) : [])], cur = rigMoveSelect.value;
+    if (Array.from(rigMoveSelect.options).map(o => o.value).join() !== names.join()) {
+      rigMoveSelect.replaceChildren(...names.map(n => new Option(n, n)));
+      if (names.includes(cur)) rigMoveSelect.value = cur;
+    }
+    rigMoveSelect.disabled = rigPlayBtn.disabled = !names.length;
+    document.getElementById('rigKeyBtn').textContent = `＋ Guardar pose${rig.keys.length ? ` (${rig.keys.length})` : ''}`;
+    document.getElementById('rigKeysClearBtn').style.display = state === 'on' && rig.keys.length ? '' : 'none';
+  }
+  rigPlayBtn.textContent = rigPlay ? '■ Parar' : '▶ Probar';
+  rigPlayBtn.classList.toggle('active', !!rigPlay);
+  const sel = rig && rig.bones.find(b => b.key === selectedRigBone);
+  rigStatusLabel.textContent = state === 'none' ? 'Tu mono de pie, mirando al frente' : sel ? sel.name :
+    state === 'fit' ? 'Arrastra la bolita que quedó corrida' : 'Arrastra manos, pies o cabeza';
+}
+
+// --- movimiento ---
+function movePoseOf(entry) {
+  return movePose(rigBody(entry), rigPlay.name, (performance.now() - rigPlay.start) / 1000);
+}
+function startRigPlay(name) {
+  const entry = rigEntry();
+  if (!entry || !entry._rig || !name) return;
+  selectRigBone(null);
+  rigPlay = { name, start: performance.now() };
+  updateRigUI();
+}
+function stopRigPlay() {
+  if (!rigPlay) return;
+  rigPlay = null;
+  const entry = rigEntry();
+  if (entry) applyRigPose(entry);
+  updateRigOverlay();
+  updateRigUI();
+}
+function tickRig() { // cada cuadro, desde animate()
+  if (toolMode !== 'rig') return;
+  const entry = rigEntry();
+  if (rigPlay && entry && entry._rig) applyRigPose(entry, movePoseOf(entry), true);
+  updateRigOverlay();
+}
+
+// --- botones ---
+// Triangulos del cuerpo y sus piezas, en el espacio de los huesos.
+function rigTriangles(entry) {
+  const inv = rigBodyMatrix(entry).invert(), out = [], v = new THREE.Vector3();
+  const ids = [entry.id, ...rigPieces(entry).flatMap(p => getSubtreeIds(p.id))];
+  ids.map(id => sceneObjects.get(id)).filter(e => isSolidBooleanCandidate(e)).forEach(e => {
+    e.mesh.updateWorldMatrix(true, false);
+    const m = inv.clone().multiply(e.mesh.matrixWorld), P = e.mesh.geometry.attributes.position, idx = e.mesh.geometry.index;
+    for (let i = 0, n = idx ? idx.count : P.count; i < n; i++) { v.fromBufferAttribute(P, idx ? idx.getX(i) : i).applyMatrix4(m); out.push(v.x, v.y, v.z); }
+  });
+  return out;
+}
+
+function placeSkeleton(entry) {
+  const s = rigScaleOf(entry).toArray(), div = v => v && v.map((x, k) => x / (s[k] || 1));
+  const bones = fitHumanoid(rigTriangles(entry)).map(b => ({ ...b, pos: div(b.pos), tip: div(b.tip), fill: b.fill.map(s => s.map(div)) }));
+  entry.rig = { on: false, bones, pose: null, keys: [], attach: [] };
+}
+
+function activateRig(entry) {
+  entry.rig.on = true;
+  entry.rig.pose = entry.rig.pose || emptyPose();
+  entry.sculpted = true; // la forma queda guardada tal cual, no como "cubo de fabrica"
+  showRig(entry, true);
+}
+
+const onRigClick = (id, run) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener('click', () => { const entry = rigEntry(); if (entry) run(entry); });
+};
+const rigChanged = () => { rebuildRigOverlay(); selectRigBone(null); pushHistory(); };
+
+onRigClick('rigQuickBtn', (entry) => {
+  rigAddJointMode = false;
+  placeSkeleton(entry);
+  rigChanged();
+  showToast('Esqueleto puesto. Si las bolitas están en su lugar, toca "Activar".', 'success');
+});
+onRigClick('rigAddJointBtn', () => {
+  rigAddJointMode = !rigAddJointMode;
+  updateRigUI();
+  if (rigAddJointMode) showToast('Toca la figura donde va el hueso nuevo. Sale del que esté elegido.', 'info');
+});
+onRigClick('rigBindBtn', (entry) => {
+  if (!hasRig(entry) || !entry.rig.bones.length) return;
+  rigAddJointMode = false;
+  activateRig(entry);
+  rigChanged();
+  showToast('¡Listo! Arrastra una mano o un pie, o toca "Probar".', 'success');
+});
+onRigClick('rigAdjustBtn', (entry) => {
+  stopRigPlay();
+  hideRig(entry);
+  entry.rig.on = false;
+  rigChanged();
+});
+onRigClick('rigResetBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.pose = emptyPose();
+  applyRigPose(entry);
+  rigChanged();
+});
+onRigClick('rigKeyBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.keys.push(clonePose(entry.rig.pose));
+  pushHistory();
+  updateRigUI();
+  if (entry.rig.keys.length > 1) rigMoveSelect.value = MY_MOVE;
+  showToast(entry.rig.keys.length > 1 ? 'Pose guardada. Toca "Probar" para ver tu movimiento.' : 'Primera pose guardada. Cambia la postura y guarda otra.', 'success');
+});
+onRigClick('rigKeysClearBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.keys = [];
+  pushHistory();
+  updateRigUI();
+});
+onRigClick('rigBakeBtn', (entry) => {
+  stopRigPlay();
+  bakeRig(entry);
+  setMode(lastObjectTransformMode);
+  pushHistory();
+  showToast('La pose quedó fija y el mono ya no tiene huesos.', 'success');
+});
+onRigClick('rigClearBtn', (entry) => {
+  stopRigPlay();
+  hideRig(entry);
+  entry.rig = null;
+  rigChanged();
+});
+onRigClick('rigVideoBtn', (entry) => { stopRigPlay(); exportMonoForVideo(entry); });
+rigPlayBtn.addEventListener('click', () => { if (rigPlay) stopRigPlay(); else startRigPlay(rigMoveSelect.value); });
+rigMoveSelect.addEventListener('change', () => { if (rigPlay) startRigPlay(rigMoveSelect.value); });
+document.getElementById('rigExitBtn').addEventListener('click', () => setMode(lastObjectTransformMode));
+
+// --- exportar con esqueleto ---
+// Lo que necesita el exportador GLB para una figura que se mueve con huesos
+// (el cuerpo, o una pieza suelta pegada a un hueso). null = figura normal.
+const rigExportCache = new Map();
+function rigSkinForExport(entry) {
+  let owner = entry._rig ? entry : null, bone = -1, unit = null;
+  if (!owner) {
+    for (const e of sceneObjects.values()) {
+      if (!e._rig) continue;
+      for (let cur = entry; cur; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+        const a = e.rig.attach.find(x => x.id === cur.id);
+        if (a) { owner = e; unit = cur; bone = e.rig.bones.findIndex(b => b.key === a.key); break; }
+      }
+      if (owner) break;
     }
   }
-
-  // 2. If "Añadir Punto" is active, place a new joint on the mesh surface
-  if (rigAddJointMode && !activeRig.bound) {
-    const mHits = raycaster.intersectObject(entry.mesh, false);
-    if (mHits.length > 0) {
-      entry.mesh.updateMatrixWorld(true);
-      const localPt = entry.mesh.worldToLocal(mHits[0].point.clone());
-      const j = activeRig.addJoint(localPt, selectedRigJointId, `Hueso ${activeRig.joints.length + 1}`);
-      selectRigJoint(j.id);
-      showToast(`Articulación añadida (${j.name})`, 'success');
-      return true;
-    }
+  if (!owner) return null;
+  const body = rigBodyMatrix(owner);
+  if (!rigExportCache.has(owner.id)) {
+    const rigged = rigBody(owner), bones = rigged.bones, prefix = 'mixamorig' + (rigExportCache.size || '') + ':';
+    const turn = new THREE.Quaternion(), pos = new THREE.Vector3(), scl = new THREE.Vector3();
+    body.decompose(pos, turn, scl);
+    const back = turn.clone().invert(), world = p => new THREE.Vector3().fromArray(p).applyMatrix4(body).toArray();
+    const frame = (t, pose) => ({
+      t, root: world(bones[0].pos.map((v, k) => v + pose.p[k])),
+      q: bones.map(b => turn.clone().multiply(new THREE.Quaternion().fromArray(pose.q[b.key] || [0, 0, 0, 1])).multiply(back).toArray())
+    });
+    const clips = [];
+    if (rigged.keys.length > 1) clips.push({ name: MY_MOVE, frames: clipFrames(rigged).map(f => frame(f.t, f.pose)) });
+    const now = rigPoseBody(owner);
+    if (!isRestPose(now)) clips.push({ name: 'Mi pose', frames: [frame(0, now), frame(1, now)] });
+    rigExportCache.set(owner.id, { bones: bones.map(b => ({ name: prefix + b.bone, parent: bones.findIndex(q => q.key === b.parent), pos: world(b.pos) })), clips });
   }
-
-  return false;
+  const rig = rigExportCache.get(owner.id);
+  if (entry === owner) {
+    const rest = new THREE.BufferGeometry();
+    rest.setAttribute('position', new THREE.BufferAttribute(owner._rig.rest.position, 3));
+    rest.setAttribute('normal', new THREE.BufferAttribute(owner._rig.rest.normal, 3));
+    if (owner._rig.geo.attributes.uv) rest.setAttribute('uv', owner._rig.geo.attributes.uv);
+    return { rig, geometry: rest, matrix: owner.mesh.matrixWorld.clone(), index: owner._rig.skin.index, weight: owner._rig.skin.weight };
+  }
+  // Pieza suelta: vuelve a su lugar de reposo y obedece a un solo hueso.
+  const geometry = entry.mesh.geometry, n = geometry.attributes.position.count, index = new Uint16Array(n * 4), weight = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { index[i * 4] = bone; weight[i * 4] = 1; }
+  entry.mesh.updateWorldMatrix(true, false);
+  const matrix = body.clone().multiply(owner._rig.mats[bone].clone().invert()).multiply(body.clone().invert()).multiply(entry.mesh.matrixWorld);
+  return { rig, geometry, matrix, index, weight };
 }
 
-if (rigQuickBtn) {
-  rigQuickBtn.addEventListener('click', () => {
-    if (!activeRig || rigEntryId == null) return;
-    const entry = sceneObjects.get(rigEntryId);
-    if (!entry || !entry.mesh || !entry.mesh.geometry) return;
-    rigAddJointMode = false;
-    activeRig.loadQuickHumanoid(entry.mesh.geometry);
-    if (activeRig.joints.length) selectRigJoint(activeRig.joints[0].id);
-    showToast('Esqueleto rápido listo. Pulsa "Activar Pose" para doblar.', 'success');
-  });
+function exportMonoForVideo(entry) {
+  const ids = [entry.id, ...rigPieces(entry).flatMap(p => getSubtreeIds(p.id))];
+  const group = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  exportToGLB(new Map(ids.map(id => [id, sceneObjects.get(id)])), baseName(getOutlinerDisplayName(group || entry)));
 }
-if (rigAddJointBtn) {
-  rigAddJointBtn.addEventListener('click', () => {
-    if (activeRig && activeRig.bound) {
-      showToast('Primero pulsa "Quitar" o "Fijar Pose" para añadir más huesos.', 'info');
-      return;
-    }
-    rigAddJointMode = !rigAddJointMode;
-    updateRigStatus();
-    if (rigAddJointMode) showToast('Haz clic sobre la figura para agregar articulaciones.', 'info');
-  });
+
+// --- monos para empezar ---
+// El cuerpo del "Mono listo" sale de las mismas extrusiones que enseña la guia.
+function monoCubeGeometry() {
+  return new THREE.BoxGeometry(66, 66, 40, 3, 3, 1);
 }
-if (rigBindBtn) {
-  rigBindBtn.addEventListener('click', () => {
-    if (!activeRig || !activeRig.joints.length || rigEntryId == null) {
-      showToast('Primero crea huesos con "Esqueleto Rápido" o "Añadir Punto".', 'info');
-      return;
-    }
-    const entry = sceneObjects.get(rigEntryId);
-    if (!entry || !entry.mesh || !entry.mesh.geometry) return;
-    rigAddJointMode = false;
-    activeRig.bindMesh(entry.mesh.geometry);
-    const pickId = selectedRigJointId || (activeRig.joints[1] ? activeRig.joints[1].id : activeRig.joints[0].id);
-    selectRigJoint(pickId);
-    showToast('Pose activada: haz clic en cualquier esfera y rota para doblar.', 'success');
-  });
+function buildMonoGeometry() {
+  let geo = monoCubeGeometry(), sel = null;
+  const pick = (nx, ny, nz, best) => {
+    const list = buildFaceGroups(geo).groups.filter(g => g.normal.x * nx + g.normal.y * ny + g.normal.z * nz > 0.9);
+    sel = new Set([list.sort((a, b) => best(b) - best(a))[0].id]);
+  };
+  const step = (fn, ...a) => { const r = fn(geo, sel, ...a, true); geo.dispose(); geo = r.geometry; sel = r.selectedGroupIds; };
+  pick(0, -1, 0, g => g.center.x); step(extrudeSelectedFaces, 42); step(extrudeSelectedFaces, 14); // piernas
+  pick(0, 0, 1, g => g.center.x - g.center.y * 10); step(extrudeSelectedFaces, 12);  // pies
+  pick(1, 0, 0, g => g.center.y); step(scaleSelectedFaces, 0.82); step(extrudeSelectedFaces, 56); // brazos
+  pick(0, 1, 0, g => -Math.abs(g.center.x)); step(extrudeSelectedFaces, 8);           // cuello
+  step(extrudeSelectedFaces, 6); step(scaleSelectedFaces, 2.1);                      // cabeza
+  step(extrudeSelectedFaces, 44); step(scaleSelectedFaces, 0.82);
+  return geo;
 }
-if (rigResetBtn) {
-  rigResetBtn.addEventListener('click', () => {
-    if (!activeRig || rigEntryId == null) return;
-    const entry = sceneObjects.get(rigEntryId);
-    activeRig.resetPose(entry && entry.mesh ? entry.mesh.geometry : null);
-    updateRigStatus();
-    showToast('Pose restablecida.', 'info');
-  });
+
+function addSolid(geometry, color, position, name, parentId = null) {
+  const built = buildObject('cube', color, {});
+  built.node.geometry.dispose();
+  built.node.geometry = geometry;
+  built.node.position.copy(position);
+  parentNodeOf(parentId).add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId, sculpted: true, name, collapsed: false });
+  return id;
 }
-if (rigBakeBtn) {
-  rigBakeBtn.addEventListener('click', () => {
-    if (!activeRig || rigEntryId == null) return;
-    const entry = sceneObjects.get(rigEntryId);
-    if (entry) {
-      entry.sculpted = true;
-      entry.primParams = undefined;
-    }
-    activeRig.dispose(null);
-    activeRig = null;
-    rigEntryId = null;
-    selectedRigJointId = null;
-    showToast('Pose fijada como malla.', 'success');
-    setMode(lastObjectTransformMode);
-    pushHistory();
-  });
+
+function addMono(kind) {
+  const at = nextPlacement();
+  if (kind === 'mono-cube') {
+    // En el aire, para que las piernas lleguen justo al piso.
+    selectObject(addSolid(monoCubeGeometry(), 0x4f9d8f, new THREE.Vector3(at.x, 89, at.z), 'Cuerpo'));
+  } else {
+    const ids = [addSolid(buildMonoGeometry(), 0x4f9d8f, new THREE.Vector3(at.x, 89, at.z), 'Cuerpo')];
+    [[-1, 'Ojo der'], [1, 'Ojo izq']].forEach(([s, name]) => ids.push(addSolid(new THREE.SphereGeometry(5.5, 20, 14), 0x1c1c22, new THREE.Vector3(at.x + s * 11, 89 + 72, at.z + 38), name)));
+    const gid = createGroupFromIds(ids);
+    sceneObjects.get(gid).name = 'Mono';
+    selectObject(gid);
+  }
+  renderLayerList();
+  focusCameraOnSelection();
+  pushHistory();
 }
-if (rigClearBtn) {
-  rigClearBtn.addEventListener('click', () => {
-    if (!activeRig || rigEntryId == null) return;
-    const entry = sceneObjects.get(rigEntryId);
-    activeRig.dispose(entry && entry.mesh ? entry.mesh.geometry : null);
-    activeRig = null;
-    rigEntryId = null;
-    selectedRigJointId = null;
-    transform.detach();
-    updateRigStatus();
-    showToast('Huesos eliminados y malla restaurada.', 'info');
-  });
+
+const MONO_STEPS = [
+  ['Pon el cubo', 'Toca <b>Agregar › Cubo para mono</b>. Ya viene con las caras cortadas para sacar brazos y piernas.'],
+  ['Entra a Edición', 'Con el cubo elegido, toca la pestaña <b>Edición</b>. Deja marcada <b>Simetría X</b>: lo que haces en un lado se hace en el otro.'],
+  ['Piernas', 'Gira la vista para verlo por abajo. Toca <b>una cara de la orilla</b>, pon <b>Dist en 42</b> y toca <b>Extruir</b>. Salen las dos piernas. Baja a 14 y extruye otra vez.'],
+  ['Pies', 'Toca la cara de adelante <b>de más abajo</b> y extruye 12.'],
+  ['Brazos', 'Toca la cara <b>de arriba del costado</b> toca <b>Esc−</b> para que salga más delgado y extruye 56.'],
+  ['Cuello y cabeza', 'Toca la cara <b>del centro de arriba</b>. Extruye 8 para el cuello y 6 más. Toca <b>Esc+</b> cuatro veces para ensanchar, y extruye 44 para la cabeza.'],
+  ['Ojos y gorro (si quieres)', 'Agrega esferas y ponlas en la cara. Marca todo y toca <b>Agrupar</b>: después siguen a la cabeza solas.'],
+  ['Esqueleto', 'Toca tu mono, abre la pestaña <b>Huesos</b> y toca <b>Poner esqueleto</b>. Si una bolita quedó corrida, arrástrala.'],
+  ['¡A moverlo!', 'Toca <b>Activar</b>. Arrastra una mano o un pie, o elige un movimiento y toca <b>Probar</b>.'],
+  ['Al editor de video', 'Toca <b>Para el video</b>: baja un archivo .glb. Ábrelo en tu editor y elige ahí el movimiento.']
+];
+let monoStep = 0;
+const monoGuide = document.getElementById('monoGuide');
+function showMonoGuide(step) {
+  if (step == null) { monoGuide.style.display = 'none'; return; }
+  monoStep = Math.max(0, Math.min(MONO_STEPS.length - 1, step));
+  monoGuide.style.display = 'block';
+  document.getElementById('monoGuideTitle').textContent = `${monoStep + 1} de ${MONO_STEPS.length} · ${MONO_STEPS[monoStep][0]}`;
+  document.getElementById('monoGuideText').innerHTML = MONO_STEPS[monoStep][1];
+  document.getElementById('monoGuidePrev').disabled = monoStep === 0;
+  document.getElementById('monoGuideNext').textContent = monoStep === MONO_STEPS.length - 1 ? 'Terminar' : 'Siguiente';
 }
-if (rigExitBtn) rigExitBtn.addEventListener('click', () => setMode(lastObjectTransformMode));
+document.getElementById('monoGuidePrev').addEventListener('click', () => showMonoGuide(monoStep - 1));
+document.getElementById('monoGuideNext').addEventListener('click', () => showMonoGuide(monoStep === MONO_STEPS.length - 1 ? null : monoStep + 1));
+document.getElementById('monoGuideClose').addEventListener('click', () => showMonoGuide(null));
 
 // --- Edit Mode (Caras / Quads / Extrusión / Inset) ---
 const editRow = document.getElementById('editRow');
@@ -10392,8 +10929,11 @@ function setMode(mode) {
     exitEditMode();
   }
   if (prevMode === 'rig' && mode !== 'rig') {
-    exitRigMode(false);
+    exitRigMode();
   }
+  // Editar y esculpir trabajan sobre la malla sin doblar.
+  if (mode === 'edit' || mode === 'sculpt') hideAllRigs();
+  else showAllRigs();
   if (prevMode === 'spline' && mode !== 'spline') {
     clearSplinePreview();
     splinePoints = [];
@@ -10404,12 +10944,11 @@ function setMode(mode) {
   }
   if (mode === 'edit') {
     const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
-    if (!enterEditMode(entry)) return;
+    if (!enterEditMode(entry)) { if (prevMode !== 'sculpt') showAllRigs(); return; }
   }
   if (mode === 'rig') {
     const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
     if (!enterRigMode(entry)) return;
-    if (activeRig) activeRig.rootGroup.visible = true;
   }
   toolMode = mode;
   if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
@@ -10431,6 +10970,8 @@ function setMode(mode) {
 
   if (editRow) editRow.style.display = mode === 'edit' ? 'flex' : 'none';
   if (rigRow) rigRow.style.display = mode === 'rig' ? 'flex' : 'none';
+
+  if (mode === 'rig') { rebuildRigOverlay(); updateRigUI(); }
 
   if (mode === 'edit' || mode === 'rig') {
     transform.detach();
@@ -10907,6 +11448,7 @@ function syncMirrorTransform(entry) {
 function animate() {
   requestAnimationFrame(animate);
   orbit.update();
+  tickRig();
   if (sculptDragging && pendingSculptPoint && selectedId != null) {
     const entry = sceneObjects.get(selectedId);
     if (entry && entry.kind !== 'null') {

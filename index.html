@@ -169,6 +169,12 @@
     background: #2f5b8e !important; color: #ffffff !important;
     border-color: #5e9be6 !important; font-weight: 600;
   }
+  #monoGuide {
+    position: absolute; left: 62px; bottom: 14px; width: 270px; z-index: 40; padding: 10px 12px;
+    background: rgba(30,32,38,0.96); border: 1px solid #454545; border-radius: 8px; color: #e4e4e4; font-size: 13px;
+  }
+  #monoGuide p { margin: 8px 0 10px; line-height: 1.45; }
+  .mono-guide-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .context-btn > svg {
     width: 14px; height: 14px; fill: none; stroke: currentColor;
     stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
@@ -996,6 +1002,10 @@
       <div class="dropdown" id="addMenu">
         <button class="dropbtn">Agregar</button>
         <div class="dropdown-content">
+          <button class="abtn" data-add="mono">🐵 Mono listo</button>
+          <button class="abtn" data-add="mono-cube">🧊 Cubo para mono</button>
+          <button class="abtn" data-add="mono-guide">🎓 Cómo hacer un mono</button>
+          <div class="dropdown-divider"></div>
           <button class="abtn" data-add="cube">🧊 Cubo</button>
           <button class="abtn" data-add="sphere">⚪ Esfera</button>
           <button class="abtn" data-add="cylinder">🥫 Cilindro</button>
@@ -1103,13 +1113,20 @@
       </div>
 
       <div id="rigRow" class="context-group" style="display:none; flex-wrap:wrap;">
-        <button id="rigQuickBtn" class="context-btn" style="background:#1c313a; border-color:#2c7a8c; color:#8ef0ff;" title="Crear esqueleto proporcional automático">🧍 Esqueleto Rápido</button>
-        <button id="rigAddJointBtn" class="context-btn" title="Clic en la figura para añadir una articulación">➕ Punto</button>
-        <button id="rigBindBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;" title="Conectar malla a los huesos para doblarla">Activar Pose</button>
-        <button id="rigResetBtn" class="context-btn" title="Volver los huesos a su posición inicial">↺ Restablecer</button>
-        <button id="rigBakeBtn" class="context-btn" title="Guardar la pose deformada como malla fija">✓ Fijar Pose</button>
-        <button id="rigClearBtn" class="context-btn btn-danger" title="Quitar huesos y restaurar figura">✕ Quitar</button>
-        <span id="rigStatusLabel" style="color:#8ef0ff; font-size:11px;">Sin huesos</span>
+        <button id="rigQuickBtn" data-rig-state="none" class="context-btn" style="background:#1c313a; border-color:#2c7a8c; color:#8ef0ff;" title="Pone el esqueleto ya hecho y lo acomoda a tu mono">🧍 Poner esqueleto</button>
+        <button id="rigBindBtn" data-rig-state="fit" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;" title="Une el esqueleto al mono para poder moverlo">✓ Activar</button>
+        <label data-rig-state="fit" class="context-slider"><input id="rigSymX" type="checkbox" checked> Mover los dos lados</label>
+        <select id="rigMoveSelect" data-rig-state="on" class="axis-input" style="background:#1b1b1b; padding:3px 6px; border:1px solid #3c3c3c; border-radius:4px; font-size:11px; width:auto; text-align:left;" title="Movimiento para probar"></select>
+        <button id="rigPlayBtn" data-rig-state="on" class="context-btn" title="Ver el movimiento elegido">▶ Probar</button>
+        <button id="rigKeyBtn" data-rig-state="on" class="context-btn" title="Guarda esta postura. Con dos o más se arma tu propio movimiento">＋ Guardar pose</button>
+        <button id="rigKeysClearBtn" data-rig-state="on" class="context-btn" title="Borra las poses guardadas de tu movimiento">Borrar poses</button>
+        <button id="rigResetBtn" data-rig-state="on" class="context-btn" title="Volver a la postura inicial">↺ Derecho</button>
+        <button id="rigVideoBtn" data-rig-state="on" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Baja el mono con su esqueleto (.glb) para tu editor de video">🎬 Para el video</button>
+        <button id="rigAdjustBtn" data-rig-state="on" class="context-btn" title="Volver a acomodar las bolitas">Ajustar huesos</button>
+        <button id="rigAddJointBtn" data-rig-state="none fit" class="context-btn" title="Agregar un hueso más, por ejemplo para una cola">➕ Punto</button>
+        <button id="rigBakeBtn" data-rig-state="on" class="context-btn" title="Dejar esta postura fija y sacar el esqueleto">Fijar pose</button>
+        <button id="rigClearBtn" data-rig-state="fit on" class="context-btn btn-danger" title="Quitar el esqueleto y dejar el mono como estaba">✕ Quitar</button>
+        <span id="rigStatusLabel" style="color:#8ef0ff; font-size:11px;"></span>
         <button id="rigExitBtn" class="context-btn" title="Volver a Objeto">Listo</button>
       </div>
 
@@ -1196,9 +1213,18 @@
       </div>
     </div>
 
+    <!-- Guia para hacer un mono (no tapa la figura: va abajo a la izquierda) -->
+    <div id="monoGuide" style="display:none;">
+      <div class="mono-guide-head"><b id="monoGuideTitle"></b><button id="monoGuideClose" class="context-btn" title="Cerrar">✕</button></div>
+      <p id="monoGuideText"></p>
+      <div class="mono-guide-head"><button id="monoGuidePrev" class="context-btn">Anterior</button><button id="monoGuideNext" class="context-btn active">Siguiente</button></div>
+    </div>
+
     <!-- Quick Add Floating Menu (Shift+A) -->
     <div id="quickAddMenu" role="menu">
       <div class="qa-header"><span>Agregar a la escena</span><span>Shift+A</span></div>
+      <button class="qa-item" data-qa-add="mono"><span class="qa-dot" style="background:#4f9d8f"></span>Mono listo</button>
+      <button class="qa-item" data-qa-add="mono-cube"><span class="qa-dot" style="background:#4f9d8f"></span>Cubo para mono</button>
       <button class="qa-item" data-qa-add="cube"><span class="qa-dot" style="background:#e8944a"></span>Cubo</button>
       <button class="qa-item" data-qa-add="sphere"><span class="qa-dot" style="background:#e8944a"></span>Esfera</button>
       <button class="qa-item" data-qa-add="cylinder"><span class="qa-dot" style="background:#e8944a"></span>Cilindro</button>

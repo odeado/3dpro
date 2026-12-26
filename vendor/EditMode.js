@@ -512,7 +512,7 @@ export function buildEditSelectionBorderGeometry(topo, selectedGroupIds, symX = 
 }
 
 export function buildCleanQuadWireGeometry(topo) {
-  // Draws only outer/non-coplanar edges so quads look clean like Blender Edit Mode
+  // Draws the outline of every selectable face; only the diagonal inside a quad is hidden
   const edgeData = new Map();
   topo.tris.forEach(tr => {
     for (let e = 0; e < 3; e++) {
@@ -521,16 +521,15 @@ export function buildCleanQuadWireGeometry(topo) {
       const ek = edgeKey(ka, kb);
       let rec = edgeData.get(ek);
       if (!rec) {
-        edgeData.set(ek, { a: tr.verts[a], b: tr.verts[b], n1: tr.normal, n2: null });
+        edgeData.set(ek, { a: tr.verts[a], b: tr.verts[b], g1: topo.triToGroup[tr.index], g2: -1 });
       } else {
-        rec.n2 = tr.normal;
+        rec.g2 = topo.triToGroup[tr.index];
       }
     }
   });
   const pts = [];
   edgeData.forEach(rec => {
-    // Hide coplanar diagonal inside a quad for clean quad wireframe look
-    if (rec.n2 && rec.n1.dot(rec.n2) > 0.992) return;
+    if (rec.g2 === rec.g1) return;
     pts.push(rec.a.x, rec.a.y, rec.a.z, rec.b.x, rec.b.y, rec.b.z);
   });
   const geo = new THREE.BufferGeometry();

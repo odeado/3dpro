@@ -4,6 +4,7 @@ import * as THREE from './three.module.js';
  * Self-contained binary glTF 2.0 (.glb) exporter for 3DPro.
  * Preserves world transforms, normals, UVs, PBR metallic-roughness, emissive,
  * clearcoat, transmission/IOR, and embedded PNG textures (procedural or image).
+ * Figures with a skeleton (options.getSkin) keep it, with their own animations.
  */
 
 function align4(n) {
@@ -69,6 +70,51 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
   const materials = [];
   const meshes = [];
   const nodes = [];
+  const skins = [];
+  const animations = [];
+  const roots = [];
+  const getSkin = options.getSkin || (() => null);
+
+  const appendAccessor = (array, componentType, type, extra = {}) => {
+    const bufferView = appendBytes(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), extra.target);
+    const size = { SCALAR: 1, VEC3: 3, VEC4: 4, MAT4: 16 }[type];
+    const acc = { bufferView, componentType, count: array.length / size, type };
+    if (extra.min) { acc.min = extra.min; acc.max = extra.max; }
+    accessors.push(acc);
+    return accessors.length - 1;
+  };
+
+  // One skin per skeleton: joint nodes in rest position (no rotation), so each
+  // inverse bind matrix is just the opposite translation.
+  const skinCache = new Map();
+  const getSkinIndex = (rig) => {
+    if (skinCache.has(rig)) return skinCache.get(rig);
+    const first = nodes.length;
+    const inverse = new Float32Array(rig.bones.length * 16);
+    rig.bones.forEach((b, i) => {
+      const up = b.parent >= 0 ? rig.bones[b.parent].pos : [0, 0, 0];
+      nodes.push({ name: b.name, translation: b.pos.map((v, k) => v - up[k]) });
+      if (b.parent >= 0) (nodes[first + b.parent].children || (nodes[first + b.parent].children = [])).push(first + i);
+      else roots.push(first + i);
+      inverse.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -b.pos[0], -b.pos[1], -b.pos[2], 1], i * 16);
+    });
+    const joints = rig.bones.map((_, i) => first + i);
+    skins.push({ joints, skeleton: first, inverseBindMatrices: appendAccessor(inverse, 5126, 'MAT4') });
+    rig.clips.forEach(clip => {
+      const times = new Float32Array(clip.frames.map(f => f.t));
+      const input = appendAccessor(times, 5126, 'SCALAR', { min: [times[0]], max: [times[times.length - 1]] });
+      const samplers = [], channels = [];
+      const track = (node, path, values, type) => {
+        samplers.push({ input, output: appendAccessor(new Float32Array(values), 5126, type), interpolation: 'LINEAR' });
+        channels.push({ sampler: samplers.length - 1, target: { node, path } });
+      };
+      track(first, 'translation', clip.frames.flatMap(f => f.root), 'VEC3');
+      rig.bones.forEach((_, i) => track(first + i, 'rotation', clip.frames.flatMap(f => f.q[i]), 'VEC4'));
+      animations.push({ name: clip.name, samplers, channels });
+    });
+    skinCache.set(rig, skins.length - 1);
+    return skins.length - 1;
+  };
   const extensionsUsed = new Set();
 
   const imageCache = new Map();
@@ -175,12 +221,13 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     const mesh = entry.mesh;
     if (!mesh || !mesh.isMesh || !mesh.geometry) return;
 
-    const srcGeo = mesh.geometry;
+    const skin = getSkin(entry);
+    const srcGeo = skin ? skin.geometry : mesh.geometry;
     const posAttr = srcGeo.attributes.position;
     if (!posAttr || posAttr.count === 0) return;
 
     mesh.updateMatrixWorld(true);
-    const mw = mesh.matrixWorld;
+    const mw = skin ? skin.matrix : mesh.matrixWorld;
     normalMat.getNormalMatrix(mw);
 
     // Positions (world space)
@@ -254,6 +301,11 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       attributes.TEXCOORD_0 = uvAcc;
     }
 
+    if (skin) {
+      attributes.JOINTS_0 = appendAccessor(skin.index, 5123, 'VEC4', { target: 34962 });
+      attributes.WEIGHTS_0 = appendAccessor(skin.weight, 5126, 'VEC4', { target: 34962 });
+    }
+
     // Indices
     const prim = { attributes };
     if (srcGeo.index && srcGeo.index.count > 0) {
@@ -278,7 +330,10 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     const meshName = String(getLabel(entry) || `Mesh_${entry.id}`);
     const meshIdx = meshes.length;
     meshes.push({ name: meshName, primitives: [prim] });
-    nodes.push({ name: meshName, mesh: meshIdx });
+    const node = { name: meshName, mesh: meshIdx };
+    if (skin) node.skin = getSkinIndex(skin.rig);
+    nodes.push(node);
+    roots.push(nodes.length - 1);
     exportedCount++;
   });
 
@@ -289,7 +344,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
   const gltf = {
     asset: { version: '2.0', generator: '3DPro GLBExporter' },
     scene: 0,
-    scenes: [{ nodes: nodes.map((_, i) => i) }],
+    scenes: [{ nodes: roots }],
     nodes,
     meshes,
     materials,
@@ -297,6 +352,8 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     bufferViews,
     buffers: [{ byteLength: binOffset }]
   };
+  if (skins.length > 0) gltf.skins = skins;
+  if (animations.length > 0) gltf.animations = animations;
   if (images.length > 0) gltf.images = images;
   if (textures.length > 0) gltf.textures = textures;
   if (extensionsUsed.size > 0) gltf.extensionsUsed = Array.from(extensionsUsed);
