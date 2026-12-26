@@ -2994,7 +2994,7 @@ function focusCameraOnSelection() {
     const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) * aspect);
     offset.multiplyScalar(radius / Math.sin(half));
   } else {
-    offset.multiplyScalar(radius + 300);
+    offset.multiplyScalar(radius + 5000); // lejos, para que un mueble alto no salga cortado
     activeCamera.zoom = (ORTHO_HALF_HEIGHT * aspect) / radius;
     activeCamera.updateProjectionMatrix();
   }
@@ -3556,9 +3556,10 @@ function hideDashedLine() {
 function project3DToScreen(worldPos) {
   if (!worldPos) return { x: -9999, y: -9999, visible: false };
   const p = worldPos.clone().project(activeCamera);
-  const rect = wrap.getBoundingClientRect();
-  const x = (p.x * 0.5 + 0.5) * rect.width;
-  const y = (-(p.y * 0.5) + 0.5) * rect.height;
+  const full = wrap.getBoundingClientRect();
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : full; // en 4 vistas, el cuadrante en uso
+  const x = rect.left - full.left + (p.x * 0.5 + 0.5) * rect.width;
+  const y = rect.top - full.top + (-(p.y * 0.5) + 0.5) * rect.height;
   return { x, y, visible: p.z < 1 };
 }
 
@@ -3582,6 +3583,7 @@ function showHudBadge(id, text, worldPos, type = 'size', isTope = false) {
   }
   badge.className = `hud-badge hud-badge-${type}` + (isTope ? ' tope' : '') + (type === 'size' ? ' active-orange' : '');
   badge.innerHTML = text;
+  delete badge.dataset.off;
   badge.dataset.worldX = worldPos.x;
   badge.dataset.worldY = worldPos.y;
   badge.dataset.worldZ = worldPos.z;
@@ -3601,6 +3603,7 @@ function showHudBadge(id, text, worldPos, type = 'size', isTope = false) {
 function updateHUDPositions() {
   if (activeHudBadges.length === 0) return;
   activeHudBadges.forEach(badge => {
+    if (badge.dataset.off) return;
     const wx = parseFloat(badge.dataset.worldX);
     const wy = parseFloat(badge.dataset.worldY);
     const wz = parseFloat(badge.dataset.worldZ);
@@ -3696,6 +3699,8 @@ handleDefinitions.forEach(def => {
   const wireGeo = new THREE.EdgesGeometry(handleGeo);
   const wireMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false });
   const wire = new THREE.LineSegments(wireGeo, wireMat);
+  mesh.renderOrder = 1000; // siempre por encima del piso y de las figuras
+  wire.renderOrder = 1001;
   mesh.add(wire);
 
   handleGroup.add(mesh);
@@ -3738,15 +3743,40 @@ function updateHandles(id) {
     else if (def.axis === 'z') lPos.z = (def.dir === 1 ? bb.max.z : bb.min.z);
 
     const wPos = lPos.clone().applyMatrix4(entry.mesh.matrixWorld);
-    mesh.position.copy(wPos);
     entry.mesh.getWorldQuaternion(mesh.quaternion);
+    mesh.userData.face = wPos;
+    mesh.userData.out = new THREE.Vector3();
+    mesh.userData.out[def.axis] = def.dir;
+    mesh.userData.out.applyQuaternion(mesh.quaternion);
   });
 
   handleGroup.visible = true;
+  layoutHandles();
+}
+
+// Los tiradores miden siempre lo mismo EN PANTALLA y van un poco separados
+// de la cara. Antes eran cubos de 6 mm: en un mueble grande no se podian
+// agarrar, y en una tabla fina los de arriba y abajo quedaban encimados.
+const COARSE_POINTER = window.matchMedia('(any-pointer: coarse)').matches;
+function layoutHandles() {
+  if (!handleGroup.visible) return;
+  const size = COARSE_POINTER ? 20 : 13;
+  const h = (fourViewMode ? quadrantRectDOM(activeQuadrant).height : wrap.clientHeight) || 1;
+  handleMeshes.forEach(mesh => {
+    const { face, out } = mesh.userData;
+    if (!face) return;
+    const mmPerPx = activeCamera.isPerspectiveCamera
+      ? 2 * activeCamera.position.distanceTo(face) * Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) / (activeCamera.zoom * h)
+      : (activeCamera.top - activeCamera.bottom) / (activeCamera.zoom * h);
+    mesh.scale.setScalar(size * mmPerPx / 6);
+    mesh.position.copy(face).addScaledVector(out, size * 1.1 * mmPerPx);
+  });
 }
 
 // Estado de Arrastre de Tiradores
 let isDraggingHandle = false;
+let handlePointerId = null;
+let handleMoved = false;
 let activeDragHandle = null;
 let dragStartPointer = { clientX: 0, clientY: 0 };
 let dragStartPos = new THREE.Vector3();
@@ -3928,8 +3958,7 @@ function onHandleDrag(clientX, clientY) {
     showHudBadge('rem', isTope ? `0 TOPE` : `${Math.round(minRemDist)} mm`, midPos, 'rem', isTope);
   } else {
     hideDashedLine();
-    const b = document.getElementById('hud_badge_rem');
-    if (b) b.style.display = 'none';
+    hideHudBadge('rem');
   }
 
   updateHandles(selectedId);
@@ -3958,10 +3987,11 @@ function isOwnCopy(otherId, id) {
   return gen != null && isDescendantOf(id, gen);
 }
 
+let snapPaused = false;
 function applyLiveFurnitureSnap(id) {
   const entry = sceneObjects.get(id);
   // Solo al mover: girando, el iman corria la pieza de su lugar.
-  const boxA = entry && toolMode === 'translate' ? entryWorldBox(entry) : null; // en un grupo, la caja de todo el mueble
+  const boxA = entry && !snapPaused && toolMode === 'translate' ? entryWorldBox(entry) : null; // en un grupo, la caja de todo el mueble
   if (!boxA || boxA.isEmpty()) {
     hideSnapGuides();
     return;
@@ -4140,7 +4170,7 @@ function fmtRulerVal(mmVal) {
 
 function hideHudBadge(key) {
   const b = document.getElementById('hud_badge_' + key);
-  if (b) b.style.display = 'none';
+  if (b) { b.style.display = 'none'; b.dataset.off = '1'; } // sin esto volvia a aparecer en el cuadro siguiente
 }
 
 transform.addEventListener('dragging-changed', (e) => {
@@ -6250,7 +6280,7 @@ function renderLayerList() {
       let started = false;
       const moveCheck = (ev) => {
         if (started) return;
-        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 6) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > (ev.pointerType === 'mouse' ? 6 : 14)) {
           started = true;
           cleanupCheck();
           startRowDrag(ev, entry.id, row);
@@ -7598,22 +7628,66 @@ const pointer = new THREE.Vector2();
 // Que se elige al tocar una figura que esta dentro de grupos: un toque elige
 // el mueble entero, doble toque entra un nivel. Si ya se esta trabajando
 // adentro de un grupo, un toque elige a sus vecinas directamente.
+// Clonador y Simetria no cuentan como nivel: un toque elige la pieza (tocar
+// una copia o el espejo elige su original). Ellos se eligen en la lista.
 let lastPick = { time: 0, x: 0, y: 0 };
 function pickLevel(leafId, isDouble) {
-  const gen = generatorOfCopy(leafId);
   const chain = [];
-  for (let e = sceneObjects.get(gen != null ? gen : leafId); e && chain.length < 50; e = sceneObjects.get(e.parentId)) chain.unshift(e.id);
-  if (gen != null) chain.push(generatorSourceId(sceneObjects.get(gen))); // doble toque en una copia: su original
+  for (let e = sceneObjects.get(originalOf(leafId)); e && chain.length < 50; e = sceneObjects.get(e.parentId)) {
+    if (!isGenerator(e)) chain.unshift(e.id);
+  }
   const at = chain.indexOf(selectedId);
   if (at !== -1) return chain[isDouble ? Math.min(at + 1, chain.length - 1) : at];
   const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
-  const near = sel && sel.parentId != null ? chain.find(id => sceneObjects.get(id).parentId === sel.parentId) : undefined;
+  const level = sel ? plainParentId(sel) : null;
+  const near = level != null ? chain.find(id => plainParentId(sceneObjects.get(id)) === level) : undefined;
   return near !== undefined ? near : chain[0];
 }
 
-function onPick(clientX, clientY, ev) {
-  const now = performance.now();
-  const isDouble = now - lastPick.time < 380 && Math.hypot(clientX - lastPick.x, clientY - lastPick.y) < 16;
+// La pieza original que corresponde a una pieza de una copia o de un espejo.
+function originalOf(id) {
+  for (let guard = 0; guard < 20; guard++) {
+    const genId = generatorOfCopy(id);
+    if (genId == null) return id;
+    let root = id;
+    while (sceneObjects.get(root).parentId !== genId) root = sceneObjects.get(root).parentId;
+    const srcId = generatorSourceId(sceneObjects.get(genId));
+    if (!sceneObjects.has(srcId)) return genId;
+    const twin = getSubtreeIds(srcId)[getSubtreeIds(root).indexOf(id)];
+    id = twin != null && sceneObjects.get(twin).kind === sceneObjects.get(id).kind ? twin : srcId;
+  }
+  return id;
+}
+
+// Que hay bajo el dedo o el lapiz. Una pieza le gana a la marca invisible de
+// un grupo o de una luz. Con lapiz o dedo, si el toque cae apenas afuera se
+// prueba alrededor: el canto de una tabla puede medir muy pocos pixeles.
+function pickAt(clientX, clientY, rect, cam, coarse) {
+  const all = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o));
+  const solids = all.filter(o => o.kind !== 'null').map(o => o.pickMesh);
+  const marks = all.filter(o => o.kind === 'null' && !all.some(c => c.parentId === o.id)).map(o => o.pickMesh);
+  const cast = (x, y, meshes) => {
+    pointer.x = ((x - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((y - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, cam);
+    const hit = raycaster.intersectObjects(meshes, false).find(h => h.object.userData.ownerId != null);
+    return hit ? hit.object.userData.ownerId : null;
+  };
+  let id = cast(clientX, clientY, solids);
+  if (id == null) id = cast(clientX, clientY, marks);
+  const rings = coarse ? [6, 12] : [4];
+  for (let k = 0; id == null && k < rings.length; k++) {
+    for (let a = 0; id == null && a < 8; a++) {
+      id = cast(clientX + rings[k] * Math.cos(a * Math.PI / 4), clientY + rings[k] * Math.sin(a * Math.PI / 4), solids);
+    }
+  }
+  return id;
+}
+
+function onPick(clientX, clientY, ev, keepOnMiss) {
+  const now = ev ? ev.timeStamp : performance.now();
+  const coarse = !!ev && ev.pointerType !== 'mouse';
+  const isDouble = now - lastPick.time < (coarse ? 500 : 380) && Math.hypot(clientX - lastPick.x, clientY - lastPick.y) < (coarse ? 32 : 16);
   lastPick = { time: now, x: clientX, y: clientY };
   let rect, cam;
   if (fourViewMode) {
@@ -7624,21 +7698,15 @@ function onPick(clientX, clientY, ev) {
     rect = renderer.domElement.getBoundingClientRect();
     cam = activeCamera;
   }
-  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, cam);
-  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o)).map(o => o.pickMesh);
-  const hits = raycaster.intersectObjects(pickable, false);
-  if (hits.length) {
-    const ownerId = hits[0].object.userData.ownerId;
-    if (ownerId == null) selectObject(null);
-    else if (toolMode === 'sculpt') selectObject(ownerId);
+  const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
+  if (ownerId != null) {
+    if (toolMode === 'sculpt') selectObject(ownerId);
     else {
       const target = pickLevel(ownerId, isDouble);
       if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
       else { multiSelectedIds.clear(); selectObject(target); }
     }
-  } else if (toolMode !== 'sculpt') {
+  } else if (toolMode !== 'sculpt' && !keepOnMiss) {
     // en modo Esculpir, tocar el fondo es para orbitar y ver otro angulo --
     // no tiene que deseleccionar la figura que se esta esculpiendo.
     selectObject(null);
@@ -8815,17 +8883,50 @@ if (extrudeApplyBtn) extrudeApplyBtn.addEventListener('click', () => {
   pushHistory();
 });
 
+// La mano apoyada mientras se usa el lapiz no cuenta como toque.
+let penId = null, penUpAt = -Infinity;
+const palmIds = new Set();
+['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(type => {
+  window.addEventListener(type, (e) => {
+    const ended = type === 'pointerup' || type === 'pointercancel';
+    if (e.pointerType === 'pen') {
+      if (type === 'pointerdown') penId = e.pointerId;
+      else if (ended && e.pointerId === penId) { penId = null; penUpAt = performance.now(); }
+      return;
+    }
+    if (e.pointerType !== 'touch') return;
+    if (type === 'pointerdown' && wrap.contains(e.target) && (penId != null || performance.now() - penUpAt < 300)) palmIds.add(e.pointerId);
+    if (!palmIds.has(e.pointerId)) return;
+    if (ended) palmIds.delete(e.pointerId);
+    e.stopImmediatePropagation();
+  }, { capture: true });
+});
+
 // Interacción de Tiradores Directos (Push-Pull Handles)
+// El tirador mas cercano al toque, medido en pantalla: con el lapiz alcanza
+// con tocar cerca. Si dos quedan encimados gana el de adelante.
+function handleAt(e) {
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  const reach = e.pointerType === 'mouse' ? 17 : 26;
+  let best = null;
+  handleMeshes.forEach(mesh => {
+    if (!mesh.visible) return;
+    const p = mesh.position.clone().project(cam);
+    if (p.z >= 1) return;
+    const d = Math.hypot(rect.left + (p.x + 1) / 2 * rect.width - e.clientX, rect.top + (1 - p.y) / 2 * rect.height - e.clientY);
+    if (d > reach) return;
+    if (!best || d < best.d - 4 || (d < best.d + 4 && p.z < best.z)) best = { mesh, d, z: p.z };
+  });
+  return best ? best.mesh : null;
+}
 wrap.addEventListener('pointerdown', (e) => {
   if (handleGroup.visible && selectedId != null && !transform.dragging && toolMode !== 'sculpt' && toolMode !== 'hair') {
-    const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
-    pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(pointer, cam);
-    const hits = raycaster.intersectObjects(handleMeshes, false);
-    if (hits.length > 0) {
+    const mesh = e.button === 0 && !isDraggingHandle ? handleAt(e) : null;
+    if (mesh) {
       e.stopPropagation();
-      startHandleDrag(hits[0].object, e.clientX, e.clientY); // ← pasar coordenadas
+      handlePointerId = e.pointerId;
+      handleMoved = false;
+      startHandleDrag(mesh, e.clientX, e.clientY); // ← pasar coordenadas
       return;
     }
   }
@@ -8842,6 +8943,10 @@ wrap.addEventListener('pointerdown', (e) => {
 
 window.addEventListener('pointermove', (e) => {
   if (isDraggingHandle) {
+    if (e.pointerId !== handlePointerId) return;
+    // el pulso al apoyar no cambia la medida
+    if (!handleMoved && Math.hypot(e.clientX - dragStartPointer.clientX, e.clientY - dragStartPointer.clientY) < (e.pointerType === 'mouse' ? 2 : 5)) return;
+    handleMoved = true;
     onHandleDrag(e.clientX, e.clientY);
     return;
   }
@@ -8850,13 +8955,9 @@ window.addEventListener('pointermove', (e) => {
     return;
   }
   if (!hairDragging && !sculptDragging && handleGroup.visible && selectedId != null) {
-    const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
-    pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(pointer, cam);
-    const hits = raycaster.intersectObjects(handleMeshes, false);
-    if (hits.length > 0) {
-      const def = hits[0].object.userData.def;
+    const mesh = handleAt(e);
+    if (mesh) {
+      const def = mesh.userData.def;
       wrap.style.cursor = def.axis === 'y' ? 'ns-resize' : (def.axis === 'x' ? 'ew-resize' : 'nwse-resize');
     } else {
       wrap.style.cursor = 'default';
@@ -8866,8 +8967,9 @@ window.addEventListener('pointermove', (e) => {
   pendingHairPoint = { clientX: e.clientX, clientY: e.clientY };
 });
 
-window.addEventListener('pointerup', () => {
-  if (isDraggingHandle) {
+window.addEventListener('pointercancel', () => { if (isDraggingHandle) stopHandleDrag(); });
+window.addEventListener('pointerup', (e) => {
+  if (isDraggingHandle && e.pointerId === handlePointerId) {
     stopHandleDrag();
   }
   if (splineDragging) {
@@ -9720,7 +9822,20 @@ if (hairTipRadiusInput) {
   });
 }
 
+// La pieza se elige al SOLTAR, y solo si fue un toque: antes se elegia al
+// apoyar, y con el lapiz cada giro de la vista cambiaba la seleccion.
+let tap = null;
+const TAP_SLOP = { mouse: 5, pen: 10, touch: 12 };
+// timeStamp es el momento real del toque, aunque la tablet venga lenta dibujando
+const isTap = (t, up) => t.travel <= (TAP_SLOP[t.type] || 10) && up.timeStamp - t.time < (t.onGizmo ? 350 : 700);
+
 renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  if (tap && tap.id !== e.pointerId) { tap = null; return; } // dos dedos: es zoom, no un toque
+  if (['translate', 'rotate', 'scale'].includes(toolMode)) {
+    tap = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, travel: 0, time: e.timeStamp, onGizmo: transform.dragging };
+    return;
+  }
   if (transform.dragging) return;
   if (toolMode === 'hair' || toolMode === 'spline') return; // en modo Pelo/Curva, tocar dibuja -- no selecciona
   if (toolMode === 'edit') {
@@ -9743,6 +9858,26 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   }
   onPick(e.clientX, e.clientY, e);
 });
+window.addEventListener('pointermove', (e) => {
+  if (tap && e.pointerId === tap.id) tap.travel = Math.max(tap.travel, Math.hypot(e.clientX - tap.x, e.clientY - tap.y));
+}, { capture: true });
+// Un toque corto sobre el gizmo no es un arrastre: la pieza vuelve a su
+// lugar exacto (el pulso del lapiz la corria) y se elige lo que hay debajo.
+window.addEventListener('pointerup', (e) => {
+  if (tap && e.pointerId === tap.id && tap.onGizmo && transform.dragging && !altKeyHeld && isTap(tap, e)) {
+    snapPaused = true;
+    transform.reset();
+  }
+}, { capture: true });
+window.addEventListener('pointerup', (e) => {
+  snapPaused = false;
+  if (!tap || e.pointerId !== tap.id) return;
+  const t = tap;
+  tap = null;
+  if (!isTap(t, e) || (t.onGizmo && altKeyHeld)) return;
+  onPick(t.x, t.y, e, t.onGizmo);
+});
+window.addEventListener('pointercancel', () => { tap = null; snapPaused = false; });
 
 // En modo "4 vistas", antes de que OrbitControls/TransformControls procesen
 // el mismo toque hay que decidir a que camara (cuadrante) corresponde --
@@ -10368,12 +10503,12 @@ setMode('translate');
 const VIEW_TARGET = new THREE.Vector3(0, 20, 0);
 const VIEWS = {
   perspective: { ortho: false, pos: [180, 160, 260], up: [0, 1, 0] },
-  front:       { ortho: true,  pos: [0, 20, 300],   up: [0, 1, 0] },
-  back:        { ortho: true,  pos: [0, 20, -300],  up: [0, 1, 0] },
-  left:        { ortho: true,  pos: [-300, 20, 0],  up: [0, 1, 0] },
-  right:       { ortho: true,  pos: [300, 20, 0],   up: [0, 1, 0] },
-  top:         { ortho: true,  pos: [0, 320, 0.001], up: [0, 0, -1] },
-  bottom:      { ortho: true,  pos: [0, -280, 0.001], up: [0, 0, 1] }
+  front:       { ortho: true,  pos: [0, 20, 5000],   up: [0, 1, 0] },
+  back:        { ortho: true,  pos: [0, 20, -5000],  up: [0, 1, 0] },
+  left:        { ortho: true,  pos: [-5000, 20, 0],  up: [0, 1, 0] },
+  right:       { ortho: true,  pos: [5000, 20, 0],   up: [0, 1, 0] },
+  top:         { ortho: true,  pos: [0, 5000, 0.001], up: [0, 0, -1] },
+  bottom:      { ortho: true,  pos: [0, -5000, 0.001], up: [0, 0, 1] }
 };
 
 const viewButtons = document.querySelectorAll('.vbtn');
@@ -11087,14 +11222,12 @@ transform.addEventListener('mouseDown', () => {
 // =====================================================================
 function updateWHDBadge() {
   if (selectedId == null || isDraggingHandle) {
-    const b = document.getElementById('hud_badge_whd');
-    if (b) b.style.display = 'none';
+    hideHudBadge('whd');
     return;
   }
   const entry = sceneObjects.get(selectedId);
   if (!entry || entry.kind === 'null' || !entry.mesh.geometry) {
-    const b = document.getElementById('hud_badge_whd');
-    if (b) b.style.display = 'none';
+    hideHudBadge('whd');
     return;
   }
   entry.mesh.updateMatrixWorld(true);
@@ -11105,10 +11238,89 @@ function updateWHDBadge() {
   showHudBadge('whd', `\u25a0 ${Math.round(sz.x)} \xd7 ${Math.round(sz.y)} \xd7 ${Math.round(sz.z)} mm`, topPos, 'whd');
 }
 
+// Rectangulo en pantalla que ocupan la figura elegida, su gizmo y sus tiradores.
+function selectionScreenRect(entry) {
+  const pts = [];
+  const box = entryWorldBox(entry);
+  if (box && !box.isEmpty()) {
+    for (let i = 0; i < 8; i++) {
+      pts.push(new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+    }
+  }
+  if (transform.object) {
+    const o = transform.object.getWorldPosition(new THREE.Vector3());
+    const cam = activeCamera;
+    const reach = 0.62 * transform.size / 4 * (cam.isPerspectiveCamera
+      ? o.distanceTo(cam.position) * Math.min(1.9 * Math.tan(Math.PI * cam.fov / 360) / cam.zoom, 7)
+      : (cam.top - cam.bottom) / cam.zoom);
+    ['x', 'y', 'z'].forEach(a => [-1, 1].forEach(d => { const v = o.clone(); v[a] += d * reach; pts.push(v); }));
+  }
+  if (handleGroup.visible) handleMeshes.forEach(m => pts.push(m.position));
+  const r = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+  pts.forEach(v => {
+    const p = project3DToScreen(v);
+    if (!p.visible) return;
+    r.left = Math.min(r.left, p.x); r.right = Math.max(r.right, p.x);
+    r.top = Math.min(r.top, p.y); r.bottom = Math.max(r.bottom, p.y);
+  });
+  return r.left <= r.right ? r : null;
+}
+
+// Los mensajes van AFUERA de la figura: medidas y lo que sube, arriba; lo que
+// baja, abajo; lo lateral, a su lado. Si no entran en la vista, se juntan en
+// la esquina de arriba a la izquierda. Nunca encima del gizmo o un tirador.
+function layoutHudBadges() {
+  const shown = activeHudBadges.filter(b => b.isConnected && b.style.display !== 'none');
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!shown.length || !entry) return;
+  const W = wrap.clientWidth, H = wrap.clientHeight, GAP = 24, ROW = 25, TOP = 58;
+  const byId = (id) => shown.find(b => b.id === 'hud_badge_' + id);
+  const put = (b, x, y) => { b.style.left = `${Math.round(x)}px`; b.style.top = `${Math.round(y)}px`; };
+  const clampX = (b, x) => Math.max(b.offsetWidth / 2 + 6, Math.min(W - b.offsetWidth / 2 - 6, x));
+
+  if (isDraggingHandle) {
+    const handle = handleMeshes.find(m => m.visible);
+    const p = handle ? project3DToScreen(handle.position) : null;
+    ['size', 'rem'].map(byId).filter(Boolean).forEach((b, i) => {
+      if (!p) return;
+      const out = 46 + b.offsetWidth / 2 * Math.abs(dragScreenDir.x);
+      const x = clampX(b, p.x + dragScreenDir.x * out);
+      let y = p.y + dragScreenDir.y * out;
+      // contra el borde de la vista no queda lugar al costado: va arriba o abajo
+      if (Math.abs(x - p.x) < b.offsetWidth / 2 + 30 && Math.abs(Math.max(TOP, Math.min(H - 46, y)) - p.y) < 40) y = p.y > H / 2 ? p.y - 75 : p.y + 50;
+      put(b, x, Math.max(TOP, Math.min(H - 46, y)) + i * ROW);
+    });
+    return;
+  }
+
+  const r = selectionScreenRect(entry);
+  if (!r) return;
+  const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+  const corner = [];
+  const top = ['whd', 'delta', 'dist_top'].map(byId).filter(Boolean);
+  if (r.top - GAP - (top.length - 1) * ROW >= TOP) top.forEach((b, i) => put(b, clampX(b, cx), r.top - GAP - i * ROW));
+  else corner.push(...top);
+  const down = byId('dist');
+  if (down) {
+    if (r.bottom + GAP <= H - 16) put(down, clampX(down, cx), r.bottom + GAP);
+    else corner.push(down);
+  }
+  const side = byId('dist_side');
+  if (side) {
+    const half = side.offsetWidth / 2;
+    const x = side.textContent.startsWith('←') ? r.left - GAP - half : r.right + GAP + half;
+    if (x - half >= 6 && x + half <= W - 6) put(side, x, Math.max(TOP, Math.min(H - 16, cy)));
+    else corner.push(side);
+  }
+  corner.forEach((b, i) => put(b, b.offsetWidth / 2 + 10, TOP + i * ROW));
+}
+
 const _origUpdateHUDPos = updateHUDPositions;
 updateHUDPositions = function() {
+  layoutHandles();
   _origUpdateHUDPos();
   updateWHDBadge();
+  layoutHudBadges();
   updateLockBtn(selectedId);
 };
 
