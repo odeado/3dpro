@@ -565,5 +565,5 @@ export function initLooks(ctx) {
   syncAmbUI();
 
   let frame = 0;
-  return { tick() { if (++frame % 30 === 0) fitSun(false); } };
+  return { tick() { if (++frame % 30 === 0) fitSun(false); }, current };
 }

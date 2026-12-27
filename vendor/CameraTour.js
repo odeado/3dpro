@@ -101,6 +101,7 @@ export function createCameraTour(app) {
       <div class="row"><label class="grow">Altura (mm) <input type="number" data-a="height" min="50" step="50"></label>
         <label>Segundos <input type="number" data-a="seconds" min="3" step="1"></label></div>
       <button data-a="video">🎥 Guardar video</button>
+      <button data-a="real" title="Con sombras suaves, rebotes y reflejos; tarda mucho más">🎬 Video realista</button>
     </div>`;
   app.wrap.appendChild(shield);
   app.wrap.appendChild(panel);
@@ -257,6 +258,27 @@ export function createCameraTour(app) {
     buttons();
   });
   $('video').addEventListener('click', () => (video ? stopRecording(true) : record()));
+  $('real').addEventListener('click', () => {
+    const c = curve();
+    if (!c || !plan) return;
+    playing = false;
+    buttons();
+    const s = settings(c), path = plan;
+    app.realVideo({
+      seconds: s.seconds,
+      newCamera: () => {
+        const cam = new THREE.PerspectiveCamera(60, 16 / 9, 10, 200000);
+        cam.rotation.order = 'YXZ';
+        return cam;
+      },
+      cameraAt(t, cam) {
+        const at = sampleTour(path, t, s.seconds, s.height);
+        cam.position.copy(at.position);
+        cam.rotation.set(at.pitch, at.yaw + Math.PI, 0);
+        cam.updateMatrixWorld();
+      }
+    });
+  });
   window.addEventListener('keydown', (e) => { if (open && e.key === 'Escape') setOpen(false); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && video) {

@@ -15,7 +15,8 @@ import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import * as SplinePath from './vendor/SplinePath.js';
 import { buildWallGeometry, wallPieces, wallRange, planeAxis } from './vendor/WallSweep.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
-import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX, updateBoxSize } from './vendor/MaterialFX.js';
+import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX, updateBoxSize, boxTile, boxUV } from './vendor/MaterialFX.js';
+import { initRealRender } from './vendor/RealRender.js';
 import { initLooks } from './vendor/Looks.js';
 import { initValueSteppers } from './vendor/ValueStepper.js';
 import { computeMiter, buildMiterGeometry, miterAngle, miterLabel } from './vendor/Miter.js';
@@ -274,6 +275,10 @@ const pmremGenerator = new THREE.PMREMGenerator(renderer);
 pmremGenerator.compileEquirectangularShader();
 let currentEnvRenderTarget = null; // HDR externo cargado por el usuario
 let currentStudioRenderTarget = null; // Entorno de estudio PBR integrado
+
+// Ejes de colores de los grupos (Vista > Ocultar ejes de colores)
+let showGroupAxes = true;
+try { showGroupAxes = localStorage.getItem('3dpro-ejes-grupos') !== '0'; } catch { /* sin almacenamiento */ }
 
 const BASE_DIR_INTENSITY = 1.5;
 const BASE_FILL_INTENSITY = 0.55;
@@ -840,6 +845,8 @@ function buildObject(kind, colorHex, extra) {
   if (kind === 'null') {
     const group = new THREE.Object3D();
     const axes = new THREE.AxesHelper(28);
+    axes.userData.groupAxes = true;
+    axes.visible = showGroupAxes;
     group.add(axes);
     const hitMesh = new THREE.Mesh(
       new THREE.SphereGeometry(18, 8, 6),
@@ -14043,6 +14050,7 @@ function stickerSkinForExport(entry) {
 
 function animate() {
   requestAnimationFrame(animate);
+  if (realRender.isOpen()) return; // la tarjeta grafica queda libre para el render
   orbit.update();
   tickRig();
   if (sculptDragging && pendingSculptPoint && selectedId != null) {
@@ -14147,7 +14155,7 @@ function animate() {
 
 // Recorrido de camara (vendor/CameraTour.js)
 // Dibuja la escena sin grilla, flechas, curvas ni marcas
-function renderTour(cam) {
+function hideEditorMarks() {
   const hidden = [];
   const hide = o => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
   [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts].forEach(hide);
@@ -14155,6 +14163,10 @@ function renderTour(cam) {
     if (e.kind === 'spline') hide(e.mesh);
     else if (e.kind === 'null' || isLightKind(e.kind)) e.mesh.children.forEach(c => { if (c.isLineSegments || (c.isMesh && c.renderOrder === 999)) hide(c); });
   });
+  return hidden;
+}
+function renderTour(cam) {
+  const hidden = hideEditorMarks();
   renderer.setScissorTest(false);
   const size = renderer.getSize(new THREE.Vector2());
   renderer.setViewport(0, 0, size.x, size.y);
@@ -14187,6 +14199,7 @@ const tour = createCameraTour({
     setMode('spline');
   },
   save: () => pushHistory(),
+  realVideo: (info) => { selectMany([]); realRender.openVideo(info); },
   showToast
 });
 
@@ -14374,6 +14387,35 @@ const looks = initLooks({
   readImage: loadTextureFromFile,
   refresh() { if (selectedId != null && multiSelectedIds.size < 2) selectObject(selectedId); },
   pushHistory, takePhoto, toast: showToast
+});
+
+// Render realista: imagen y video (vendor/RealRender.js)
+const realRender = initRealRender({
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  scene, sceneObjects, boxTile, boxUV,
+  viewCamera: () => perspCam.clone(),
+  // La escena tal como se ve en una foto: sin marcas, con huecos y agujeros
+  withSceneReady(fn) {
+    selectMany([]);
+    const hidden = hideEditorMarks();
+    if (ground.visible) { ground.visible = false; hidden.push(ground); }
+    openings.showHoles();
+    hardware.showHoles();
+    assembly.apply();
+    try {
+      fn();
+    } finally {
+      assembly.restore();
+      hardware.hideHoles();
+      openings.hideHoles();
+      hidden.forEach(o => { o.visible = true; });
+    }
+  },
+  lightState() {
+    const look = looks.current();
+    return { sun: dirLight, sky: look.sky, studio: look.id === 'estudio', skyPower: look.sky ? 1 : 0.7,
+      exposure: renderer.toneMappingExposure };
+  }
 });
 
 animate();
@@ -15281,3 +15323,16 @@ window.__dbg = {
 };
 
 initValueSteppers();
+
+// --- Vista > Mostrar/Ocultar ejes de colores de los grupos ---
+const groupAxesBtn = document.getElementById('groupAxesBtn');
+function applyGroupAxes() {
+  scene.traverse(o => { if (o.userData.groupAxes) o.visible = showGroupAxes; });
+  if (groupAxesBtn) groupAxesBtn.textContent = showGroupAxes ? 'Ocultar ejes de colores' : 'Mostrar ejes de colores';
+}
+if (groupAxesBtn) groupAxesBtn.addEventListener('click', () => {
+  showGroupAxes = !showGroupAxes;
+  try { localStorage.setItem('3dpro-ejes-grupos', showGroupAxes ? '1' : '0'); } catch { /* sin almacenamiento */ }
+  applyGroupAxes();
+});
+applyGroupAxes();
