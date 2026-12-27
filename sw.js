@@ -1,12 +1,12 @@
 // Service worker: red primero con revalidación para HTML/JS (evita que quede
 // mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
 // y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
-const CACHE_NAME = 'editor3d-v83';
+const CACHE_NAME = 'editor3d-v84';
 const ASSETS = [
   './', './index.html', './main.js', './main.js?v=71',
   './vendor/three.module.js', './vendor/three.core.js',
   './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js',
-  './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/EditMode.js', './vendor/RigMode.js',
+  './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/SplinePath.js', './vendor/EditMode.js', './vendor/RigMode.js',
   './vendor/cutting.js', './vendor/RoundedBoard.js', './vendor/CornerCloner.js', './vendor/ValueStepper.js', './vendor/FurnitureCutList.js',
   './vendor/Stickers.js', './vendor/SmartGuides.js', './vendor/three-addons/geometries/DecalGeometry.js',
   './vendor/three-addons/OrbitControls.js', './vendor/three-addons/TransformControls.js',

@@ -12,6 +12,7 @@ import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
+import * as SplinePath from './vendor/SplinePath.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
 import { initValueSteppers } from './vendor/ValueStepper.js';
@@ -479,9 +480,9 @@ function buildTextGeometry(text, fontKey, size, depth, bevelEnabled, bevelSize) 
 // (computeFrenetFrames para no torcerse), pero con el radio variando a lo
 // largo de la curva en vez de ser fijo, para que se vea como un pelo de
 // verdad y no como un fideo.
-function buildTaperedTubeGeometry(points, rootRadius, tipRadius, radialSegments = 6) {
-  const curve = new THREE.CatmullRomCurve3(points);
-  const segs = Math.max(6, (points.length - 1) * 3);
+function buildTaperedTubeGeometry(points, rootRadius, tipRadius, radialSegments = 6, path = null) {
+  const curve = path || new THREE.CatmullRomCurve3(points);
+  const segs = path ? Math.max(48, points.length * 16) : Math.max(6, (points.length - 1) * 3);
   const frames = curve.computeFrenetFrames(segs, false);
   const vertices = [];
   const normals = [];
@@ -1517,7 +1518,7 @@ function layoutTextOnSpline(entry) {
   const chars = [...rawText];
 
   const closed = !!target.closed;
-  const curve = new THREE.CatmullRomCurve3(target.splinePoints, closed);
+  const curve = splineCurveOf(target);
   const segs = Math.max(64, (target.splinePoints.length - 1) * 8, letterCount * 4);
   const frames = curve.computeFrenetFrames(segs, closed);
   // El Frenet Frame de three.js elige el signo inicial de "normal" con una
@@ -2202,7 +2203,6 @@ function updateTransformInputs() {
     if (!entry) return;
     const val = parseFloat(inp.value);
     if (!isNaN(val)) entry.mesh.position[axes[idx]] = val;
-    refreshSplinePointHandles(); // si se esta editando una Curva/Revolucion/Tubo/Extrusion, sus bolitas tienen que seguir a la figura tambien al mover por numero (mismo motivo que Centrar/Al suelo)
     refreshDependentCloners(entry.id);
   });
   inp.addEventListener('change', () => pushHistory());
@@ -2217,7 +2217,6 @@ function updateTransformInputs() {
     if (!entry) return;
     const val = parseFloat(inp.value);
     if (!isNaN(val)) entry.mesh.rotation[axes[idx]] = THREE.MathUtils.degToRad(val);
-    refreshSplinePointHandles();
     refreshDependentCloners(entry.id);
   });
   inp.addEventListener('change', () => pushHistory());
@@ -2255,7 +2254,6 @@ function updateTransformInputs() {
 
       updateTransformInputs();
       updateHandles(selectedId);
-      refreshSplinePointHandles();
       refreshDependentCloners(entry.id);
     }
   });
@@ -2308,14 +2306,12 @@ function rebuildSplinePresetGeometry(entry) {
   const data = generateSplinePresetData(entry.splinePreset, entry.splineParams);
   if (!data) return;
   entry.splinePoints = data.points;
+  entry.splineHandles = null;
   entry.closed = !!data.closed;
   entry.splineSharp = data.sharp;
   const nextGeo = buildSplineLineGeometry(data.points, data.closed, data.sharp);
   if (entry.mesh.geometry) entry.mesh.geometry.dispose();
   entry.mesh.geometry = nextGeo;
-  if (splineEditingId === entry.id && typeof rebuildSplineEditHandles === 'function') {
-    rebuildSplineEditHandles(entry);
-  }
   updateTransformInputs();
   updateHandles(entry.id);
   refreshDependentCloners(entry.id);
@@ -2737,6 +2733,7 @@ function applyLoftFromEntries(splineEntries) {
   }
   const worldProfiles = valid.map(e => {
     e.mesh.updateMatrixWorld(true);
+    if (hasHandles(e)) return splineCurveOf(e, e.mesh.matrixWorld).getSpacedPoints(32);
     return e.splinePoints.map(p => p.clone().applyMatrix4(e.mesh.matrixWorld));
   });
   const closedProf = valid.every(e => !!e.closed);
@@ -3717,7 +3714,6 @@ alignOriginBtn.addEventListener('click', () => {
   entry.mesh.position.x = 0;
   entry.mesh.position.z = 0;
   updateHandles(selectedId); // los tiradores de Escalar quedan pegados a las caras -- si no se refrescan, se quedan flotando en el lugar viejo
-  refreshSplinePointHandles(); // las bolitas de editar puntos de una Curva/Revolucion/Tubo/Extrusion tambien quedan pegadas al lugar viejo si no se refrescan (mismo motivo que los tiradores de Escalar)
   pushHistory();
 });
 
@@ -3730,7 +3726,6 @@ alignGroundBtn.addEventListener('click', () => {
   moveEntryWorld(entry, 0, -box.min.y, 0);
   updateTransformInputs();
   updateHandles(selectedId);
-  refreshSplinePointHandles();
   pushHistory();
 });
 
@@ -3815,7 +3810,6 @@ function setPivot(id, alignX, alignY, alignZ) {
 
   syncTransformGizmo(entry);
   updateHandles(selectedId); // cambiar el pivote tambien mueve la figura -- refrescar los tiradores igual que en Centrar/Al suelo
-  refreshSplinePointHandles(); // idem para las bolitas de editar puntos de una Curva/Revolucion/Tubo/Extrusion
   updateTransformInputs();
   pushHistory();
 }
@@ -5108,8 +5102,7 @@ function rebuildClonerCopies(clonerEntry) {
     const targetSpline = clonerEntry.clonerSplineId != null ? sceneObjects.get(clonerEntry.clonerSplineId) : null;
     if (targetSpline && targetSpline.splinePoints && targetSpline.splinePoints.length >= 2) {
       targetSpline.mesh.updateMatrixWorld(true);
-      const worldPts = targetSpline.splinePoints.map(p => p.clone().applyMatrix4(targetSpline.mesh.matrixWorld));
-      const curve = new THREE.CatmullRomCurve3(worldPts, !!targetSpline.closed);
+      const curve = splineCurveOf(targetSpline, targetSpline.mesh.matrixWorld);
       const total = count + 1;
       const align = clonerEntry.clonerSplineAlign !== false;
       const upRef = new THREE.Vector3(0, 1, 0);
@@ -7148,6 +7141,7 @@ function snapshotEntry(e) {
       if (e.splinePoints) {
         s.splinePoints = e.splinePoints.map(p => [p.x, p.y, p.z]);
         s.splineSharp = e.splineSharp ? e.splineSharp.slice() : e.splinePoints.map(() => false);
+        s.splineHandles = hasHandles(e) ? SplinePath.packHandles(e.splineHandles) : null;
         s.closed = !!e.closed;
         s.latheSegments = e.latheSegments != null ? e.latheSegments : null;
         s.latheCaps = e.latheCaps !== false;
@@ -7342,6 +7336,7 @@ function buildEntryFromSnapshot(s) {
     lightCastShadow: s.lightCastShadow != null ? !!s.lightCastShadow : undefined,
     splinePoints: s.splinePoints ? s.splinePoints.map(a => new THREE.Vector3(a[0], a[1], a[2])) : undefined,
     splineSharp: s.splineSharp ? s.splineSharp.slice() : undefined,
+    splineHandles: s.splineHandles ? SplinePath.unpackHandles(s.splineHandles) : undefined,
     closed: !!s.closed,
     latheSegments: s.latheSegments != null ? s.latheSegments : undefined,
     latheCaps: s.latheCaps !== false,
@@ -8469,37 +8464,20 @@ function finishHairStroke() {
 }
 
 // =====================================================================
-// SPLINE / CURVA: puntos editables para armar una linea curva, base para
-// los generadores que se construyen sobre ella (Revolucion/Lathe primero;
-// Tubo/Sweep y Extrusion despues) -- el mismo concepto que "Curva" en
-// Blender o "Spline" en Cinema4D, con sus modificadores/NURBS.
-//
-// A diferencia del Pelo (un trazo continuo de una sola vez, que queda fijo
-// para siempre), el Spline es de PUNTOS DISCRETOS: cada toque agrega UN
-// punto nuevo, y una vez terminada la curva se puede volver a entrar y
-// ARRASTRAR cualquier punto para ajustarlo (bolitas, mismo estilo tactil
-// que los tiradores de redimensionar) o agregar mas puntos al final
-// tocando en el aire. Sin manijas tipo Bezier (mas simple para el dedo) --
-// la curva se suaviza sola entre puntos con Catmull-Rom, igual que ya hace
-// el Pelo por dentro.
+// EDITOR DE CURVAS como InDesign: Pluma (toque = punto recto, arrastre =
+// curva con tiradores) y Seleccion directa (mover puntos y tiradores,
+// tocar la linea para agregar). La matematica esta en vendor/SplinePath.js.
+// Los puntos se dibujan encima en un SVG, a tamaño fijo en pantalla.
 // =====================================================================
-let splinePoints = [];      // world-space, curva EN CONSTRUCCION (antes de "Finalizar Curva")
-let splineDraftSharp = [];  // paralelo a splinePoints: true = ese punto del trazo en construccion es esquina dura
-let splinePreviewMesh = null;
-let splineEditingId = null; // id del objeto (spline/lathe/tube/extrude) cuyos puntos se estan mostrando/editando ahora
-let activeSplinePointIndex = -1; // ultimo punto tocado/agregado (arrastrando o con "+ punto") -- a ese le aplica el toggle "Punto duro"
-const splinePointGroup = new THREE.Group();
-scene.add(splinePointGroup);
-let splinePointMeshes = [];
-const SPLINE_POINT_COLOR_FIRST = 0x88dd88;   // primer punto de la curva
-const SPLINE_POINT_COLOR_SMOOTH = 0xffcc44;  // punto liso (bisel redondo, el comportamiento de siempre)
-const SPLINE_POINT_COLOR_SHARP = 0xff6644;   // punto marcado como esquina dura (90 grados, sin curvar)
+let splinePoints = [];       // world-space, curva EN CONSTRUCCION
+let splineDraftHandles = []; // tiradores de esa curva
+let splineDraftClosed = false;
+let splineEditingId = null;  // objeto (spline/lathe/tube/extrude) que se esta editando
+let activeSplinePointIndex = -1;
+let splineGesture = null;    // lo que esta haciendo el dedo/lapiz/mouse ahora
+let splineHover = null;
 
-// Guia del eje de Revolucion: una linea vertical punteada en X=0,Z=0 (con
-// una flechita en cada punta, como en Cinema4D) para que se entienda de un
-// vistazo "donde esta la mitad" al dibujar el perfil de una copa/florero --
-// la distancia de cada punto a ESTA linea es lo que despues se vuelve el
-// radio al aplicar Revolucion. Solo se muestra en modo Curva.
+// Guia del eje de Revolucion: linea punteada en X=0,Z=0, solo en modo Curva.
 const axisGuideGroup = new THREE.Group();
 axisGuideGroup.visible = false;
 scene.add(axisGuideGroup);
@@ -8522,25 +8500,16 @@ scene.add(axisGuideGroup);
 function updateAxisGuideVisibility() {
   axisGuideGroup.visible = (toolMode === 'spline');
 }
-let draggingSplinePointIndex = -1;
+
 const splineFinishBtn = document.getElementById('splineFinishBtn');
 const splinePointCountEl = document.getElementById('splinePointCount');
+const splineClosedCheck = document.getElementById('splineClosedCheck');
 const latheApplyBtn = document.getElementById('latheApplyBtn');
 
-// Una vez que se le aplico un generador (Revolucion/Tubo/Extrusion) a una
-// Curva, sigue guardando sus puntos editables -- por eso se puede volver a
-// entrar a tocarlos despues, no solo mientras todavia es un 'spline' sin
-// convertir. La linea guia en si (kind 'spline') tambien se puede reeditar,
-// claro.
 function canEditSplinePoints(entry) {
   return !!(entry && entry.splinePoints && (entry.kind === 'spline' || entry.kind === 'lathe' || entry.kind === 'tube' || entry.kind === 'extrude'));
 }
 
-// Un diseño guardado ANTES de que existiera "Punto duro" (o clonado por el
-// Clonador de matriz, que no copia splineSharp -- ver cloneEntryAt) no
-// trae entry.splineSharp, o puede haber quedado mas corto/largo que
-// splinePoints tras agregar/sacar puntos en versiones viejas -- esto lo
-// arma/ajusta al vuelo (todo liso/false por defecto) antes de usarlo.
 function ensureSplineSharpArray(entry) {
   if (!entry || !entry.splinePoints) return;
   if (!entry.splineSharp) { entry.splineSharp = entry.splinePoints.map(() => false); return; }
@@ -8548,13 +8517,35 @@ function ensureSplineSharpArray(entry) {
   if (entry.splineSharp.length > entry.splinePoints.length) entry.splineSharp.length = entry.splinePoints.length;
 }
 
-// La primera vez que se le aplica un generador a una Curva sin convertir,
-// su objeto en escena pasa de ser una THREE.Line/LineLoop (la guia fina)
-// a necesitar una THREE.Mesh de verdad (con caras, para poder rellenarse
-// de solido) -- esta funcion hace ese cambio de "tipo" una sola vez,
-// conservando posicion/rotacion/escala y el id del objeto. Si ya es un
-// Mesh (porque el generador se esta volviendo a aplicar en vivo, p.ej. al
-// arrastrar un punto de una Revolucion ya convertida), no hace nada.
+const hasHandles = entry => !!(entry.splineHandles && entry.splineHandles.length === entry.splinePoints.length);
+const isClosedCurve = entry => entry.kind === 'extrude' || (entry.kind !== 'tube' && !!entry.closed);
+
+// Los tiradores de una figura; las curvas viejas los calculan sin cambiar de forma
+function handlesOf(entry) {
+  if (hasHandles(entry)) return entry.splineHandles;
+  ensureSplineSharpArray(entry);
+  return SplinePath.deriveHandles(entry.splinePoints, !!entry.closed, entry.splineSharp, entry.kind);
+}
+
+// Antes de cambiar algo a mano: fija los tiradores (deja de ser forma parametrica)
+function ensureHandles(entry) {
+  if (!hasHandles(entry)) entry.splineHandles = handlesOf(entry);
+  entry.splinePreset = null;
+  entry.splineParams = null;
+  if (entry.kind === 'extrude') entry.closed = true;
+  return entry.splineHandles;
+}
+
+// El recorrido de una curva, para clonador / texto / tubo
+function splineCurveOf(entry, matrix) {
+  const move = v => matrix ? v.clone().applyMatrix4(matrix) : v.clone();
+  const points = entry.splinePoints.map(move);
+  if (!hasHandles(entry)) return new THREE.CatmullRomCurve3(points, !!entry.closed);
+  const off = move(new THREE.Vector3());
+  const handles = entry.splineHandles.map(h => ({ i: move(h.i).sub(off), o: move(h.o).sub(off) }));
+  return SplinePath.curvePath(points, handles, !!entry.closed);
+}
+
 function ensureSolidMeshForGenerator(entry) {
   if (entry.mesh.isMesh) return;
   const oldMesh = entry.mesh;
@@ -8572,521 +8563,528 @@ function ensureSolidMeshForGenerator(entry) {
   mesh.castShadow = true; mesh.receiveShadow = true;
   mesh.userData.ownerId = entry.id;
   if (wasEditingTransform) transform.detach();
-  scene.add(mesh);
-  scene.remove(oldMesh);
+  (oldMesh.parent || scene).add(mesh);
+  oldMesh.removeFromParent();
   oldMesh.geometry.dispose();
   if (oldMesh.material) oldMesh.material.dispose();
   entry.mesh = mesh;
   entry.pickMesh = mesh;
 }
 
-function clearSplinePreview() {
-  if (!splinePreviewMesh) return;
-  scene.remove(splinePreviewMesh);
-  splinePreviewMesh.geometry.dispose();
-  splinePreviewMesh.material.dispose();
-  splinePreviewMesh = null;
-}
-
-// Si esta prendido "Cerrar Curva" mientras se dibuja el trazo nuevo (antes
-// de "Finalizar Curva"), la vista previa ya se ve como loop cerrado -- se
-// resetea cada vez que se arranca un trazo nuevo.
-let splineDraftClosed = false;
-const splineClosedCheck = document.getElementById('splineClosedCheck');
-// El toggle "📐 Punto duro (90°)" -- ver syncSplineSharpCheckbox mas abajo.
-const splineSharpCheck = document.getElementById('splineSharpCheck');
-
-// --- Deshacer/rehacer MIENTRAS SE DIBUJA un trazo nuevo (antes de
-// "Finalizar Curva") -- pedido explicito: "falta que pueda deshacer... al
-// crear puntos de spline". Es un historial APARTE del historial general de
-// la escena (history/historyIndex, mas arriba): mientras se dibuja todavia
-// no existe ningun objeto en sceneObjects para snapshotear -- splinePoints/
-// splineDraftSharp/splineDraftClosed son solo variables sueltas en memoria
-// hasta que se aprieta "Finalizar Curva". Se guarda una copia de las 3 en
-// cada paso (agregar un punto, arrastrar uno existente, marcarlo duro/liso,
-// cerrar la curva) y deshacer/rehacer solo restaura esa copia -- no toca
-// para nada el historial general ni ningun objeto real de la escena.
-let splineDraftHistory = [];
-let splineDraftHistoryIndex = -1;
-function cloneSplineDraftState() {
-  return {
-    points: splinePoints.map(p => p.clone()),
-    sharp: splineDraftSharp.slice(),
-    closed: splineDraftClosed,
-    activeIndex: activeSplinePointIndex // que punto quedaba seleccionado en ESE momento (para el toggle Punto duro)
-  };
-}
-function pushSplineDraftHistory() {
-  splineDraftHistory = splineDraftHistory.slice(0, splineDraftHistoryIndex + 1);
-  splineDraftHistory.push(cloneSplineDraftState());
-  splineDraftHistoryIndex = splineDraftHistory.length - 1;
-  updateHistoryButtons();
-}
-function restoreSplineDraftState(state) {
-  splinePoints = state.points.map(p => p.clone());
-  splineDraftSharp = state.sharp.slice();
-  splineDraftClosed = state.closed;
-  // El punto activo (para el toggle Punto duro) se restaura tal cual estaba
-  // en ESE paso -- si simplemente se pusiera "el ultimo punto" aca, deshacer/
-  // rehacer despues de haber tocado/arrastrado un punto que NO es el ultimo
-  // dejaria el toggle apuntando al punto equivocado.
-  activeSplinePointIndex = (typeof state.activeIndex === 'number') ? state.activeIndex : splinePoints.length - 1;
-  if (splineClosedCheck) splineClosedCheck.checked = splineDraftClosed;
-  updateSplinePreview();
-  syncSplineSharpCheckbox();
-  updateHistoryButtons();
-}
-// Deshacer: si todavia no habia ningun paso previo guardado (por ejemplo,
-// se deshace justo despues del primerisimo punto), vacia el trazo del todo
-// -- es lo mas intuitivo ("deshacer" en el primer paso vuelve a foja cero,
-// igual que en cualquier editor). OJO: splineDraftHistory NO se vacia aca
-// (queda con sus pasos guardados) para que "rehacer" despues pueda volver a
-// traer el primer punto -- solo se resetea el INDICE a -1.
-function undoSplineDraft() {
-  if (splineDraftHistoryIndex <= 0) {
-    splineDraftHistoryIndex = -1;
-    splinePoints = [];
-    splineDraftSharp = [];
-    splineDraftClosed = false;
-    activeSplinePointIndex = -1;
-    if (splineClosedCheck) splineClosedCheck.checked = false;
-    updateSplinePreview();
-    syncSplineSharpCheckbox();
-    updateHistoryButtons();
-    return;
-  }
-  splineDraftHistoryIndex--;
-  restoreSplineDraftState(splineDraftHistory[splineDraftHistoryIndex]);
-}
-function redoSplineDraft() {
-  if (splineDraftHistoryIndex >= splineDraftHistory.length - 1) return;
-  splineDraftHistoryIndex++;
-  restoreSplineDraftState(splineDraftHistory[splineDraftHistoryIndex]);
-}
-
-// Mientras se esta dibujando (antes de "Finalizar Curva"), se ve una
-// bolita por cada punto ya puesto -- antes solo se veia la LINEA
-// conectando todo, y era dificil saber donde habia quedado cada toque
-// exacto ("parece que haces a ciegas", reportado). Reusa el mismo grupo/
-// arreglo que refreshSplinePointHandles (splinePointGroup/splinePointMeshes)
-// porque nunca coinciden en el tiempo: esto se usa mientras se dibuja un
-// trazo nuevo (splineEditingId todavia null), lo otro mientras se edita
-// una curva ya existente.
-function refreshDraftPointHandles() {
-  clearSplinePointHandles();
-  splinePoints.forEach((p, i) => {
-    const sharp = !!splineDraftSharp[i];
-    const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(6, 10, 8),
-      new THREE.MeshBasicMaterial({ color: i === 0 ? SPLINE_POINT_COLOR_FIRST : (sharp ? SPLINE_POINT_COLOR_SHARP : SPLINE_POINT_COLOR_SMOOTH), depthTest: false })
-    );
-    mesh.renderOrder = 999;
-    mesh.position.copy(p); // splinePoints ya esta en espacio MUNDO mientras se dibuja
-    mesh.userData.pointIndex = i;
-    splinePointGroup.add(mesh);
-    splinePointMeshes.push(mesh);
-  });
-}
-
-function updateSplinePreview() {
-  if (splinePointCountEl) splinePointCountEl.textContent = splinePoints.length + ' punto' + (splinePoints.length === 1 ? '' : 's');
-  refreshDraftPointHandles();
-  if (splinePoints.length < 2) return;
-  const geo = buildSplineLineGeometry(splinePoints, splineDraftClosed, splineDraftSharp);
-  if (!splinePreviewMesh) {
-    splinePreviewMesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
-    scene.add(splinePreviewMesh);
-  } else {
-    splinePreviewMesh.geometry.dispose();
-    splinePreviewMesh.geometry = geo;
-  }
-}
-
-function createSplineObjectFromPoints(pts, closed, sharp) {
-  const origin = pts[0].clone();
-  const localPoints = pts.map(p => p.clone().sub(origin));
-  const sharpCopy = pts.map((_, i) => !!(sharp && sharp[i]));
-  const geo = buildSplineLineGeometry(localPoints, closed, sharpCopy);
-  const mesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
-  mesh.position.copy(origin);
-  scene.add(mesh);
-  const id = objIdCounter++;
-  mesh.userData.ownerId = id;
-  sceneObjects.set(id, { id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, splinePoints: localPoints, closed: !!closed, splineSharp: sharpCopy });
-  return id;
-}
-
-function finishSplineDraw() {
-  clearSplinePreview();
-  if (splinePoints.length < 2) { splinePoints = []; splineDraftSharp = []; splineDraftClosed = false; splineDraftHistory = []; splineDraftHistoryIndex = -1; if (splineClosedCheck) splineClosedCheck.checked = false; updateSplinePreview(); if (splinePointCountEl) splinePointCountEl.textContent = ''; return; }
-  const id = createSplineObjectFromPoints(splinePoints, splineDraftClosed, splineDraftSharp);
-  splinePoints = [];
-  splineDraftSharp = [];
-  splineDraftClosed = false;
-  // Se resetea el historial del trazo ya terminado -- si no, el PROXIMO
-  // trazo nuevo heredaria pasos de deshacer que ya no tienen sentido (serian
-  // de una curva distinta, ya convertida en objeto real).
-  splineDraftHistory = [];
-  splineDraftHistoryIndex = -1;
-  if (splineClosedCheck) splineClosedCheck.checked = false;
-  if (splinePointCountEl) splinePointCountEl.textContent = '';
-  renderLayerList();
-  selectObject(id);
-  pushHistory();
-  // OJO: antes esto llamaba a startSplinePointEdit(id) para "dejar los
-  // puntos listos para ajustar de una". El problema (reportado: "no me
-  // finaliza la curva") es que mientras splineEditingId siga apuntando a
-  // ESTA curva, el pointerdown de mas abajo (linea ~3482) sigue agregando
-  // cada toque nuevo COMO PUNTO DE LA MISMA CURVA en vez de arrancar la
-  // curva siguiente -- entonces nunca se podia "terminar" y arrancar otra.
-  // Por eso ahora se llama a stopSplinePointEdit(): la curva queda
-  // terminada y el proximo toque arranca un trazo nuevo. Para volver a
-  // tocar los puntos de ESTA curva mas adelante, se la selecciona (panel
-  // de capas) y se vuelve a apretar la herramienta Curva -- eso ya entra
-  // solo en modo edicion de puntos (ver setMode('spline') mas abajo).
-  stopSplinePointEdit();
-}
-if (splineFinishBtn) splineFinishBtn.addEventListener('click', finishSplineDraw);
-
-// --- Edicion de los puntos de un Spline ya creado (o de una Revolucion/
-// Tubo/Extrusion generados a partir de uno) ---
-function clearSplinePointHandles() {
-  splinePointMeshes.forEach(m => { splinePointGroup.remove(m); m.geometry.dispose(); m.material.dispose(); });
-  splinePointMeshes = [];
-}
-
-function refreshSplinePointHandles() {
-  clearSplinePointHandles();
-  if (splineEditingId == null) return;
-  const entry = sceneObjects.get(splineEditingId);
-  if (!canEditSplinePoints(entry)) { splineEditingId = null; return; }
-  ensureSplineSharpArray(entry);
-  entry.mesh.updateMatrixWorld(true);
-  entry.splinePoints.forEach((p, i) => {
-    const world = p.clone().applyMatrix4(entry.mesh.matrixWorld);
-    const sharp = !!entry.splineSharp[i];
-    const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(6, 10, 8),
-      new THREE.MeshBasicMaterial({ color: i === 0 ? SPLINE_POINT_COLOR_FIRST : (sharp ? SPLINE_POINT_COLOR_SHARP : SPLINE_POINT_COLOR_SMOOTH), depthTest: false })
-    );
-    mesh.renderOrder = 999;
-    mesh.position.copy(world);
-    mesh.userData.pointIndex = i;
-    splinePointGroup.add(mesh);
-    splinePointMeshes.push(mesh);
-  });
-}
-
-function startSplinePointEdit(id) {
-  splineEditingId = id;
-  activeSplinePointIndex = -1;
-  refreshSplinePointHandles();
-  syncSplineClosedCheckbox();
-  syncSplineSharpCheckbox();
-  updateHistoryButtons(); // entrar a editar una curva ya existente sale del "modo trazo nuevo" -- deshacer/rehacer vuelven a ser los del historial general
-}
-
-function stopSplinePointEdit() {
-  splineEditingId = null;
-  activeSplinePointIndex = -1;
-  clearSplinePointHandles();
-  syncSplineClosedCheckbox();
-  syncSplineSharpCheckbox();
-  updateHistoryButtons();
-}
-
-// El toggle "🔒 Cerrar Curva" refleja/edita distintas cosas segun el
-// contexto: el trazo NUEVO en construccion (splineDraftClosed), una Curva
-// ya creada sin convertir todavia (entry.closed), o queda deshabilitado
-// si se estan editando los puntos de una Revolucion/Tubo/Extrusion ya
-// generados (ahi "cerrar" ya no tiene efecto -- el generador ya decidio
-// eso al convertir la curva).
-function syncSplineClosedCheckbox() {
-  if (!splineClosedCheck) return;
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (entry && entry.kind === 'spline') {
-      splineClosedCheck.disabled = false;
-      splineClosedCheck.checked = !!entry.closed;
-      return;
-    }
-    splineClosedCheck.disabled = true;
-    splineClosedCheck.checked = false;
-    return;
-  }
-  splineClosedCheck.disabled = false;
-  splineClosedCheck.checked = splineDraftClosed;
-}
-if (splineClosedCheck) splineClosedCheck.addEventListener('change', () => {
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (entry && entry.kind === 'spline') {
-      entry.closed = splineClosedCheck.checked;
-      rebuildSplineGeometry(entry);
-      pushHistory();
-      return;
-    }
-  }
-  splineDraftClosed = splineClosedCheck.checked;
-  updateSplinePreview();
-  pushSplineDraftHistory();
-});
-
-// El toggle "📐 Punto duro (90°)" aplica al ULTIMO punto tocado/agregado
-// (activeSplinePointIndex), no a la curva entera como "Cerrar Curva" --
-// cada punto tiene su propio bisel liso/duro. A diferencia de "Cerrar
-// Curva", esto SI tiene sentido para Revolucion/Tubo/Extrusion ya
-// convertidos (el perfil sigue siendo el mismo, solo cambia si se
-// redondea o no en ese punto) -- por eso usa canEditSplinePoints en vez
-// de exigir kind==='spline'. Se deshabilita solo si no hay ningun punto
-// activo todavia (recien entrando a editar, antes de tocar/agregar uno).
-function syncSplineSharpCheckbox() {
-  if (!splineSharpCheck) return;
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (entry && canEditSplinePoints(entry) && activeSplinePointIndex >= 0) {
-      ensureSplineSharpArray(entry);
-      splineSharpCheck.disabled = false;
-      splineSharpCheck.checked = !!entry.splineSharp[activeSplinePointIndex];
-      return;
-    }
-    splineSharpCheck.disabled = true;
-    splineSharpCheck.checked = false;
-    return;
-  }
-  // Todavia dibujando el trazo nuevo: aplica al ultimo punto puesto.
-  if (activeSplinePointIndex >= 0 && activeSplinePointIndex < splineDraftSharp.length) {
-    splineSharpCheck.disabled = false;
-    splineSharpCheck.checked = !!splineDraftSharp[activeSplinePointIndex];
-    return;
-  }
-  splineSharpCheck.disabled = true;
-  splineSharpCheck.checked = false;
-}
-if (splineSharpCheck) splineSharpCheck.addEventListener('change', () => {
-  if (activeSplinePointIndex < 0) return;
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (!entry || !canEditSplinePoints(entry)) return;
-    ensureSplineSharpArray(entry);
-    entry.splineSharp[activeSplinePointIndex] = splineSharpCheck.checked;
-    regenerateEntryFromPoints(entry);
-    refreshSplinePointHandles();
-    pushHistory();
-    return;
-  }
-  if (activeSplinePointIndex < splineDraftSharp.length) {
-    splineDraftSharp[activeSplinePointIndex] = splineSharpCheck.checked;
-    updateSplinePreview();
-    pushSplineDraftHistory();
-  }
-});
-
-// Solo tiene sentido para una curva TODAVIA SIN CONVERTIR (kind 'spline'):
-// vuelve a armar su linea guia. Si ya se le aplico un generador, hay que
-// rehacer ESE generador en cambio -- ver regenerateEntryFromPoints().
 function rebuildSplineGeometry(entry) {
   ensureSplineSharpArray(entry);
-  const geo = buildSplineLineGeometry(entry.splinePoints, entry.closed, entry.splineSharp);
+  const geo = hasHandles(entry)
+    ? new THREE.BufferGeometry().setFromPoints(SplinePath.sample(entry.splinePoints, entry.splineHandles, !!entry.closed))
+    : buildSplineLineGeometry(entry.splinePoints, entry.closed, entry.splineSharp);
   entry.mesh.geometry.dispose();
   entry.mesh.geometry = geo;
 }
 
-// Punto unico por el que pasan drag/agregar/sacar un punto: si la curva ya
-// es una Revolucion/Tubo/Extrusion, hay que volver a correr ESE generador
-// (con los mismos parametros que ya tenia) para que el solido seonga al
-// dia; si todavia es una guia sin convertir, alcanza con rehacer la linea.
+// Unico punto por el que pasa cualquier cambio de forma de una curva
 function regenerateEntryFromPoints(entry) {
   if (entry.kind === 'lathe') { applyLathe(entry, entry.latheSegments); }
   else if (entry.kind === 'tube') { applyTube(entry, entry.tubeRootRadius, entry.tubeTipRadius, entry.tubeRadialSegments); }
   else if (entry.kind === 'extrude') { applyExtrude(entry, entry.extrudeDepth, entry.extrudeBevel, entry.extrudeBevelSize); }
   else { rebuildSplineGeometry(entry); }
-  // Cualquier cambio de forma en esta curva (arrastrar/agregar/sacar un
-  // punto, Punto duro, Cerrar curva, o el propio slider del generador de
-  // arriba) tiene que actualizar tambien cualquier Texto 3D "adaptado" a
-  // ella -- ver layoutTextOnSpline.
   relayoutTextsAttachedTo(entry.id);
 }
 
-let splineDragging = false;
-// Plano de arrastre fijado al empezar a tocar un punto -- ver comentario
-// dentro de startSplinePointDrag.
-let splineDragPlane = null;
-function startSplinePointDrag(mesh, cam) {
-  draggingSplinePointIndex = mesh.userData.pointIndex;
-  activeSplinePointIndex = mesh.userData.pointIndex; // ese punto queda "activo" para el toggle de Punto duro
-  syncSplineSharpCheckbox();
-  splineDragging = true;
-  orbit.enabled = false;
-  // Se fija un plano que pasa por la posicion ACTUAL del punto, de frente
-  // a la camara activa en este instante -- en una vista ortografica
-  // (Izquierda/Frente/Arriba) ese plano coincide EXACTO con el plano de
-  // esa vista, asi arrastrar el punto solo lo mueve "arriba/abajo" o "al
-  // lado" (las 2 direcciones que se ven en pantalla), nunca de golpe
-  // hacia adelante/atras de la pantalla. Antes se reusaba el mismo
-  // raycast que usa Pelo (nextHairPoint), pensado para PEGARSE a
-  // cualquier superficie que el rayo encuentre en el medio -- una vez
-  // que la curva ya es un solido de verdad (Revolucion/Tubo/Extrusion),
-  // su propio bulto quedaba en el medio del rayo y el punto saltaba a
-  // esa superficie en vez de moverse parejo (reportado: "se mueven por
-  // todos lados").
-  const camForPlane = cam || (fourViewMode ? GRID_CAMS[activeQuadrant] : activeCamera);
-  const camDir = new THREE.Vector3();
-  camForPlane.getWorldDirection(camDir);
-  splineDragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, mesh.position);
+// --- Deshacer/rehacer MIENTRAS SE DIBUJA un trazo nuevo ---
+let splineDraftHistory = [];
+let splineDraftHistoryIndex = -1;
+function pushSplineDraftHistory() {
+  splineDraftHistory = splineDraftHistory.slice(0, splineDraftHistoryIndex + 1);
+  splineDraftHistory.push({
+    points: splinePoints.map(p => p.clone()), handles: SplinePath.cloneHandles(splineDraftHandles),
+    closed: splineDraftClosed, activeIndex: activeSplinePointIndex
+  });
+  splineDraftHistoryIndex = splineDraftHistory.length - 1;
+  updateHistoryButtons();
+}
+function setSplineDraft(state) {
+  splinePoints = state ? state.points.map(p => p.clone()) : [];
+  splineDraftHandles = state ? SplinePath.cloneHandles(state.handles) : [];
+  splineDraftClosed = state ? state.closed : false;
+  activeSplinePointIndex = state ? state.activeIndex : -1;
+  updateSplineBar();
+  updateHistoryButtons();
+}
+function undoSplineDraft() {
+  if (splineDraftHistoryIndex < 0) return;
+  splineDraftHistoryIndex--;
+  setSplineDraft(splineDraftHistory[splineDraftHistoryIndex]);
+}
+function redoSplineDraft() {
+  if (splineDraftHistoryIndex >= splineDraftHistory.length - 1) return;
+  splineDraftHistoryIndex++;
+  setSplineDraft(splineDraftHistory[splineDraftHistoryIndex]);
+}
+function discardSplineDraft() {
+  splineGesture = null;
+  splineDraftHistory = [];
+  splineDraftHistoryIndex = -1;
+  setSplineDraft(null);
 }
 
-function onSplinePointDrag(clientX, clientY) {
-  if (draggingSplinePointIndex < 0 || !splineDragPlane) return;
+function createSplineObjectFromPoints(pts, closed, handles) {
+  const origin = pts[0].clone();
+  const localPoints = pts.map(p => p.clone().sub(origin));
+  const own = SplinePath.cloneHandles(handles);
+  const geo = new THREE.BufferGeometry().setFromPoints(SplinePath.sample(localPoints, own, closed));
+  const mesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
+  mesh.position.copy(origin);
+  scene.add(mesh);
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, splinePoints: localPoints, closed: !!closed, splineHandles: own, splineSharp: own.map(h => !SplinePath.isSmooth(h)) });
+  return id;
+}
+
+// Termina el trazo y lo deja elegido, con sus puntos a la vista para ajustarlos
+function finishSplineDraw() {
+  if (splinePoints.length < 2) { discardSplineDraft(); return; }
+  const id = createSplineObjectFromPoints(splinePoints, splineDraftClosed, splineDraftHandles);
+  discardSplineDraft();
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+function startSplinePointEdit(id) {
+  if (splineEditingId !== id) activeSplinePointIndex = -1;
+  splineEditingId = id;
+  updateSplineBar();
+  updateHistoryButtons();
+}
+
+function stopSplinePointEdit() {
+  splineEditingId = null;
+  activeSplinePointIndex = -1;
+  splineGesture = null;
+  updateSplineBar();
+  updateHistoryButtons();
+}
+
+function editedSplineEntry() {
+  if (splineEditingId == null) return null;
+  const entry = sceneObjects.get(splineEditingId);
+  if (!canEditSplinePoints(entry)) { splineEditingId = null; return null; }
+  return entry;
+}
+
+// --- Plano de la curva y donde se ven los puntos ---
+function splinePlaneOf(entry) {
+  const pts = SplinePath.sample(entry.splinePoints, handlesOf(entry), isClosedCurve(entry), 6);
+  let axis = 'x', range = Infinity;
+  ['x', 'y', 'z'].forEach(a => {
+    const v = pts.map(p => p[a]);
+    const r = Math.max(...v) - Math.min(...v);
+    if (r < range) { range = r; axis = a; }
+  });
+  if (entry.kind !== 'extrude' && range > 1) return null; // curva en 3D (helice, etc.)
+  const value = entry.splinePoints.reduce((s, p) => s + p[axis], 0) / entry.splinePoints.length;
+  return { axis, value };
+}
+
+// En una extrusion los puntos se ven sobre la cara que mira a la camara
+function splineFaceValue(entry, plane, cam) {
+  if (entry.kind !== 'extrude') return plane.value;
+  const eye = entry.mesh.worldToLocal(cam.getWorldPosition(new THREE.Vector3()));
+  return plane.value + (eye[plane.axis] >= plane.value ? 1 : -1) * (entry.extrudeDepth || EXTRUDE_DEFAULT_DEPTH) / 2;
+}
+
+// Todo lo que se ve de la curva en una vista, en pixeles
+function splineScreen(rect, cam) {
+  const entry = editedSplineEntry();
+  let points, handles, closed, plane = null, face = 0;
+  if (entry) {
+    points = entry.splinePoints; handles = handlesOf(entry); closed = isClosedCurve(entry);
+    entry.mesh.updateWorldMatrix(true, false);
+    plane = splinePlaneOf(entry);
+    if (plane) face = splineFaceValue(entry, plane, cam);
+  } else {
+    points = splinePoints; handles = splineDraftHandles; closed = splineDraftClosed;
+  }
+  const toPx = local => {
+    const v = local.clone();
+    if (entry) {
+      if (plane) v[plane.axis] = face + (local[plane.axis] - plane.value);
+      v.applyMatrix4(entry.mesh.matrixWorld);
+    }
+    v.project(cam);
+    return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height, ok: v.z < 1 };
+  };
+  return { entry, points, handles, closed, toPx };
+}
+
+// Que hay debajo del toque: tirador, punto o linea
+function splineHit(e) {
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  const view = splineScreen(rect, cam);
+  const reach = e.pointerType === 'touch' || e.pointerType === 'pen' ? 24 : 13;
+  let best = null;
+  const dist = q => q.ok ? Math.hypot(q.x - e.clientX, q.y - e.clientY) : Infinity;
+  const offer = (hit, d) => { if (d <= reach && (!best || d < best.d)) best = { ...hit, d }; };
+  const k = activeSplinePointIndex;
+  if (k >= 0 && k < view.points.length) {
+    ['i', 'o'].forEach(side => {
+      const h = view.handles[k][side];
+      if (h.length() > 0.001) offer({ type: 'handle', index: k, side }, dist(view.toPx(view.points[k].clone().add(h))));
+    });
+    if (best) return best;
+  }
+  view.points.forEach((p, i) => offer({ type: 'point', index: i }, dist(view.toPx(p))));
+  if (best) return best;
+  SplinePath.segments(view.points, view.handles, view.closed).forEach((seg, s) => {
+    for (let n = 1; n < 40; n++) offer({ type: 'segment', seg: s, t: n / 40 }, dist(view.toPx(SplinePath.pointAt(seg, n / 40))));
+  });
+  return best;
+}
+
+function splineRay(clientX, clientY) {
   const { rect, cam } = getPointerRayContext(clientX, clientY);
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const worldPoint = new THREE.Vector3();
-  if (!raycaster.ray.intersectPlane(splineDragPlane, worldPoint)) return; // camara casi de canto contra el plano -- no deberia pasar en la practica
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (!entry) return;
-    const local = entry.mesh.worldToLocal(worldPoint);
-    entry.splinePoints[draggingSplinePointIndex].copy(local);
-    regenerateEntryFromPoints(entry);
-    refreshSplinePointHandles();
-    return;
+  return cam;
+}
+
+// Punto (en coordenadas de la figura) bajo el cursor, sobre el plano de la curva
+function splineLocalAt(entry, plane, ref, clientX, clientY) {
+  const cam = splineRay(clientX, clientY);
+  entry.mesh.updateWorldMatrix(true, false);
+  const ray = raycaster.ray.clone().applyMatrix4(entry.mesh.matrixWorld.clone().invert());
+  const out = new THREE.Vector3();
+  if (plane && Math.abs(ray.direction[plane.axis]) > 0.15) {
+    const face = splineFaceValue(entry, plane, cam);
+    ray.at((face - ray.origin[plane.axis]) / ray.direction[plane.axis], out);
+    out[plane.axis] = ref[plane.axis];
+    return out;
   }
-  // Arrastrando un punto YA PUESTO de un trazo NUEVO todavia sin terminar
-  // (splineEditingId sigue null): splinePoints ya esta en espacio MUNDO
-  // mientras se dibuja, asi que se copia el punto de interseccion directo,
-  // sin pasar por worldToLocal (eso es solo para objetos ya creados con su
-  // propia matriz de transformacion).
-  if (draggingSplinePointIndex < splinePoints.length) {
-    splinePoints[draggingSplinePointIndex].copy(worldPoint);
-    updateSplinePreview();
-  }
+  const normal = cam.getWorldDirection(new THREE.Vector3());
+  const world = ref.clone().applyMatrix4(entry.mesh.matrixWorld);
+  if (!raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal, world), out)) return null;
+  entry.mesh.worldToLocal(out);
+  if (plane) out[plane.axis] = ref[plane.axis];
+  return out;
 }
 
-function stopSplinePointDrag() {
-  if (draggingSplinePointIndex < 0) return;
-  const wasEditingExisting = (splineEditingId != null);
-  draggingSplinePointIndex = -1;
-  splineDragging = false;
-  splineDragPlane = null;
-  orbit.enabled = true;
-  if (wasEditingExisting) pushHistory();
-  else pushSplineDraftHistory();
+// Lo mismo mientras se dibuja (coordenadas del mundo)
+function splineDraftAt(anchor, clientX, clientY) {
+  const cam = splineRay(clientX, clientY);
+  const normal = new THREE.Vector3(0, 1, 0);
+  if (cam.isOrthographicCamera || Math.abs(raycaster.ray.direction.y) < 0.15) cam.getWorldDirection(normal);
+  const out = new THREE.Vector3();
+  return raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal, anchor), out) ? out : null;
 }
 
-// Doble toque sobre una bolita de un punto YA PUESTO de un trazo NUEVO
-// todavia sin terminar (splineEditingId sigue null) -- mismo gesto y misma
-// regla (no dejar menos de 2 puntos) que removeSplinePointAt, pero sobre el
-// trazo en construccion en vez de sobre un objeto ya creado.
-function removeDraftPointAt(index) {
-  if (splinePoints.length <= 2) return;
-  splinePoints.splice(index, 1);
-  splineDraftSharp.splice(index, 1);
-  activeSplinePointIndex = -1; // los indices se corrieron
-  updateSplinePreview();
-  syncSplineSharpCheckbox();
-  pushSplineDraftHistory();
-}
-
-function removeSplinePointAt(entry, index) {
-  if (entry.splinePoints.length <= 2) return; // no dejar una curva con menos de 2 puntos
-  entry.splinePoints.splice(index, 1);
-  if (entry.splineSharp) entry.splineSharp.splice(index, 1);
-  activeSplinePointIndex = -1; // los indices se corrieron -- no queda claro cual "seguia siendo" el mismo punto
+function commitSplineEdit(entry) {
+  entry.splineSharp = entry.splineHandles.map(h => !SplinePath.isSmooth(h));
   regenerateEntryFromPoints(entry);
-  refreshSplinePointHandles();
-  syncSplineSharpCheckbox();
+  updateSplineBar();
   pushHistory();
 }
 
-// Tocar: si se toca una bolita existente, arranca el arrastre de ese punto;
-// si no hay ninguna bolita tocada pero se esta editando una curva ya
-// creada, el toque AGREGA un punto nuevo al final; si no hay ninguna curva
-// en edicion, el toque agrega un punto al trazo NUEVO que se esta armando.
-// Ojo: las bolitas SOLO son tocables (arrastrables) mientras se esta
-// EDITANDO una curva ya existente (splineEditingId != null) -- mientras
-// se esta DIBUJANDO un trazo nuevo tambien se ven bolitas (ver
-// refreshDraftPointHandles, para no "dibujar a ciegas"), pero son solo
-// una referencia visual: tocar cerca de una de ellas sigue agregando el
-// siguiente punto del trazo, no la arrastra.
+// Tocar otra figura que tenga curva pasa a editar esa
+function splineEditableAt(clientX, clientY) {
+  splineRay(clientX, clientY);
+  const meshes = [];
+  sceneObjects.forEach(o => { if (canEditSplinePoints(o) && o.visible && o.mesh.isMesh && !isLocked(o)) meshes.push(o.mesh); });
+  const hit = raycaster.intersectObjects(meshes, false)[0];
+  return hit ? hit.object.userData.ownerId : null;
+}
+
+function cancelSplineGesture() {
+  const g = splineGesture;
+  splineGesture = null;
+  if (g && g.mode === 'draw') setSplineDraft(splineDraftHistory[splineDraftHistoryIndex]);
+  orbit.enabled = true;
+}
+
 wrap.addEventListener('pointerdown', (e) => {
   if (toolMode !== 'spline' || e.target !== renderer.domElement) return;
-  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
-  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, cam);
-  // Las bolitas ahora son tocables/arrastrables tanto editando una curva ya
-  // existente COMO mientras se dibuja un trazo nuevo -- pedido explicito:
-  // "poder seleccionar puntos ya hechos para editar posicion o dejarlo
-  // punto duro" (antes esto solo funcionaba despues de "Finalizar Curva").
-  const hits = raycaster.intersectObjects(splinePointMeshes, false);
-  if (hits.length > 0) {
-    e.stopPropagation();
-    startSplinePointDrag(hits[0].object, cam);
-    return;
+  // Segundo dedo: era un gesto de camara, no un punto
+  if (splineGesture) { if (e.pointerType === 'touch') cancelSplineGesture(); return; }
+  if (e.button !== 0) return;
+  const entry = editedSplineEntry();
+  if (entry && isLocked(entry)) return;
+  const hit = splineHit(e);
+  const g = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false, limit: e.pointerType === 'mouse' ? 3 : 7 };
+
+  if (!entry) { // PLUMA: trazo nuevo
+    g.mode = 'draw';
+    if (hit && hit.type === 'point' && hit.index === 0 && splinePoints.length > 1) {
+      splineDraftClosed = true; g.index = 0; g.closing = true;
+    } else if (hit && hit.type === 'point') {
+      g.mode = 'draftPoint'; g.index = hit.index; g.start = splinePoints[hit.index].clone();
+      g.grab = splineDraftAt(g.start, e.clientX, e.clientY) || g.start.clone();
+    } else if (hit && hit.type === 'handle') {
+      g.mode = 'draftHandle'; g.index = hit.index; g.side = hit.side;
+      g.smooth = SplinePath.isSmooth(splineDraftHandles[hit.index]);
+    } else {
+      splinePoints.push(nextSplineDraftPoint(e.clientX, e.clientY));
+      splineDraftHandles.push(SplinePath.zeroHandle());
+      g.index = splinePoints.length - 1;
+    }
+    activeSplinePointIndex = g.index;
+  } else {
+    g.plane = splinePlaneOf(entry);
+    if (hit && hit.type === 'handle') {
+      g.mode = 'handle'; g.index = hit.index; g.side = hit.side;
+      g.smooth = SplinePath.isSmooth(handlesOf(entry)[hit.index]);
+    } else if (hit) {
+      if (hit.type === 'segment') {
+        const handles = ensureHandles(entry);
+        g.index = SplinePath.insertPoint(entry.splinePoints, handles, isClosedCurve(entry), hit.seg, hit.t);
+        g.inserted = true;
+      } else g.index = hit.index;
+      activeSplinePointIndex = g.index;
+      g.mode = 'point';
+      g.start = entry.splinePoints[g.index].clone();
+      g.grab = splineLocalAt(entry, g.plane, g.start, e.clientX, e.clientY) || g.start.clone();
+    } else {
+      // Vacio: con la punta de una curva abierta elegida, la pluma sigue dibujando
+      const n = entry.splinePoints.length;
+      const fromEnd = !isClosedCurve(entry) && (activeSplinePointIndex === n - 1 || activeSplinePointIndex === 0);
+      g.mode = fromEnd ? 'extend' : 'empty';
+      if (!fromEnd) { splineGesture = g; return; } // deja girar la camara
+    }
+    updateSplineBar();
   }
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (entry) { addSplinePointAtEndFromScreen(entry, e.clientX, e.clientY); return; }
-  }
-  const p = nextSplineDraftPoint(e.clientX, e.clientY);
-  splinePoints.push(p);
-  splineDraftSharp.push(false);
-  activeSplinePointIndex = splinePoints.length - 1; // el punto recien puesto queda "activo" para el toggle de Punto duro
-  syncSplineSharpCheckbox();
-  updateSplinePreview();
-  pushSplineDraftHistory();
+  e.stopPropagation();
+  orbit.enabled = false;
+  splineGesture = g;
 }, { capture: true });
 
-function addSplinePointAtEndFromScreen(entry, clientX, clientY) {
-  // Mismo criterio que arrastrar un punto (ver startSplinePointDrag): el
-  // punto nuevo se agrega sobre el plano de cara a la camara actual que
-  // pasa por el ULTIMO punto ya existente, no sobre lo primero que el
-  // rayo encuentre -- asi sigue en el mismo plano "chato" que el resto
-  // del perfil en vez de pegarse a la superficie del propio solido.
-  const { rect, cam } = getPointerRayContext(clientX, clientY);
-  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, cam);
-  entry.mesh.updateMatrixWorld(true);
-  const lastLocal = entry.splinePoints[entry.splinePoints.length - 1];
-  const refWorld = lastLocal ? lastLocal.clone().applyMatrix4(entry.mesh.matrixWorld) : entry.mesh.getWorldPosition(new THREE.Vector3());
-  const camDir = new THREE.Vector3();
-  cam.getWorldDirection(camDir);
-  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, refWorld);
-  const worldPoint = new THREE.Vector3();
-  if (!raycaster.ray.intersectPlane(plane, worldPoint)) return;
-  const local = entry.mesh.worldToLocal(worldPoint);
-  entry.splinePoints.push(local);
-  ensureSplineSharpArray(entry);
-  activeSplinePointIndex = entry.splinePoints.length - 1; // el punto recien agregado queda "activo" para el toggle de Punto duro
-  regenerateEntryFromPoints(entry);
-  refreshSplinePointHandles();
-  syncSplineSharpCheckbox();
-  pushHistory();
+window.addEventListener('pointermove', (e) => {
+  if (toolMode !== 'spline') return;
+  const g = splineGesture;
+  if (!g) { splineHover = e.pointerType === 'mouse' && e.target === renderer.domElement ? { x: e.clientX, y: e.clientY } : null; return; }
+  if (e.pointerId !== g.id) return;
+  if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.limit) return;
+  g.moved = true;
+  const entry = editedSplineEntry();
+  if (g.mode === 'draw') { // arrastrar al poner el punto saca los tiradores
+    const p = splinePoints[g.index];
+    const q = splineDraftAt(p, e.clientX, e.clientY);
+    if (!q) return;
+    const h = splineDraftHandles[g.index];
+    if (g.closing) { h.i.copy(p).sub(q); h.o.copy(q).sub(p); }
+    else { h.o.copy(q).sub(p); h.i.copy(h.o).negate(); }
+  } else if (g.mode === 'draftPoint') {
+    const q = splineDraftAt(g.start, e.clientX, e.clientY);
+    if (q) splinePoints[g.index].copy(g.start).add(q.sub(g.grab));
+  } else if (g.mode === 'draftHandle') {
+    const p = splinePoints[g.index];
+    const q = splineDraftAt(p, e.clientX, e.clientY);
+    if (q) dragSplineHandle(splineDraftHandles[g.index], g, q.sub(p), e.altKey);
+  } else if (entry && g.mode === 'point') {
+    const q = splineLocalAt(entry, g.plane, g.start, e.clientX, e.clientY);
+    if (!q) return;
+    ensureHandles(entry);
+    entry.splinePoints[g.index].copy(g.start).add(q.sub(g.grab));
+    regenerateEntryFromPoints(entry);
+  } else if (entry && g.mode === 'handle') {
+    const p = entry.splinePoints[g.index];
+    const q = splineLocalAt(entry, g.plane, p, e.clientX, e.clientY);
+    if (!q) return;
+    dragSplineHandle(ensureHandles(entry)[g.index], g, q.sub(p), e.altKey);
+    regenerateEntryFromPoints(entry);
+  }
+});
+
+// En un punto curvo el otro tirador acompaña (con Alt se quiebra)
+function dragSplineHandle(h, g, value, alt) {
+  h[g.side].copy(value);
+  if (!g.smooth || alt || value.lengthSq() < 1e-6) return;
+  const other = g.side === 'i' ? 'o' : 'i';
+  const len = h[other].length();
+  h[other].copy(value).normalize().multiplyScalar(-len);
 }
 
-// Doble toque sobre una bolita: saca ese punto de la curva (si quedan mas
-// de 2). Mismo gesto que "borrar" en la mayoria de editores de curvas --
-// funciona tanto editando una curva ya existente como sobre un trazo nuevo
-// todavia sin terminar.
-wrap.addEventListener('dblclick', (e) => {
+function endSplineGesture(e) {
+  const g = splineGesture;
+  if (!g || e.pointerId !== g.id) return;
+  splineGesture = null;
+  orbit.enabled = true;
   if (toolMode !== 'spline') return;
-  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
-  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, cam);
-  const hits = raycaster.intersectObjects(splinePointMeshes, false);
-  if (hits.length === 0) return;
-  const idx = hits[0].object.userData.pointIndex;
-  if (splineEditingId != null) {
-    const entry = sceneObjects.get(splineEditingId);
-    if (entry) removeSplinePointAt(entry, idx);
+  const entry = editedSplineEntry();
+  if (g.mode === 'draw') {
+    if (g.closing) finishSplineDraw(); else { updateSplineBar(); pushSplineDraftHistory(); }
+  } else if (g.mode === 'draftPoint' || g.mode === 'draftHandle') {
+    updateSplineBar();
+    if (g.moved) pushSplineDraftHistory();
+  } else if (entry && (g.mode === 'point' || g.mode === 'handle')) {
+    if (g.moved || g.inserted) commitSplineEdit(entry);
+  } else if (entry && g.mode === 'extend' && !g.moved) {
+    const atStart = activeSplinePointIndex === 0 && entry.splinePoints.length > 1;
+    const ref = entry.splinePoints[atStart ? 0 : entry.splinePoints.length - 1];
+    const p = splineLocalAt(entry, splinePlaneOf(entry), ref, e.clientX, e.clientY);
+    if (!p) return;
+    const handles = ensureHandles(entry);
+    if (atStart) { entry.splinePoints.unshift(p); handles.unshift(SplinePath.zeroHandle()); }
+    else { entry.splinePoints.push(p); handles.push(SplinePath.zeroHandle()); }
+    activeSplinePointIndex = atStart ? 0 : entry.splinePoints.length - 1;
+    commitSplineEdit(entry);
+  } else if (g.mode === 'empty' && !g.moved) {
+    const other = splineEditableAt(e.clientX, e.clientY);
+    if (other != null && other !== splineEditingId) selectObject(other);
+    else { activeSplinePointIndex = -1; updateSplineBar(); }
+  }
+}
+window.addEventListener('pointerup', endSplineGesture);
+window.addEventListener('pointercancel', (e) => { if (splineGesture && e.pointerId === splineGesture.id) cancelSplineGesture(); });
+
+// --- Botones: Recto, Curvo, Borrar, Cerrar ---
+// Sobre el punto elegido; sin punto elegido, sobre toda la curva
+function setSplinePointType(smooth, index = activeSplinePointIndex) {
+  const entry = editedSplineEntry();
+  const points = entry ? entry.splinePoints : splinePoints;
+  if (!points.length) return;
+  const handles = entry ? ensureHandles(entry) : splineDraftHandles;
+  const closed = entry ? isClosedCurve(entry) : splineDraftClosed;
+  const change = smooth ? SplinePath.makeSmooth : SplinePath.makeCorner;
+  if (index >= 0 && index < points.length) change(points, handles, closed, index);
+  else points.forEach((_, i) => change(points, handles, closed, i));
+  if (entry) commitSplineEdit(entry);
+  else { updateSplineBar(); pushSplineDraftHistory(); }
+}
+
+function deleteSplinePoint() {
+  const k = activeSplinePointIndex;
+  const entry = editedSplineEntry();
+  const points = entry ? entry.splinePoints : splinePoints;
+  if (k < 0 || k >= points.length) return;
+  if (entry) {
+    const min = entry.kind === 'extrude' ? 3 : 2;
+    if (points.length <= min) { showToast('La curva necesita al menos ' + min + ' puntos.', 'info'); return; }
+    ensureHandles(entry).splice(k, 1);
+    points.splice(k, 1);
+    activeSplinePointIndex = -1;
+    commitSplineEdit(entry);
     return;
   }
-  removeDraftPointAt(idx);
+  points.splice(k, 1);
+  splineDraftHandles.splice(k, 1);
+  if (points.length < 3) splineDraftClosed = false;
+  activeSplinePointIndex = -1;
+  updateSplineBar();
+  pushSplineDraftHistory();
+}
+
+function updateSplineBar() {
+  const entry = splineEditingId != null ? sceneObjects.get(splineEditingId) : null;
+  const editing = canEditSplinePoints(entry);
+  const n = editing ? entry.splinePoints.length : splinePoints.length;
+  const picked = activeSplinePointIndex >= 0 && activeSplinePointIndex < n;
+  const byId = id => document.getElementById(id);
+  const show = (id, on) => { byId(id).style.display = on ? '' : 'none'; };
+  splinePointCountEl.textContent = editing
+    ? (picked ? 'Punto ' + (activeSplinePointIndex + 1) + ' de ' + n : 'Arrastra un punto, o toca la línea para agregar uno')
+    : (n > 1 ? 'Toca el primer punto para cerrar' : 'Toca: punto recto · Arrastra: curva');
+  byId('splineCornerBtn').disabled = !n;
+  byId('splineCornerBtn').textContent = picked ? '∟ Recto' : '∟ Todo recto';
+  byId('splineSmoothBtn').disabled = !n;
+  byId('splineSmoothBtn').textContent = picked ? '◠ Curvo' : '◠ Todo curvo';
+  byId('splineDeleteBtn').disabled = !picked;
+  splineClosedCheck.disabled = editing && entry.kind !== 'spline';
+  splineClosedCheck.checked = editing ? isClosedCurve(entry) : splineDraftClosed;
+  show('splineFinishBtn', !editing);
+  show('splineNewBtn', editing);
+  ['splineExtrudeBtn', 'splineLatheBtn', 'splineTubeBtn'].forEach(id => show(id, !editing || entry.kind === 'spline'));
+}
+
+document.getElementById('splineCornerBtn').addEventListener('click', () => setSplinePointType(false));
+document.getElementById('splineSmoothBtn').addEventListener('click', () => setSplinePointType(true));
+document.getElementById('splineDeleteBtn').addEventListener('click', deleteSplinePoint);
+document.getElementById('splineNewBtn').addEventListener('click', () => { selectObject(null); stopSplinePointEdit(); });
+splineFinishBtn.addEventListener('click', finishSplineDraw);
+splineClosedCheck.addEventListener('change', () => {
+  const entry = editedSplineEntry();
+  if (entry) {
+    ensureHandles(entry);
+    entry.closed = splineClosedCheck.checked;
+    commitSplineEdit(entry);
+  } else {
+    splineDraftClosed = splineClosedCheck.checked;
+    pushSplineDraftHistory();
+  }
 });
+
+// Doble toque en un punto: cambia entre recto y curvo
+wrap.addEventListener('dblclick', (e) => {
+  if (toolMode !== 'spline') return;
+  const hit = splineHit(e);
+  if (!hit || hit.type !== 'point') return;
+  const entry = editedSplineEntry();
+  const h = (entry ? handlesOf(entry) : splineDraftHandles)[hit.index];
+  activeSplinePointIndex = hit.index;
+  setSplinePointType(h.i.length() + h.o.length() < 0.001, hit.index);
+});
+
+// Supr borra el punto elegido (no la figura), Enter termina, Esc suelta
+window.addEventListener('keydown', (e) => {
+  if (toolMode !== 'spline' || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+  if (e.key === 'Delete' || e.key === 'Backspace') deleteSplinePoint(); // aqui nunca borra la figura
+  else if (e.key === 'Enter' && splineEditingId == null) finishSplineDraw();
+  else if (e.key === 'Escape' && activeSplinePointIndex >= 0) { activeSplinePointIndex = -1; updateSplineBar(); }
+  else return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, { capture: true });
+
+// --- Dibujo encima de la escena ---
+const splineSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+splineSvg.setAttribute('id', 'splineOverlay');
+wrap.appendChild(splineSvg);
+let splineSvgHtml = '';
+
+function splineOverlayView(rect, wrapRect) {
+  const { cam } = getPointerRayContext(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  const view = splineScreen(rect, cam);
+  if (!view.points.length) return '';
+  const xy = q => (q.x - rect.left).toFixed(1) + ' ' + (q.y - rect.top).toFixed(1);
+  const px = p => view.toPx(p);
+  let d = 'M' + xy(px(view.points[0]));
+  SplinePath.segments(view.points, view.handles, view.closed).forEach(s => {
+    d += s.straight ? 'L' + xy(px(s.p3)) : 'C' + xy(px(s.c1)) + ' ' + xy(px(s.c2)) + ' ' + xy(px(s.p3));
+  });
+  let out = `<path d="${d}" class="sp-line"/>`;
+  // Guia desde el ultimo punto al cursor, como la pluma de InDesign
+  if (!view.entry && !splineGesture && splineHover) {
+    out += `<path d="M${xy(px(view.points[view.points.length - 1]))}L${xy(splineHover)}" class="sp-guide"/>`;
+  }
+  const k = activeSplinePointIndex;
+  if (k >= 0 && k < view.points.length) {
+    ['i', 'o'].forEach(side => {
+      const h = view.handles[k][side];
+      if (h.length() < 0.001) return;
+      const a = px(view.points[k]), b = px(view.points[k].clone().add(h));
+      out += `<path d="M${xy(a)}L${xy(b)}" class="sp-arm"/><circle cx="${(b.x - rect.left).toFixed(1)}" cy="${(b.y - rect.top).toFixed(1)}" r="7" class="sp-knob"/>`;
+    });
+  }
+  view.points.forEach((p, i) => {
+    const q = px(p);
+    if (!q.ok) return;
+    const cls = 'sp-point' + (i === k ? ' on' : '') + (i === 0 && !view.closed ? ' first' : '');
+    out += `<rect x="${(q.x - rect.left - 6).toFixed(1)}" y="${(q.y - rect.top - 6).toFixed(1)}" width="12" height="12" class="${cls}"/>`;
+  });
+  return `<svg x="${rect.left - wrapRect.left}" y="${rect.top - wrapRect.top}" width="${rect.width}" height="${rect.height}">${out}</svg>`;
+}
+
+// Cada cuadro
+function tickSplineOverlay() {
+  let html = '';
+  document.body.classList.toggle('curvas', toolMode === 'spline'); // sin carteles encima de los puntos
+  if (toolMode === 'spline') {
+    const wrapRect = wrap.getBoundingClientRect();
+    const rects = fourViewMode
+      ? ['tl', 'tr', 'bl', 'br'].map(q => quadrantRectDOM(q))
+      : [renderer.domElement.getBoundingClientRect()];
+    rects.forEach(r => { if (r.width > 1 && r.height > 1) html += splineOverlayView(r, wrapRect); });
+  }
+  if (html !== splineSvgHtml) { splineSvgHtml = html; splineSvg.innerHTML = html; }
+}
 
 // =====================================================================
 // GENERADOR: REVOLUCION / LATHE -- convierte la curva en un solido
@@ -9282,9 +9280,22 @@ function applyLathe(entry, segments) {
     entry.mesh.position.x = 0;
     entry.mesh.position.z = 0;
   }
+  // Un perfil dibujado acostado en el piso (vista 3D) se para solo: lo que
+  // estaba mas al fondo queda arriba. Acostado, el torno solo daria un disco.
+  if (entry.kind === 'spline') {
+    const ys = entry.splinePoints.map(p => p.y);
+    if (Math.max(...ys) - Math.min(...ys) < 0.5) {
+      const zMax = Math.max(...entry.splinePoints.map(p => p.z));
+      entry.splinePoints.forEach(p => { p.y += zMax - p.z; p.z = 0; });
+      if (hasHandles(entry)) entry.splineHandles.forEach(h => [h.i, h.o].forEach(v => { v.y = -v.z; v.z = 0; }));
+    }
+  }
   ensureSolidMeshForGenerator(entry);
   const segs = segments != null ? segments : (entry.latheSegments || 32);
-  const profile = latheProfileFromPoints(entry.splinePoints);
+  const profile = latheProfileFromPoints(hasHandles(entry)
+    ? SplinePath.sample(entry.splinePoints, entry.splineHandles, !!entry.closed, 16)
+        .filter((p, i, all) => !i || p.distanceTo(all[i - 1]) > 0.01)
+    : entry.splinePoints);
   const sideGeo = new THREE.LatheGeometry(profile, segs);
   sideGeo.computeVertexNormals();
   // "Tapas" (prendido por defecto, igual que Cinema4D): si el perfil no
@@ -9340,7 +9351,7 @@ function applyTube(entry, rootRadius, tipRadius, radialSegments) {
   const root = rootRadius != null ? rootRadius : (entry.tubeRootRadius != null ? entry.tubeRootRadius : TUBE_DEFAULT_ROOT_RADIUS);
   const tip = tipRadius != null ? tipRadius : (entry.tubeTipRadius != null ? entry.tubeTipRadius : TUBE_DEFAULT_TIP_RADIUS);
   const segs = radialSegments != null ? radialSegments : (entry.tubeRadialSegments || TUBE_DEFAULT_RADIAL_SEGMENTS);
-  const geo = buildTaperedTubeGeometry(entry.splinePoints, root, tip, segs);
+  const geo = buildTaperedTubeGeometry(entry.splinePoints, root, tip, segs, hasHandles(entry) ? splineCurveOf(entry) : null);
   entry.mesh.geometry.dispose();
   entry.mesh.geometry = geo;
   entry.kind = 'tube';
@@ -9371,7 +9382,9 @@ if (tubeApplyBtn) tubeApplyBtn.addEventListener('click', () => {
 // y la extrusion avanza sobre el eje detectado. Mismo truco de
 // "no importa la vista" que ya usa latheProfileFromPoints.
 // =====================================================================
-function extrudeProfileFromPoints(points, sharp) {
+function extrudeProfileFromPoints(anchors, sharp, handles) {
+  // Con tiradores el contorno es la curva de pluma; sin ellos, la de siempre
+  const points = handles ? SplinePath.sample(anchors, handles, true, 24) : anchors;
   const xs = points.map(p => p.x), ys = points.map(p => p.y), zs = points.map(p => p.z);
   const rangeX = Math.max(...xs) - Math.min(...xs);
   const rangeY = Math.max(...ys) - Math.min(...ys);
@@ -9380,15 +9393,17 @@ function extrudeProfileFromPoints(points, sharp) {
 
   let axis, flatValue, shape2D;
   if (rangeX <= rangeY && rangeX <= rangeZ) {
-    axis = 'x'; flatValue = avg(xs);
+    axis = 'x'; flatValue = avg(anchors.map(p => p.x));
     shape2D = points.map(p => new THREE.Vector2(-p.z, p.y)); // vista Izquierda
   } else if (rangeY <= rangeX && rangeY <= rangeZ) {
-    axis = 'y'; flatValue = avg(ys);
+    axis = 'y'; flatValue = avg(anchors.map(p => p.y));
     shape2D = points.map(p => new THREE.Vector2(p.x, -p.z)); // vista Arriba
   } else {
-    axis = 'z'; flatValue = avg(zs);
+    axis = 'z'; flatValue = avg(anchors.map(p => p.z));
     shape2D = points.map(p => new THREE.Vector2(p.x, p.y)); // vista Frente
   }
+
+  if (handles) return { axis, flatValue, points2D: shape2D };
 
   // Recorre el contorno CERRADO con sampleCurveWithCorners: liso
   // (Catmull-Rom) salvo en los puntos marcados "esquina dura" via 'sharp',
@@ -9406,13 +9421,13 @@ function extrudeProfileFromPoints(points, sharp) {
 function applyExtrude(entry, depth, bevelEnabled, bevelSize) {
   // Igual que applyLathe/applyTube: acepta 'spline' (primera vez) o
   // 'extrude' (cuando los deslizadores de Atributos la regeneran en vivo).
-  if (!entry || (entry.kind !== 'spline' && entry.kind !== 'extrude') || !entry.splinePoints || entry.splinePoints.length < 3) return;
+  if (!entry || (entry.kind !== 'spline' && entry.kind !== 'extrude') || !entry.splinePoints || entry.splinePoints.length < (hasHandles(entry) ? 2 : 3)) return;
   ensureSolidMeshForGenerator(entry);
   const d = depth != null ? depth : (entry.extrudeDepth != null ? entry.extrudeDepth : EXTRUDE_DEFAULT_DEPTH);
   const bevel = bevelEnabled != null ? bevelEnabled : (entry.extrudeBevel != null ? entry.extrudeBevel : false);
   const bsize = bevelSize != null ? bevelSize : (entry.extrudeBevelSize != null ? entry.extrudeBevelSize : EXTRUDE_DEFAULT_BEVEL_SIZE);
   ensureSplineSharpArray(entry);
-  const profile = extrudeProfileFromPoints(entry.splinePoints, entry.splineSharp);
+  const profile = extrudeProfileFromPoints(entry.splinePoints, entry.splineSharp, hasHandles(entry) ? entry.splineHandles : null);
 
   const shape = new THREE.Shape();
   profile.points2D.forEach((p, i) => { if (i === 0) shape.moveTo(p.x, p.y); else shape.lineTo(p.x, p.y); });
@@ -9432,6 +9447,7 @@ function applyExtrude(entry, depth, bevelEnabled, bevelSize) {
   entry.mesh.geometry = geo;
   entry.mesh.material.side = THREE.FrontSide;
   entry.kind = 'extrude';
+  entry.closed = true;
   entry.extrudeDepth = d;
   entry.extrudeBevel = bevel;
   entry.extrudeBevelSize = bsize;
@@ -9682,13 +9698,15 @@ function tickShapes() {
   const e = quickShapeEntry();
   const active = cornerEntryId != null;
   const round = !active && objectMode && offersRounding(e);
-  const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= 3;
+  const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= (hasHandles(e) ? 2 : 3);
   const extruded = !active && objectMode && !!e && e.kind === 'extrude' && !isLocked(e);
   const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
   show(cornerRow, active, 'flex');
   cornerDots.classList.toggle('on', active);
   const corner4 = !active && objectMode && !!e && sceneObjects.size > 1 && (e.clonerMode != null ? e.clonerMode !== 'corners' : isSolidBooleanCandidate(e));
-  show(shapeRow, round || spline || extruded || corner4, 'flex');
+  const curve = !active && objectMode && !!e && !isLocked(e) && canEditSplinePoints(e);
+  show(shapeRow, round || spline || extruded || corner4 || curve, 'flex');
+  show(document.getElementById('quickCurveBtn'), curve, 'flex');
   show(document.getElementById('quickCornerCloneBtn'), corner4, 'flex');
   show(cornerStartBtn, round, 'flex');
   show(quickExtrudeBtn, spline, 'flex');
@@ -9704,7 +9722,7 @@ function tickShapes() {
 function extrudeSelectedSpline() {
   const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
   if (!entry || entry.kind !== 'spline') return;
-  if (!entry.splinePoints || entry.splinePoints.length < 3) {
+  if (!entry.splinePoints || entry.splinePoints.length < (hasHandles(entry) ? 2 : 3)) {
     showToast('Hacen falta al menos 3 puntos para cerrar la forma y darle volumen.', 'error');
     return;
   }
@@ -9716,13 +9734,29 @@ function extrudeSelectedSpline() {
 
 cornerStartBtn.addEventListener('click', startCornerMode);
 quickExtrudeBtn.addEventListener('click', extrudeSelectedSpline);
-// En la barra de Curvas: termina el trazo (si hay uno) y lo extruye
-document.getElementById('splineExtrudeBtn').addEventListener('click', () => {
-  if (splinePoints.length >= 3) finishSplineDraw();
-  else if (splinePoints.length) { showToast('Hacen falta al menos 3 puntos.', 'info'); return; }
+document.getElementById('quickCurveBtn').addEventListener('click', () => setMode('spline'));
+// En la barra de Curvas: termina el trazo (si hay uno) y le aplica Extruir / Torno / Tubo
+function curveForGenerator(min) {
+  if (splineEditingId == null && splinePoints.length) {
+    const bezier = splineDraftHandles.some(h => h.i.lengthSq() + h.o.lengthSq() > 0);
+    if (splinePoints.length < (bezier ? 2 : min)) { showToast('Hacen falta al menos ' + min + ' puntos.', 'info'); return null; }
+    finishSplineDraw();
+  }
   const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
-  if (!entry || entry.kind !== 'spline') { showToast('Primero dibujá una curva o elegí una.', 'info'); return; }
-  extrudeSelectedSpline();
+  if (!entry || entry.kind !== 'spline') { showToast('Primero dibuja una curva o elige una.', 'info'); return null; }
+  return entry;
+}
+document.getElementById('splineExtrudeBtn').addEventListener('click', () => {
+  if (curveForGenerator(3)) extrudeSelectedSpline();
+});
+[['splineLatheBtn', applyLathe], ['splineTubeBtn', applyTube]].forEach(([id, apply]) => {
+  document.getElementById(id).addEventListener('click', () => {
+    const entry = curveForGenerator(2);
+    if (!entry) return;
+    apply(entry);
+    selectObject(entry.id); // queda en Curvas: la figura sigue a los puntos
+    pushHistory();
+  });
 });
 // Vista en vivo al arrastrar o usar las flechitas (el 'change' final guarda)
 quickDepthInput.addEventListener('scrub', () => {
@@ -9837,10 +9871,6 @@ window.addEventListener('pointermove', (e) => {
     onHandleDrag(e.clientX, e.clientY);
     return;
   }
-  if (splineDragging) {
-    onSplinePointDrag(e.clientX, e.clientY);
-    return;
-  }
   if (!hairDragging && !sculptDragging && handleGroup.visible && selectedId != null) {
     const mesh = handleAt(e);
     if (mesh) {
@@ -9858,9 +9888,6 @@ window.addEventListener('pointercancel', () => { if (isDraggingHandle) stopHandl
 window.addEventListener('pointerup', (e) => {
   if (isDraggingHandle && e.pointerId === handlePointerId) {
     stopHandleDrag();
-  }
-  if (splineDragging) {
-    stopSplinePointDrag();
   }
   if (!hairDragging) return;
   hairDragging = false;
@@ -11972,11 +11999,7 @@ function setMode(mode) {
   if (mode === 'edit' || mode === 'sculpt') hideAllRigs();
   else showAllRigs();
   if (prevMode === 'spline' && mode !== 'spline') {
-    clearSplinePreview();
-    splinePoints = [];
-    splineDraftSharp = [];
-    splineDraftHistory = [];
-    splineDraftHistoryIndex = -1;
+    discardSplineDraft();
     stopSplinePointEdit();
   }
   if (mode === 'edit') {
@@ -12037,10 +12060,9 @@ function setMode(mode) {
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
       if (canEditSplinePoints(entry)) startSplinePointEdit(selectedId);
-      else { syncSplineClosedCheckbox(); updateHistoryButtons(); }
+      else stopSplinePointEdit();
     } else {
-      syncSplineClosedCheckbox();
-      updateHistoryButtons();
+      stopSplinePointEdit();
     }
   } else if (mode === 'scale') {
     transform.detach();
@@ -12957,6 +12979,7 @@ function animate() {
   }
   restoreXray();
   tickShapes();
+  tickSplineOverlay();
   updateHUDPositions();
   updateBrushCursor();
 }
@@ -13439,7 +13462,6 @@ document.querySelectorAll('.exact-nudge-btn').forEach(btn => {
       .forEach(e => { e.mesh.position[axis] += stepMm; });
     updateTransformInputs();
     updateHandles(selectedId);
-    refreshSplinePointHandles();
     refreshDependentCloners(entry.id);
     pushHistory();
   });
