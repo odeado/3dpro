@@ -1707,7 +1707,7 @@ function entryWorldBox(entry) {
   entry.mesh.updateWorldMatrix(true, true);
   getSubtreeIds(entry.id).forEach(id => {
     const e = sceneObjects.get(id);
-    if (!e.mesh.geometry || (id !== entry.id && !e.visible)) return;
+    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || isBoolOperand(e)))) return;
     if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
     box.union(tmp.copy(e.mesh.geometry.boundingBox).applyMatrix4(e.mesh.matrixWorld));
   });
@@ -1850,6 +1850,7 @@ function ungroupSelection() {
       return;
     }
     if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return; }
+    if (entry.boolOp) { releaseBoolean(entry); return; }
     if (entry.kind === 'null') {
       const kids = Array.from(sceneObjects.values()).filter(e => e.parentId === id);
       if (!kids.length) return;
@@ -2278,7 +2279,6 @@ const boolTargetSelect = document.getElementById('boolTargetSelect');
 const boolUnionBtn = document.getElementById('boolUnionBtn');
 const boolSubBtn = document.getElementById('boolSubBtn');
 const boolIntBtn = document.getElementById('boolIntBtn');
-const boolHideCutterCheck = document.getElementById('boolHideCutterCheck');
 const loftPropsRow = document.getElementById('loftPropsRow');
 const loftTargetSelect = document.getElementById('loftTargetSelect');
 const loftApplyBtn = document.getElementById('loftApplyBtn');
@@ -2445,38 +2445,263 @@ function isSolidBooleanCandidate(entry) {
   return !!(entry && entry.mesh && entry.mesh.geometry && entry.kind !== 'null' && !isLightKind(entry.kind) && entry.kind !== 'spline' && entry.kind !== 'hair');
 }
 
-function applyBooleanOp(entryA, entryB, op, hideCutter = true) {
+// =====================================================================
+// BOOLEANO VIVO (como el Boole de Cinema 4D): el Booleano es una figura que
+// lleva las piezas ADENTRO. La primera es la pieza y las demas la cortan (o
+// se le unen). Las de adentro no se dibujan: se ven en rojo transparente al
+// elegir el Booleano, y al moverlas o cambiarlas el resultado se rehace.
+// =====================================================================
+const BOOL_LABELS = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección' };
+
+function isBoolOperand(entry) {
+  const p = entry && entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  return !!(p && p.boolOp && isSolidBooleanCandidate(entry));
+}
+
+function boolOperands(bool) {
+  return Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id && isSolidBooleanCandidate(e));
+}
+
+// El Booleano vivo que se esta trabajando: el elegido, o el que lo contiene.
+function boolContext(entry) {
+  if (!entry) return null;
+  if (isBoolOperand(entry)) return sceneObjects.get(entry.parentId);
+  return entry.boolOp ? entry : null;
+}
+
+// Geometria de una pieza para calcular: un cubo sin retoques va con 6 caras
+// planas, que sale mucho mas rapido y limpio que sus caras subdivididas.
+let boolPlainBox = null;
+function boolSourceGeometry(e) {
+  if (e.kind === 'cube' && !e.sculpted && !e.corners && !e._rig) {
+    return boolPlainBox || (boolPlainBox = new THREE.BoxGeometry(66, 66, 66));
+  }
+  return e.mesh.geometry;
+}
+
+function boolStandIn(geometry, matrix) {
+  const m = new THREE.Mesh(geometry);
+  m.matrixAutoUpdate = false;
+  m.matrix.copy(matrix);
+  return m;
+}
+
+// Resultado en las medidas propias del Booleano. null = no quedo nada.
+function computeBoolean(parts, op) {
+  if (!parts.length) return null;
+  parts.forEach(p => p.mesh.updateMatrix());
+  let acc = boolSourceGeometry(parts[0]).clone().applyMatrix4(parts[0].mesh.matrix);
+  const identity = new THREE.Matrix4();
+  for (let i = 1; i < parts.length; i++) {
+    const next = performBooleanCSG(boolStandIn(acc, identity), boolStandIn(boolSourceGeometry(parts[i]), parts[i].mesh.matrix), op);
+    acc.dispose();
+    if (!next || !next.attributes.position || next.attributes.position.count < 3) return null;
+    acc = next;
+  }
+  acc.computeBoundingBox();
+  acc.computeBoundingSphere();
+  return acc;
+}
+
+function boolSignature(bool, parts) {
+  return bool.boolOp + parts.map(p => {
+    p.mesh.updateMatrix();
+    const g = p.mesh.geometry;
+    return `|${p.id}:${g.uuid}:${g.attributes.position.version}:${p.mesh.matrix.elements.map(v => v.toFixed(4)).join(',')}`;
+  }).join('');
+}
+
+// Rehace los Booleanos cuyas piezas cambiaron. Mientras se arrastra va
+// espaciando el calculo segun lo que tarda; "force" lo hace en el acto.
+function updateBooleans(force) {
+  const bools = Array.from(sceneObjects.values()).filter(e => e.boolOp && generatorOfCopy(e.id) == null);
+  if (!bools.length) return;
+  const depth = e => { let d = 0; for (let p = e; p && p.parentId != null && d < 50; d++) p = sceneObjects.get(p.parentId); return d; };
+  bools.sort((a, b) => depth(b) - depth(a)).forEach(bool => {
+    const all = boolOperands(bool);
+    if (!all.length) { bool.boolOp = null; return; } // sin piezas queda como figura fija
+    const parts = all.filter(p => p.visible); // el ojo de una pieza apaga su corte
+    const sig = boolSignature(bool, parts);
+    if (sig === bool._boolSig) return;
+    const now = performance.now();
+    if (!force && now < (bool._boolNext || 0)) return;
+    const geo = computeBoolean(parts, bool.boolOp);
+    bool._boolNext = performance.now() + (performance.now() - now) * 3;
+    bool._boolSig = sig;
+    if (!geo) {
+      if (parts.length) showToast('Con las piezas así no queda nada del Booleano: se muestra la forma anterior.', 'info');
+      return;
+    }
+    bool.mesh.geometry.dispose();
+    bool.mesh.geometry = geo;
+    if (selectedId === bool.id) { updateTransformInputs(); updateHandles(bool.id); }
+    refreshDependentCloners(bool.id);
+  });
+}
+
+// Siluetas de las piezas de adentro, para verlas y tocarlas.
+const boolGhosts = new THREE.Group();
+scene.add(boolGhosts);
+const boolGhostMap = new Map();
+function updateBooleanView() {
+  sceneObjects.forEach(e => {
+    const hidden = isBoolOperand(e);
+    if (hidden !== !!e._operand) {
+      e._operand = hidden;
+      e.mesh.layers.set(hidden ? 1 : 0); // capa 1: ni se dibuja ni se toca
+    }
+  });
+  const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const bool = boolContext(sel);
+  const wanted = new Map();
+  if (bool && toolMode !== 'sculpt' && bool.visible && !isAncestorHidden(bool)) {
+    boolOperands(bool).forEach((p, i) => {
+      // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
+      if (p.visible && (i > 0 || p.id === selectedId)) wanted.set(p.id, { p, base: i === 0 });
+    });
+  }
+  boolGhostMap.forEach((ghost, id) => {
+    if (wanted.has(id)) return;
+    boolGhosts.remove(ghost);
+    ghost.material.dispose();
+    ghost.children[0].geometry.dispose();
+    ghost.children[0].material.dispose();
+    boolGhostMap.delete(id);
+  });
+  wanted.forEach(({ p, base }, id) => {
+    let ghost = boolGhostMap.get(id);
+    if (!ghost) {
+      ghost = new THREE.Mesh(p.mesh.geometry, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+      ghost.add(new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ transparent: true, depthTest: false })));
+      ghost.matrixAutoUpdate = false;
+      ghost.renderOrder = 5;
+      ghost.userData.ownerId = id;
+      boolGhosts.add(ghost);
+      boolGhostMap.set(id, ghost);
+    }
+    const lines = ghost.children[0];
+    if (ghost.userData.geo !== p.mesh.geometry.uuid) {
+      ghost.userData.geo = p.mesh.geometry.uuid;
+      ghost.geometry = p.mesh.geometry; // compartida con la pieza: no se libera aca
+      lines.geometry.dispose();
+      lines.geometry = new THREE.EdgesGeometry(p.mesh.geometry, 30);
+    }
+    const color = base ? 0x4da3ff : 0xff6b6b;
+    ghost.material.color.setHex(color);
+    ghost.material.opacity = id === selectedId ? 0.28 : 0.1;
+    lines.material.color.setHex(color);
+    lines.material.opacity = id === selectedId ? 1 : 0.6;
+    p.mesh.updateWorldMatrix(true, false);
+    ghost.matrix.copy(p.mesh.matrixWorld);
+    ghost.matrixWorldNeedsUpdate = true;
+  });
+}
+
+function addBooleanOperand(bool, entry, op) {
+  if (!moveEntryTo(entry.id, bool.id, null, false)) return false;
+  bool.boolOp = op;
+  entry.visible = true;
+  entry.mesh.visible = true;
+  updateBooleans(true);
+  return true;
+}
+
+function applyBooleanOp(entryA, entryB, op) {
   if (!isSolidBooleanCandidate(entryA) || !isSolidBooleanCandidate(entryB) || entryA.id === entryB.id) {
     showToast('Elegí dos figuras sólidas distintas para aplicar el Booleano.', 'error');
     return false;
   }
-  const resultGeo = performBooleanCSG(entryA.mesh, entryB.mesh, op);
-  if (!resultGeo || !resultGeo.attributes.position || resultGeo.attributes.position.count < 3) {
-    showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
+  entryA = boolContext(entryA) || entryA;
+  if (entryA === entryB || isDescendantOf(entryA.id, entryB.id) || isDescendantOf(entryB.id, entryA.id)) {
+    showToast('Esa pieza ya está dentro del Booleano.', 'info');
     return false;
   }
-  entryA.mesh.geometry.dispose();
-  entryA.mesh.geometry = resultGeo;
-  entryA.kind = 'boolean';
-  entryA.sculpted = false;
-  entryA.primParams = undefined;
-  if (entryA.mesh.material && !Array.isArray(entryA.mesh.material)) {
-    entryA.mesh.material.side = THREE.FrontSide;
+  if ([entryA, entryB].some(e => isLocked(e) || generatorOfCopy(e.id) != null || isGenerator(sceneObjects.get(e.parentId)))) {
+    showToast('Una pieza está bloqueada o es parte de un Clonador o Simetría: desbloqueala o usá "Convertir en piezas".', 'info');
+    return false;
   }
-  if (hideCutter) {
-    entryB.visible = false;
-    entryB.mesh.visible = false;
+  if (entryA.boolOp) {
+    if (!addBooleanOperand(entryA, entryB, op)) return false;
+  } else {
+    // El Booleano nace donde esta la primera pieza, sin escala propia (asi
+    // una tabla estirada no deforma lo que se gire adentro).
+    entryA.mesh.updateWorldMatrix(true, false);
+    entryB.mesh.updateWorldMatrix(true, false);
+    const node = parentNodeOf(entryA.parentId);
+    node.updateWorldMatrix(true, false);
+    const local = node.matrixWorld.clone().invert().multiply(entryA.mesh.matrixWorld);
+    const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+    local.decompose(pos, quat, scl);
+    const inv = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1)).invert().multiply(node.matrixWorld.clone().invert());
+    const parts = [entryA, entryB].map(e => ({ kind: e.kind, sculpted: e.sculpted, corners: e.corners, _rig: e._rig,
+      mesh: { geometry: e.mesh.geometry, updateMatrix() {}, matrix: inv.clone().multiply(e.mesh.matrixWorld) } }));
+    const geo = computeBoolean(parts, op);
+    if (!geo) {
+      showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
+      return false;
+    }
+    const snap = snapshotEntry(entryA);
+    Object.assign(snap, { id: objIdCounter++, kind: 'boolean', boolOp: op, parentId: entryA.parentId, name: null,
+      px: pos.x, py: pos.y, pz: pos.z, sx: 1, sy: 1, sz: 1, visible: true, collapsed: false, locked: false,
+      primParams: null, corners: null, rig: null, isMirrorOf: null, hairGeometry: serializeGeometry(geo) });
+    const euler = new THREE.Euler().setFromQuaternion(quat);
+    Object.assign(snap, { rx: euler.x, ry: euler.y, rz: euler.z });
+    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose;
+    geo.dispose();
+    const bool = buildEntryFromSnapshot(snap);
+    node.add(bool.mesh);
+    sceneObjects.set(bool.id, bool);
+    reorderEntry(bool.id, entryA.id, true);
+    reparentEntry(entryA, bool.id);
+    reparentEntry(entryB, bool.id);
+    reorderEntry(entryB.id, entryA.id, false);
+    entryB.visible = true;
+    entryB.mesh.visible = true;
+    bool._boolSig = boolSignature(bool, boolOperands(bool));
   }
+  const bool = boolContext(entryB) || entryA;
+  multiSelectedIds.clear();
+  updateBooleanView();
   renderLayerList();
-  selectObject(entryA.id);
+  selectObject(bool.id);
   pushHistory();
-  const labels = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección' };
-  showToast(`Booleano (${labels[op] || op}) aplicado correctamente.`, 'success');
+  showToast(`Booleano (${BOOL_LABELS[op] || op}). Tocá la silueta roja para mover el corte.`, 'success');
+  return true;
+}
+
+// Deja las piezas sueltas otra vez y borra el resultado.
+function releaseBoolean(bool) {
+  const parts = Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id);
+  parts.slice().reverse().forEach(p => {
+    reparentEntry(p, bool.parentId);
+    reorderEntry(p.id, bool.id, false);
+  });
+  removeSubtree(bool.id);
+  updateBooleanView();
+  selectMany(parts.map(p => p.id));
+  pushHistory();
+}
+
+// Se queda la forma tal como esta y se van las piezas de adentro.
+function flattenBoolean(bool) {
+  updateBooleans(true);
+  const parts = boolOperands(bool);
+  bool.boolOp = null;
+  parts.forEach(p => removeSubtree(p.id));
+  updateBooleanView();
+  renderLayerList();
+  selectObject(bool.id);
+  pushHistory();
+}
+
+function boolBlocksEdit(entry) {
+  if (!entry || !(entry.boolOp || isBoolOperand(entry))) return false;
+  showToast('Es un Booleano: para esculpir o editar la forma, primero usá "Convertir en pieza".', 'info');
   return true;
 }
 
 function applySubdivisionSurface(entry) {
-  if (!isSolidBooleanCandidate(entry)) return false;
+  if (!isSolidBooleanCandidate(entry) || boolBlocksEdit(entry)) return false;
   hideRig(entry); // se suaviza la malla sin doblar y el esqueleto se conserva
   const subGeo = subdivideSurfaceGeometry(entry.mesh.geometry);
   if (!subGeo) {
@@ -2855,11 +3080,17 @@ function selectObject(id) {
     if (boolPropsSection) {
       const canBool = isSolidBooleanCandidate(entry);
       boolPropsSection.style.display = canBool ? 'block' : 'none';
+      const liveBool = boolContext(entry);
+      document.getElementById('boolLiveRow').style.display = liveBool ? 'block' : 'none';
+      [[boolUnionBtn, 'union'], [boolSubBtn, 'subtract'], [boolIntBtn, 'intersect']].forEach(([b, op]) => {
+        if (b) b.style.outline = liveBool && liveBool.boolOp === op ? '2px solid #f5a623' : '';
+      });
       if (canBool && boolTargetSelect) {
         const prev = boolTargetSelect.value;
-        boolTargetSelect.innerHTML = '<option value="">Elegir segundo objeto...</option>';
+        boolTargetSelect.innerHTML = `<option value="">${liveBool ? 'Agregar otra pieza...' : 'Elegir segundo objeto...'}</option>`;
         sceneObjects.forEach(cand => {
           if (cand.id === entry.id || !cand.visible || !isSolidBooleanCandidate(cand)) return;
+          if (liveBool && (cand === liveBool || isDescendantOf(cand.id, liveBool.id) || isDescendantOf(liveBool.id, cand.id))) return;
           const opt = document.createElement('option');
           opt.value = String(cand.id);
           opt.textContent = getOutlinerDisplayName(cand);
@@ -3987,7 +4218,7 @@ function onHandleDrag(clientX, clientY) {
   // tirador apunta derecho a un eje del mundo.
   const wa = dragWorldAxis;
   const edgeOf = (box) => dragWorldSign === 1 ? box.max[wa] : box.min[wa];
-  const currentEdgePos = wa ? edgeOf(new THREE.Box3().setFromObject(entry.mesh)) : 0;
+  const currentEdgePos = wa ? edgeOf(entryWorldBox(entry)) : 0;
 
   // ── Snap a borde vecino y suelo (siempre usa radio magnético real >= 16 mm con Imán ON) ──
   const snapDist = snapEnabled ? (snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18) : 6;
@@ -4005,7 +4236,7 @@ function onHandleDrag(clientX, clientY) {
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
     if (isOwnCopy(otherId, selectedId)) return;
     other.mesh.updateMatrixWorld(true);
-    const boxB = new THREE.Box3().setFromObject(other.mesh);
+    const boxB = entryWorldBox(other);
     [boxB.min[wa], boxB.max[wa]].forEach(targetVal => {
       const rem = Math.abs(targetVal - currentEdgePos);
       if (rem < minRemDist) { minRemDist = rem; nearestTargetEdge = targetVal; }
@@ -4113,9 +4344,10 @@ function applyLiveFurnitureSnap(id) {
     if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return; // se mueven juntas
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
     if (isOwnCopy(otherId, id)) return;
+    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
 
     other.mesh.updateMatrixWorld(true);
-    const boxB = new THREE.Box3().setFromObject(other.mesh);
+    const boxB = entryWorldBox(other);
     const centerB = boxB.getCenter(new THREE.Vector3());
 
     const nearX = (boxA.min.x <= boxB.max.x + nearDist) && (boxA.max.x >= boxB.min.x - nearDist);
@@ -4295,7 +4527,7 @@ transform.addEventListener('objectChange', () => {
   updateHandles(selectedId);
 
   if (toolMode === 'translate') {
-    const boxA = new THREE.Box3().setFromObject(entry.mesh);
+    const boxA = entryWorldBox(entry);
     const centerA = boxA.getCenter(new THREE.Vector3());
 
     // 1. Regla Δ: cuánto se movió exactamente desde donde empezaste a arrastrar (X, Y o Z)
@@ -4330,9 +4562,9 @@ transform.addEventListener('objectChange', () => {
 
     sceneObjects.forEach((other, otherId) => {
       if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
-      if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
+      if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId) || isBoolOperand(other)) return;
 
-      const boxB = new THREE.Box3().setFromObject(other.mesh);
+      const boxB = entryWorldBox(other);
       const overlapXZ = (boxA.min.x < boxB.max.x) && (boxA.max.x > boxB.min.x) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
       const overlapYZ = (boxA.min.y < boxB.max.y) && (boxA.max.y > boxB.min.y) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
       const touchOrNearX = (boxA.min.x <= boxB.max.x + 25) && (boxA.max.x >= boxB.min.x - 25);
@@ -5248,8 +5480,20 @@ if (subdivApplyBtn) {
     const entryA = sceneObjects.get(selectedId);
     const targetId = boolTargetSelect && boolTargetSelect.value ? parseInt(boolTargetSelect.value, 10) : null;
     const entryB = targetId != null ? sceneObjects.get(targetId) : null;
-    const hide = boolHideCutterCheck ? boolHideCutterCheck.checked : true;
-    applyBooleanOp(entryA, entryB, op, hide);
+    const bool = boolContext(entryA);
+    if (bool && !entryB) { // solo cambia la operacion
+      bool.boolOp = op;
+      pushHistory();
+      selectObject(selectedId);
+      return;
+    }
+    applyBooleanOp(entryA, entryB, op);
+  });
+});
+[['boolReleaseBtn', releaseBoolean], ['boolFlattenBtn', flattenBoolean]].forEach(([id, fn]) => {
+  document.getElementById(id).addEventListener('click', () => {
+    const bool = selectedId != null ? boolContext(sceneObjects.get(selectedId)) : null;
+    if (bool) fn(bool);
   });
 });
 if (loftApplyBtn) {
@@ -6229,6 +6473,17 @@ function renderLayerList() {
     typeIcon.appendChild(makeSvgIcon(meta.icon));
     row.appendChild(typeIcon);
 
+    // Dentro de un Booleano: que hace cada pieza.
+    if (isBoolOperand(entry)) {
+      const bool = sceneObjects.get(entry.parentId);
+      const first = boolOperands(bool)[0] === entry;
+      const tag = document.createElement('span');
+      tag.textContent = first ? '●' : { union: '+', subtract: '−', intersect: '∩' }[bool.boolOp];
+      tag.title = first ? 'Pieza base' : BOOL_LABELS[bool.boolOp] + ' sobre la pieza base';
+      tag.style.cssText = `color:${first ? '#4da3ff' : '#ff6b6b'}; font-weight:700; padding:0 3px;`;
+      row.appendChild(tag);
+    }
+
     // Label or Inline Rename Input
     if (inlineRenameId === entry.id) {
       const inp = document.createElement('input');
@@ -6405,7 +6660,7 @@ if (multiBoolSubBtn) {
     const entries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(isSolidBooleanCandidate);
     if (entries.length === 2) {
       multiSelectedIds.clear();
-      applyBooleanOp(entries[0], entries[1], 'subtract', true);
+      applyBooleanOp(entries[0], entries[1], 'subtract');
     }
   });
 }
@@ -6714,6 +6969,7 @@ function snapshotEntry(e) {
       splineParams: e.splineParams ? { ...e.splineParams } : null,
       primParams: e.primParams ? { ...e.primParams } : null,
       corners: e.corners ? { axis: e.corners.axis, r: e.corners.r.slice() } : null,
+      boolOp: e.boolOp || null,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
       symOffset: e.symOffset != null ? e.symOffset : null,
@@ -6909,6 +7165,7 @@ function buildEntryFromSnapshot(s) {
     splinePreset: s.splinePreset || null,
     splineParams: s.splineParams ? { ...s.splineParams } : undefined,
     primParams: s.primParams ? { ...s.primParams } : undefined,
+    boolOp: s.boolOp || null,
     symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
     symAxis: s.symAxis, symOffset: s.symOffset,
     isMirrorOf: s.isMirrorOf != null ? s.isMirrorOf : null,
@@ -6993,6 +7250,8 @@ function rebuildSceneFrom(snap) {
   });
   objIdCounter = maxId + 1;
   loadRigs(sceneObjects.values());
+  sceneObjects.forEach(e => { if (e.boolOp) e._boolSig = boolSignature(e, boolOperands(e).filter(p => p.visible)); });
+  updateBooleanView();
   sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
 }
@@ -7208,6 +7467,7 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
 function pushHistory() {
   stopRigPlay();
   dropStaleRigs();
+  updateBooleans(true);
   refreshGenerators(); // si cambio la pieza original, sus copias y espejos cambian con ella
   const nextSnap = snapshotScene();
   if (historyIndex >= 0 && history[historyIndex]) {
@@ -7549,7 +7809,7 @@ function exportToOBJ() {
   let uvOffset = 1;
 
   sceneObjects.forEach((entry, id) => {
-    if (!entry.visible || isAncestorHidden(entry) || entry.kind === 'null' || isLightKind(entry.kind) || !entry.mesh) return;
+    if (!entry.visible || isAncestorHidden(entry) || entry.kind === 'null' || isLightKind(entry.kind) || !entry.mesh || isBoolOperand(entry)) return;
 
     const mesh = entry.mesh;
     const name = entry.name || (KIND_LABEL[entry.kind] + '_' + id);
@@ -7630,7 +7890,7 @@ function formatByteSize(bytes) {
 }
 
 function exportToFBX() {
-  const { bytes, exportedCount } = exportSceneToFBXBinary(sceneObjects, {
+  const { bytes, exportedCount } = exportSceneToFBXBinary(new Map([...sceneObjects].filter(([, e]) => !isBoolOperand(e))), {
     getLabel: (e) => getOutlinerDisplayName(e),
     isLightKind
   });
@@ -7655,7 +7915,7 @@ if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`) {
   stopRigPlay();
   rigExportCache.clear();
-  const { bytes, exportedCount } = exportSceneToGLBBinary(objects, {
+  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...objects].filter(([, e]) => !isBoolOperand(e))), {
     getLabel: (e) => getOutlinerDisplayName(e),
     isLightKind,
     getSkin: rigSkinForExport
@@ -7795,6 +8055,9 @@ function pickAt(clientX, clientY, rect, cam, coarse) {
     const hit = raycaster.intersectObjects(meshes, false).find(h => h.object.userData.ownerId != null);
     return hit ? hit.object.userData.ownerId : null;
   };
+  // Las siluetas de un Booleano se dibujan encima: tambien se tocan primero.
+  const ghostId = boolGhosts.children.length ? cast(clientX, clientY, boolGhosts.children) : null;
+  if (ghostId != null) return ghostId;
   // Lo que esta "para ver adentro" se atraviesa: primero se elige lo opaco.
   const opaque = all.filter(o => o.kind !== 'null' && xrayOf(o) >= 1).map(o => o.pickMesh);
   let id = cast(clientX, clientY, opaque);
@@ -7827,7 +8090,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
-      const target = pickLevel(ownerId, isDouble);
+      const target = boolGhostMap.has(ownerId) ? ownerId : pickLevel(ownerId, isDouble); // silueta: esa pieza
       if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
       else { multiSelectedIds.clear(); selectObject(target); }
     }
@@ -9864,6 +10127,7 @@ function subdivideMeshUniform(entry) {
 }
 
 function applySculptStroke(entry, localPoint, brush, size, strength) {
+  if (entry.boolOp || isBoolOperand(entry)) return;
   const centers = [{ pt: localPoint, signX: 1 }];
   if (symmetryXInput && symmetryXInput.checked) {
     centers.push({ pt: new THREE.Vector3(-localPoint.x, localPoint.y, localPoint.z), signX: -1 });
@@ -11337,6 +11601,7 @@ function refreshEditOverlays() {
 }
 
 function enterEditMode(entry) {
+  if (boolBlocksEdit(entry)) return false;
   if (!entry || !isSolidBooleanCandidate(entry)) {
     showToast('Elegí una figura sólida (Cubo, Esfera, Cilindro...) para entrar en Edición.', 'info');
     return false;
@@ -11485,6 +11750,7 @@ function setMode(mode) {
   if (prevMode === 'rig' && mode !== 'rig') {
     exitRigMode();
   }
+  if (mode === 'sculpt' && selectedId != null && boolBlocksEdit(sceneObjects.get(selectedId))) return;
   // Editar y esculpir trabajan sobre la malla sin doblar.
   if (mode === 'edit' || mode === 'sculpt') hideAllRigs();
   else showAllRigs();
@@ -12100,6 +12366,8 @@ function animate() {
     entry.mesh.scale.copy(target.mesh.scale);
   });
 
+  updateBooleans(false);
+  updateBooleanView();
   applyXray();
   if (fourViewMode) {
     renderFourView();
@@ -12360,7 +12628,7 @@ function updateWHDBadge() {
     return;
   }
   entry.mesh.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(entry.mesh);
+  const box = entryWorldBox(entry);
   const sz  = box.getSize(new THREE.Vector3());
   const topPos = box.getCenter(new THREE.Vector3());
   topPos.y = box.max.y + 10;
@@ -12599,7 +12867,7 @@ if (floorGapInput) {
 function buildPartsList() {
   const rows = [];
   sceneObjects.forEach(entry => {
-    if (!entry.visible || isAncestorHidden(entry)) return;
+    if (!entry.visible || isAncestorHidden(entry) || isBoolOperand(entry)) return;
     if (entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
     if (!entry.mesh.geometry) return;
     // Se mide en los ejes de la propia tabla: con la caja del mundo, una
@@ -12610,8 +12878,8 @@ function buildPartsList() {
     const sz = entry.mesh.geometry.boundingBox.getSize(new THREE.Vector3()).multiply(ws);
     // Una copia se llama como su original, para que salgan juntas en la lista
     const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
-    const named = (isGenerator(parent) && sceneObjects.get(generatorSourceId(parent))) || entry;
-    rows.push({ name: named.name || KIND_LABEL[entry.kind] || entry.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
+    const named = (isGenerator(parent) && sceneObjects.get(generatorSourceId(parent))) || (entry.boolOp && boolOperands(entry)[0]) || entry;
+    rows.push({ name: named.name || KIND_LABEL[named.kind] || named.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
   });
   return rows;
 }

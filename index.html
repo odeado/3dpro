@@ -1787,7 +1787,7 @@
 
                 <div id="boolPropsSection" style="display:none; border-top:1px dashed #3e3e3e; padding-top:8px; margin-top:2px;">
                   <div class="prop-row">
-                    <label style="color:#f5a623;">Operación Booleana (CSG con objeto B)</label>
+                    <label style="color:#f5a623;">Booleano (cortar o unir piezas)</label>
                     <select id="boolTargetSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
                       <option value="">Elegir segundo objeto...</option>
                     </select>
@@ -1797,7 +1797,13 @@
                     <button id="boolSubBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px; background:#3d2424; border-color:#6d3535; color:#ff9d9d;" title="Restar B de A (agujerear)">Restar</button>
                     <button id="boolIntBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px;" title="Conservar solo intersección">Intersec.</button>
                   </div>
-                  <label class="context-slider" style="margin-top:6px;"><input id="boolHideCutterCheck" type="checkbox" checked> Ocultar objeto B al aplicar</label>
+                  <div id="boolLiveRow" style="display:none; margin-top:6px;">
+                    <div style="font-size:11px; color:#9e9e9e; line-height:1.35; margin-bottom:5px;">Tocá la silueta roja (o la pieza en la lista) para moverla o cambiar su medida.</div>
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px;">
+                      <button id="boolReleaseBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px;" title="Quitar el Booleano y recuperar las piezas">Soltar piezas</button>
+                      <button id="boolFlattenBtn" class="context-btn" style="justify-content:center; font-size:10.5px; padding:4px 2px;" title="Dejar la forma fija, sin las piezas de adentro">Convertir en pieza</button>
+                    </div>
+                  </div>
                 </div>
 
                 <div id="loftPropsRow" style="display:none; border-top:1px dashed #3e3e3e; padding-top:8px; margin-top:2px;">
