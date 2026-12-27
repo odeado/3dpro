@@ -43,7 +43,8 @@ export function planAssembly(pieces, secondsPerPiece) {
   items.forEach((it) => {
     const asm = it.node.entry.asm || {};
     const biggest = Math.max(it.size.x, it.size.y, it.size.z);
-    it.screw = asm.screw != null ? asm.screw : SCREW_NAME.test(it.name) || biggest < diag * 0.05;
+    const hw = it.entry.kind === 'hardware' ? it.entry.primParams : null; // ya sabe para donde sale: su eje Y
+    it.screw = asm.screw != null ? asm.screw : !!hw || SCREW_NAME.test(it.name) || biggest < diag * 0.05;
     it.fixed = it.node.fixed;
     const away = it.center.clone().sub(middle);
     const dir = new THREE.Vector3();
@@ -55,7 +56,7 @@ export function planAssembly(pieces, secondsPerPiece) {
       const i = it.round ? 1 : [Math.abs(local.x), Math.abs(local.y), Math.abs(local.z)]
         .reduce((best, v, k, a) => (v > a[best] ? k : best), 0);
       dir.setComponent(i, 1).applyQuaternion(mesh.getWorldQuaternion(new THREE.Quaternion())).normalize();
-      if (dir.dot(away) < -1e-6 || (Math.abs(dir.dot(away)) <= 1e-6 && dir.y < 0)) dir.negate();
+      if (!hw && (dir.dot(away) < -1e-6 || (Math.abs(dir.dot(away)) <= 1e-6 && dir.y < 0))) dir.negate();
     } else {
       // Una tabla entra de frente a su cara; otra figura, desde donde queda
       const s = it.size.toArray();
@@ -82,11 +83,12 @@ export function planAssembly(pieces, secondsPerPiece) {
     node.all = own.concat(...node.children.map((c) => c.all));
     node.screw = own.length > 0 && own.every((p) => p.screw);
     node.onlyScrews = node.all.every((p) => p.screw);
+    node.cap = node.all.every((p) => p.entry.kind === 'hardware' && p.entry.primParams.type === 'tapon'); // tapan al final
     node.minY = Math.min(...node.all.map((p) => p.box.min.y));
     node.volume = node.all.reduce((v, p) => v + p.size.x * p.size.y * p.size.z, 0);
     const num = (n) => (n.entry.asm && n.entry.asm.n != null ? n.entry.asm.n : Infinity);
     node.children.sort((a, b) => (num(a) === num(b) ? 0 : num(a) - num(b)) ||
-      a.onlyScrews - b.onlyScrews || a.minY - b.minY || b.volume - a.volume || a.id - b.id);
+      a.cap - b.cap || a.onlyScrews - b.onlyScrews || a.minY - b.minY || b.volume - a.volume || a.id - b.id);
   };
   sortKids(root);
 

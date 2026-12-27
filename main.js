@@ -22,6 +22,8 @@ import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import { createAssembly } from './vendor/Assembly.js';
+import { createHardware, buildHardwareGeometry } from './vendor/Hardware.js';
+import { createThread, buildThreadGeometry, THREADABLE } from './vendor/Thread.js';
 import {
   buildFaceGroups,
   extrudeSelectedFaces,
@@ -379,6 +381,8 @@ const KIND_LABEL = {
   cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide',
   capsule: '💊 Cápsula', pipe: '⭕ Tubo Hueco', pyramid: '📐 Pirámide',
   model: '📦 Pieza importada',
+  hardware: '🔩 Herraje',
+  thread: '🌀 Rosca',
   disc: '💿 Disco', platonic: '💎 Platónico', null: '🗂️ Grupo (Nulo)',
   hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo',
   extrude: '📐 Extrusión', text: '🔤 Texto 3D',
@@ -644,6 +648,16 @@ function geometryFromSerialized(data) {
 }
 
 const PRIM_SPECS = {
+  thread: { // pieza redonda enroscada (vendor/Thread.js)
+    defaults: { pitch: 5, depth: 3, length: 0, from: 'abajo', tip: 'chaflan', shape: 'filo', hand: 'derecha', side: 'fuera' },
+    build: (p) => buildThreadGeometry(p),
+    fields: []
+  },
+  hardware: { // pernos, tornillos y tapones (vendor/Hardware.js)
+    defaults: { type: 'tornillo', d: 4, len: 30, depth: 0 },
+    build: (p) => buildHardwareGeometry(p),
+    fields: []
+  },
   cube: {
     defaults: { segX: 12, segY: 12, segZ: 12 },
     build: (p) => new THREE.BoxGeometry(66, 66, 66, p.segX, p.segY, p.segZ),
@@ -981,6 +995,9 @@ function addBoardPreset(boardKey) {
 }
 
 function addPrimitive(kind) {
+  if (kind === 'herraje-rosca') { ensureObjectModeForInsert(); hardware.hide(); thread.show(); return; }
+  if (kind && kind.startsWith('herraje-')) { thread.hide(); }
+  if (kind && kind.startsWith('herraje-')) { ensureObjectModeForInsert(); hardware.open(kind.slice(8)); return; }
   if (kind === 'mono-guide') { showMonoGuide(0); return; }
   if (kind === 'mono' || kind === 'mono-cube') { ensureObjectModeForInsert(); addMono(kind); return; }
   if (kind && kind.startsWith('board-')) { addBoardPreset(kind); return; }
@@ -2433,6 +2450,7 @@ function rebuildPrimitiveGeometry(entry) {
 }
 
 function renderPrimParamsSection(entry) {
+  queueMicrotask(() => thread.refresh());
   if (!primParamsSection || !primParamsBody) return;
   const spec = PRIM_SPECS[entry.kind];
   const splineSpec = entry.kind === 'spline' && entry.splinePreset ? SPLINE_PRESETS[entry.splinePreset] : null;
@@ -3153,6 +3171,8 @@ function selectObject(id) {
     // mismo patron que Simetria/Clonador (parametros del generador
     // siempre editables despues en Atributos, no solo al crearlo).
     if (latheApplyBtn) latheApplyBtn.style.display = (entry.kind === 'spline') ? 'flex' : 'none';
+    const threadBtn = document.getElementById('threadBtn');
+    if (threadBtn) threadBtn.style.display = THREADABLE.includes(entry.kind) ? 'flex' : 'none';
     const latheSegmentsRow = document.getElementById('latheSegmentsRow');
     if (latheSegmentsRow) {
       latheSegmentsRow.style.display = (entry.kind === 'lathe') ? 'block' : 'none';
@@ -6381,7 +6401,7 @@ const OUTLINER_CLEAN_NAMES = {
   pyramid: 'Pirámide', disc: 'Disco', platonic: 'Platónico',
   null: 'Grupo', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
   tube: 'Tubo', extrude: 'Extrusión', text: 'Texto 3D',
-  boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft',
+  boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft', thread: 'Rosca', hardware: 'Herraje',
   'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', decal: 'Calcomanía'
 };
 
@@ -7651,7 +7671,7 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
     if (e.corners) {
       e.corners = mirrorCorners(e.corners, ax);
       applyCorners(e);
-    } else if (e.kind !== 'hair' && e.mesh.geometry && e.mesh.geometry.attributes.position) {
+    } else if (e.kind !== 'hair' && !(e.kind === 'hardware' && ax !== 1) && e.mesh.geometry && e.mesh.geometry.attributes.position) {
       const geo = e.mesh.geometry;
       const posAttr = geo.attributes.position;
       for (let i = 0; i < posAttr.count; i++) posAttr.setComponent(i, ax, -posAttr.getComponent(i, ax));
@@ -8495,6 +8515,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
   }
   const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
   if (assembly.pick(ownerId)) return; // con Armado abierto, tocar muestra quien es
+  if (toolMode !== 'sculpt' && hardware.tap(clientX, clientY, rect, cam)) return;
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
@@ -13370,7 +13391,7 @@ const assembly = createAssembly({
     .filter(e => e.visible && e.mesh.isMesh && e.kind !== 'null' && e.kind !== 'spline' && !isLightKind(e.kind) &&
       e.mesh.geometry.attributes.position && !isAncestorHidden(e) && !isBoolOperand(e))
     .map(e => ({
-      id: e.id, entry: e, name: getOutlinerDisplayName(e), round: ['cylinder', 'cone', 'pipe', 'capsule'].includes(e.kind),
+      id: e.id, entry: e, name: getOutlinerDisplayName(e), round: ['cylinder', 'cone', 'pipe', 'capsule', 'hardware', 'thread'].includes(e.kind),
       path: assemblyPath(originalOf(e.id))
     })),
   scene,
@@ -13378,6 +13399,91 @@ const assembly = createAssembly({
   save: () => pushHistory(),
   exportGLB: (motions) => exportToGLB(sceneObjects, `armado-${Date.now()}`, motions),
   showToast
+});
+
+// ROSCA (vendor/Thread.js): la pieza pasa a 'thread' y recuerda como era
+const threadSplineKeys = ['splinePoints', 'splineHandles', 'splineSharp', 'closed', 'latheSegments', 'latheCaps', 'splinePreset', 'splineParams'];
+const thread = createThread({
+  wrap, showToast,
+  selected: () => Array.from(selectionIds()).map(id => sceneObjects.get(id)).filter(e => e && generatorOfCopy(e.id) == null),
+  worldScale: (entry) => { entry.mesh.updateWorldMatrix(true, false); return entry.mesh.getWorldScale(new THREE.Vector3()); },
+  rebuild: (entry) => { entry.sculpted = false; rebuildPrimitiveGeometry(entry); refreshGenerators(); },
+  convert: (entry, params) => {
+    const orig = { kind: entry.kind, sculpted: !!entry.sculpted, primParams: entry.primParams ? { ...entry.primParams } : null,
+      corners: entry.corners || null };
+    if (entry.kind === 'lathe' || entry.sculpted || entry.corners) orig.geo = serializeGeometry(entry.mesh.geometry);
+    if (entry.splinePoints) {
+      threadSplineKeys.forEach(k => { orig[k] = entry[k]; });
+      orig.splinePoints = entry.splinePoints.map(p => [p.x, p.y, p.z]);
+      orig.splineHandles = hasHandles(entry) ? SplinePath.packHandles(entry.splineHandles) : null;
+    }
+    entry.kind = 'thread';
+    entry.corners = null;
+    entry.sculpted = false;
+    entry.primParams = { ...params, orig };
+    rebuildPrimitiveGeometry(entry);
+    getFrontMaterial(entry).side = THREE.FrontSide;
+    refreshGenerators();
+  },
+  revert: (entry) => {
+    const orig = entry.primParams.orig;
+    if (!orig) return;
+    entry.kind = orig.kind;
+    entry.sculpted = orig.sculpted;
+    entry.corners = orig.corners;
+    entry.primParams = orig.primParams ? { ...orig.primParams } : undefined;
+    if (orig.splinePoints) {
+      threadSplineKeys.forEach(k => { entry[k] = orig[k]; });
+      entry.splinePoints = orig.splinePoints.map(a => new THREE.Vector3(a[0], a[1], a[2]));
+      entry.splineHandles = orig.splineHandles ? SplinePath.unpackHandles(orig.splineHandles) : undefined;
+    }
+    entry.mesh.geometry.dispose();
+    entry.mesh.geometry = orig.geo ? geometryFromSerialized(orig.geo) : geometryFor(orig.kind, entry.primParams);
+    refreshDependentCloners(entry.id);
+    refreshGenerators();
+  },
+  finish: () => { renderLayerList(); if (selectedId != null) selectObject(selectedId); pushHistory(); }
+});
+document.getElementById('threadBtn')?.addEventListener('click', () => { hardware.hide(); thread.show(); });
+
+const hardware = createHardware({
+  wrap, sceneObjects, showToast,
+  isAncestorHidden, isBoolOperand, boolOperands, isGenerator, generatorOfCopy, refreshGenerators,
+  sourceGeometry: boolSourceGeometry,
+  subtreeIds: getSubtreeIds,
+  selectionIds,
+  deselect: () => selectMany([]),
+  save: () => { renderLayerList(); if (selectedId != null) selectObject(selectedId); pushHistory(); },
+  finish: () => { selectMany([]); renderLayerList(); pushHistory(); },
+  addGroup: (name, parentId) => {
+    const built = buildObject('null');
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    const entry = { id, kind: 'null', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId, sculpted: false, name, collapsed: true };
+    parentNodeOf(parentId).add(built.node);
+    sceneObjects.set(id, entry);
+    return entry;
+  },
+  addPiece: (group, piece) => {
+    const built = buildObject('hardware', piece.color, { primParams: piece.hw, roughness: piece.roughness, metalness: piece.metalness });
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    const node = parentNodeOf(group.id);
+    node.updateWorldMatrix(true, false);
+    new THREE.Matrix4().compose(piece.position, piece.quaternion, new THREE.Vector3(1, 1, 1))
+      .premultiply(node.matrixWorld.clone().invert())
+      .decompose(built.node.position, built.node.quaternion, built.node.scale);
+    node.add(built.node);
+    sceneObjects.set(id, { id, kind: 'hardware', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: group.id,
+      sculpted: false, name: piece.name, collapsed: false, primParams: { ...piece.hw } });
+  },
+  restyle: (entry, look) => {
+    rebuildPrimitiveGeometry(entry);
+    const mat = getFrontMaterial(entry);
+    if (look.color != null) mat.color.setHex(look.color);
+    mat.roughness = look.roughness;
+    mat.metalness = look.metalness;
+  }
 });
 animate();
 
@@ -13888,6 +13994,7 @@ function buildPartsList() {
     if (!entry.visible || isAncestorHidden(entry) || isBoolOperand(entry)) return;
     if (entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
     if (entry.kind === 'model') return; // un mono o un camion importado no son tablas
+    if (entry.kind === 'hardware') return; // pernos, tornillos y tapones no se cortan
     if (!entry.mesh.geometry) return;
     // Se mide en los ejes de la propia tabla: con la caja del mundo, una
     // repisa girada salia mas grande de lo que es.

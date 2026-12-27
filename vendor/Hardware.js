@@ -1,0 +1,448 @@
+import * as THREE from './three.module.js';
+
+// HERRAJES: pernos soberbios, tornillos para madera y tapones en medidas
+// reales (mm). Cada uno es una figura 'hardware' que guarda solo sus medidas
+// en primParams = { type, d, len, depth }; la forma se arma al abrir.
+// El origen es donde se apoya en la madera y +Y apunta hacia afuera.
+
+const IN = 25.4;
+const PERNOS = [ // d nominal, entre caras, alto de cabeza, nucleo, hilos por pulgada
+  { d: 1 / 4, label: '1/4"', s: 7 / 16, k: 11 / 64, root: 0.173, tpi: 10 },
+  { d: 5 / 16, label: '5/16"', s: 1 / 2, k: 7 / 32, root: 0.227, tpi: 9 },
+  { d: 3 / 8, label: '3/8"', s: 9 / 16, k: 1 / 4, root: 0.265, tpi: 7 },
+  { d: 1 / 2, label: '1/2"', s: 3 / 4, k: 11 / 32, root: 0.371, tpi: 6 }
+];
+const LARGOS_PERNO = [[1, '1"'], [1.5, '1 1/2"'], [2, '2"'], [2.5, '2 1/2"'], [3, '3"'], [4, '4"'], [5, '5"']];
+const TORNILLOS = [3, 3.5, 4, 4.5, 5, 6];
+const LARGOS_TORNILLO = [12, 16, 20, 25, 30, 35, 40, 50, 60, 70, 80];
+const TAPONES = [6, 8, 10, 12, 15, 18, 20, 25, 35];
+const COLORES = [['auto', 'Como la pieza'], ['#f2f2f0', 'Blanco'], ['#1b1b1d', 'Negro'], ['#8e9399', 'Gris'], ['#6b4226', 'Café'], ['#d9b382', 'Haya']];
+
+const TYPES = {
+  perno: { label: 'Perno soberbio', group: 'Pernos', color: 0xb9bec6, metalness: 0.85, roughness: 0.38 },
+  tornillo: { label: 'Tornillo para madera', group: 'Tornillos', color: 0xc9ac62, metalness: 0.85, roughness: 0.35 },
+  tapon: { label: 'Tapón', group: 'Tapones', color: 0xf2f2f0, metalness: 0, roughness: 0.55 }
+};
+
+const num = (v) => String(v).replace('.', ',');
+const pernoSpec = (d) => PERNOS.find((p) => Math.abs(p.d * IN - d) < 0.05) || PERNOS[0];
+
+export function hardwareName(hw) {
+  if (hw.type === 'perno') {
+    const l = LARGOS_PERNO.find(([v]) => Math.abs(v * IN - hw.len) < 0.05);
+    return `Perno soberbio ${pernoSpec(hw.d).label} × ${l ? l[1] : num(Math.round(hw.len)) + ' mm'}`;
+  }
+  if (hw.type === 'tornillo') return `Tornillo ${num(hw.d)} × ${hw.len} mm`;
+  return `Tapón ${num(Math.round(hw.d * 10) / 10)} mm`;
+}
+
+// --- Formas ---
+function merge(parts) {
+  const flat = parts.map((g) => (g.index ? g.toNonIndexed() : g));
+  const out = new THREE.BufferGeometry();
+  for (const [name, size] of [['position', 3], ['normal', 3], ['uv', 2]]) {
+    const total = flat.reduce((n, g) => n + g.attributes[name].array.length, 0);
+    const arr = new Float32Array(total);
+    let at = 0;
+    flat.forEach((g) => { arr.set(g.attributes[name].array, at); at += g.attributes[name].array.length; });
+    out.setAttribute(name, new THREE.BufferAttribute(arr, size));
+  }
+  flat.forEach((g) => g.dispose());
+  parts.forEach((g) => g.dispose());
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
+}
+
+const faceted = (g) => { const f = g.index ? g.toNonIndexed() : g.clone(); g.dispose(); f.computeVertexNormals(); return f; };
+const lathe = (pts, segs = 28) => faceted(new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), segs));
+
+// Rosca: un cilindro cuyo radio sube y baja en helice, terminado en punta
+function thread(outer, root, top, bottom, pitch) {
+  const SEG = 18, rings = Math.max(8, Math.ceil(((top - bottom) / pitch) * 6));
+  const tip = Math.min((top - bottom) * 0.6, outer * 2.4);
+  const pos = [], uv = [], index = [];
+  for (let i = 0; i <= rings; i++) {
+    const y = bottom + ((top - bottom) * i) / rings;
+    const taper = Math.min(1, 0.04 + (y - bottom) / tip);
+    for (let j = 0; j <= SEG; j++) {
+      const a = (j / SEG) * Math.PI * 2;
+      const phase = ((y / pitch + (j % SEG) / SEG) % 1 + 1) % 1;
+      const r = (root + (outer - root) * (1 - Math.abs(phase * 2 - 1))) * taper;
+      pos.push(r * Math.cos(a), y, r * Math.sin(a));
+      uv.push(j / SEG, i / rings);
+    }
+  }
+  for (let i = 0; i < rings; i++) {
+    for (let j = 0; j < SEG; j++) {
+      const a = i * (SEG + 1) + j, b = a + SEG + 1;
+      index.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  return g;
+}
+
+function pernoGeometry({ d, len }) {
+  const p = pernoSpec(d);
+  const r = (p.d * IN) / 2, k = p.k * IN, R = (p.s * IN) / Math.sqrt(3), washer = 1.4;
+  const smoothLen = len * 0.35;
+  const head = new THREE.CylinderGeometry(R * 0.96, R, k, 6).translate(0, washer + k / 2, 0);
+  const disc = lathe([[0, 0], [R * 1.25, 0], [R * 1.25, washer], [0, washer]]);
+  const neck = new THREE.CylinderGeometry(r, r, smoothLen, 20, 1, true).translate(0, -smoothLen / 2, 0);
+  return merge([faceted(head), disc, neck, thread(r, (p.root * IN) / 2, -smoothLen, -len, IN / p.tpi)]);
+}
+
+function tornilloGeometry({ d, len }) {
+  const r = d / 2, R = d, head = R - r, top = 0.2, slot = Math.min(head * 0.75, d * 0.45);
+  // Cabeza plana avellanada con su cruz
+  const face = new THREE.Shape().absarc(0, 0, R, 0, Math.PI * 2, false);
+  const a = R * 0.58, b = R * 0.14;
+  const cross = [[-b, a], [b, a], [b, b], [a, b], [a, -b], [b, -b], [b, -a], [-b, -a], [-b, -b], [-a, -b], [-a, b], [-b, b]];
+  face.holes.push(new THREE.Path(cross.map(([x, y]) => new THREE.Vector2(x, y))));
+  const cap = new THREE.ExtrudeGeometry(face, { depth: slot, bevelEnabled: false, curveSegments: 14 })
+    .rotateX(-Math.PI / 2).translate(0, top - slot, 0);
+  const cone = lathe([[r * 0.8, -head], [R, top - slot], [0, top - slot]]);
+  const smoothLen = Math.max(head + 0.5, len * 0.3);
+  const neck = new THREE.CylinderGeometry(r * 0.82, r * 0.82, smoothLen - head, 16, 1, true)
+    .translate(0, -(head + smoothLen) / 2, 0);
+  return merge([cap, cone, neck, thread(r, r * 0.68, -smoothLen, -len, d * 0.5)]);
+}
+
+function taponGeometry({ d, len }) {
+  const r = d / 2 - 0.15, R = d / 2 + Math.max(1, d * 0.12), h = Math.max(1.2, Math.min(2.5, d * 0.12));
+  return lathe([[0, -len], [r * 0.82, -len], [r, -len + 1.2], [r, 0], [R, 0], [R, h * 0.45], [R * 0.82, h * 0.85], [R * 0.45, h], [0, h]], 32);
+}
+
+export function buildHardwareGeometry(hw) {
+  if (hw.type === 'perno') return pernoGeometry(hw);
+  if (hw.type === 'tapon') return taponGeometry(hw);
+  return tornilloGeometry(hw);
+}
+
+// --- Colocacion y panel ---
+const HOLE_KINDS = ['cylinder', 'cone', 'capsule'];
+const UP = new THREE.Vector3(0, 1, 0);
+
+export function createHardware(ctx) {
+  const { wrap, sceneObjects, showToast } = ctx;
+  const ray = new THREE.Raycaster(); // el del toque
+  const probe = new THREE.Raycaster(); // el que recorre los agujeros
+  probe.layers.enableAll(); // las piezas de adentro de un Booleano estan en otra capa
+  const choice = { type: 'tornillo', perno: { d: 0.25 * IN, len: 2 * IN }, tornillo: { d: 4, len: 30 }, tapon: { d: 0 }, color: 'auto' };
+  let panel = null, touching = false;
+
+  const all = () => Array.from(sceneObjects.values());
+  const solid = (e) => e.visible && e.mesh.isMesh && e.mesh.geometry.attributes.position &&
+    !['null', 'spline', 'hair', 'decal', 'light-point', 'light-spot'].includes(e.kind) && !ctx.isAncestorHidden(e);
+
+  // Grupo donde queda el herraje: el primero hacia arriba que sea un Nulo
+  // normal (no un Clonador/Simetria ni una copia, que se rehacen solos)
+  function homeOf(entry) {
+    let p = entry ? sceneObjects.get(entry.parentId) : null;
+    while (p && (p.kind !== 'null' || ctx.isGenerator(p) || ctx.generatorOfCopy(p.id) != null)) p = sceneObjects.get(p.parentId);
+    return p ? p.id : null;
+  }
+
+  // Donde el eje de un cilindro sale de la madera
+  function openingsOf(cutter, hosts) {
+    cutter.mesh.updateWorldMatrix(true, false);
+    const geo = cutter.mesh.geometry;
+    geo.computeBoundingBox();
+    const size = geo.boundingBox.getSize(new THREE.Vector3());
+    const scale = cutter.mesh.getWorldScale(new THREE.Vector3());
+    const length = size.y * Math.abs(scale.y);
+    const radius = (size.x * Math.abs(scale.x) + size.z * Math.abs(scale.z)) / 4;
+    const center = geo.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(cutter.mesh.matrixWorld);
+    const axis = UP.clone().applyQuaternion(cutter.mesh.getWorldQuaternion(new THREE.Quaternion())).normalize();
+    const meshes = hosts.map((h) => {
+      h.mesh.updateWorldMatrix(true, false);
+      const m = new THREE.Mesh(ctx.sourceGeometry(h), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+      m.matrixAutoUpdate = false;
+      m.matrixWorld.copy(h.mesh.matrixWorld);
+      m.userData.host = h;
+      return m;
+    });
+    probe.set(center.clone().addScaledVector(axis, -(length / 2 + 0.6)), axis);
+    probe.far = length + 1.2;
+    const hits = [];
+    meshes.forEach((m) => {
+      probe.intersectObject(m, false).forEach((h) => {
+        const n = h.face.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(m.matrixWorld));
+        const sign = n.dot(axis) >= 0 ? 1 : -1;
+        if (!hits.some((o) => o.host === m.userData.host && Math.abs(o.t - h.distance) < 0.3)) {
+          hits.push({ t: h.distance, point: h.point, sign, host: m.userData.host });
+        }
+      });
+      m.material.dispose();
+    });
+    // Donde dos tablas se tocan no hay boca: ahi el agujero sigue de largo
+    const open = hits.filter((a) => !hits.some((b) => b !== a && b.sign !== a.sign && Math.abs(b.t - a.t) < 0.6));
+    open.sort((a, b) => a.t - b.t);
+    const depth = open.length > 1 ? open[open.length - 1].t - open[0].t : 0;
+    return {
+      center, axis, length, radius,
+      mouths: open.map((h) => ({ p: h.point, n: axis.clone().multiplyScalar(h.sign), r: radius, depth, host: h.host }))
+    };
+  }
+
+  function woodEntries() {
+    return all().filter((e) => solid(e) && e.kind !== 'hardware' && !HOLE_KINDS.includes(e.kind) && !ctx.isBoolOperand(e));
+  }
+
+  // Cilindros que marcan agujeros: los de lo elegido; si no hay, los que
+  // estan cortando un Booleano
+  function holeCutters() {
+    const picked = new Set();
+    ctx.selectionIds().forEach((id) => ctx.subtreeIds(id).forEach((i) => picked.add(i)));
+    let cutters = all().filter((e) => picked.has(e.id) && HOLE_KINDS.includes(e.kind) && e.visible);
+    const fromSelection = cutters.length > 0;
+    if (!fromSelection) {
+      cutters = all().filter((e) => {
+        if (!HOLE_KINDS.includes(e.kind) || !e.visible || !ctx.isBoolOperand(e)) return false;
+        const bool = sceneObjects.get(e.parentId);
+        return bool.boolOp === 'subtract' && !ctx.isAncestorHidden(bool) && ctx.boolOperands(bool)[0] !== e;
+      });
+    }
+    return { cutters, fromSelection };
+  }
+
+  function mouthsFor(cutter) {
+    const operand = ctx.isBoolOperand(cutter);
+    const bool = operand ? sceneObjects.get(cutter.parentId) : null;
+    const hosts = operand ? [ctx.boolOperands(bool)[0]] : woodEntries();
+    const info = openingsOf(cutter, hosts);
+    info.home = homeOf(operand ? bool : (info.mouths[0] ? info.mouths[0].host : cutter));
+    info.hostColor = operand ? bool : null;
+    return info;
+  }
+
+  function sceneCenter() {
+    const box = new THREE.Box3();
+    woodEntries().forEach((e) => box.expandByObject(e.mesh));
+    return box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+  }
+
+  const occupied = (type, p) => all().some((e) => e.kind === 'hardware' && e.primParams &&
+    (e.primParams.type === 'tapon') === (type === 'tapon') &&
+    e.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(p) < 1.5);
+
+  function groupFor(name, parentId) {
+    const found = all().find((e) => e.kind === 'null' && !ctx.isGenerator(e) && ctx.generatorOfCopy(e.id) == null &&
+      (e.parentId != null ? e.parentId : null) === parentId && (e.name || '').toLowerCase() === name.toLowerCase());
+    return found || ctx.addGroup(name, parentId);
+  }
+
+  function colorFor(host) {
+    if (choice.color !== 'auto') return new THREE.Color(choice.color).getHex();
+    const m = host && host.mesh.material;
+    const mat = Array.isArray(m) ? m[0] : m;
+    return mat && mat.color ? mat.color.getHex() : TYPES.tapon.color;
+  }
+
+  function paramsFor(type, mouth) {
+    if (type !== 'tapon') return { type, d: choice[type].d, len: choice[type].len, depth: mouth.depth || 0 };
+    const d = choice.tapon.d || (mouth.r ? Math.round(mouth.r * 20) / 10 : 10);
+    return { type, d, len: Math.max(5, Math.min(10, d * 0.8)), depth: mouth.depth || 0 };
+  }
+
+  function place(mouth, home, colorHost) {
+    const type = choice.type;
+    if (occupied(type, mouth.p)) return false;
+    const hw = paramsFor(type, mouth);
+    const look = TYPES[type];
+    const color = type === 'tapon' ? colorFor(colorHost || mouth.host) : look.color;
+    const group = groupFor(look.group, home);
+    ctx.addPiece(group, {
+      hw, name: hardwareName(hw), color, roughness: look.roughness, metalness: look.metalness,
+      position: mouth.p, quaternion: new THREE.Quaternion().setFromUnitVectors(UP, mouth.n)
+    });
+    ctx.refreshGenerators(); // con Simetria, el otro lado aparece solo
+    return true;
+  }
+
+  function fillHoles() {
+    const { cutters, fromSelection } = holeCutters();
+    if (!cutters.length) {
+      showToast('No encontré agujeros. Elige los cilindros que los marcan, o usa "Tocar donde poner".', 'info');
+      return;
+    }
+    const middle = sceneCenter();
+    // Se miden todos antes de poner nada; primero los originales
+    const holes = cutters.slice()
+      .sort((a, b) => (ctx.generatorOfCopy(a.id) != null) - (ctx.generatorOfCopy(b.id) != null))
+      .map(mouthsFor);
+    let done = 0, taken = 0;
+    holes.forEach((hole) => {
+      let mouths = hole.mouths;
+      // Con una sola tabla los dos lados empatan: gana el de arriba
+      const out = (m) => m.p.clone().sub(middle).dot(m.n) + m.n.y * 0.5;
+      if (!mouths.length && fromSelection) {
+        const n = hole.axis.clone();
+        if (hole.center.clone().sub(middle).dot(n) < 0) n.negate();
+        mouths = [{ p: hole.center.clone().addScaledVector(n, hole.length / 2), n, r: hole.radius, depth: 0, host: null }];
+      }
+      if (choice.type !== 'tapon' && mouths.length > 1) mouths = [mouths.slice().sort((a, b) => out(b) - out(a))[0]];
+      mouths.forEach((m) => { if (place(m, hole.home, hole.hostColor)) done++; else taken++; });
+    });
+    if (!done) {
+      showToast(taken ? 'Esos agujeros ya tienen su pieza.' : 'Esos cilindros no salen a la superficie de ninguna pieza.', 'info');
+      return;
+    }
+    ctx.finish();
+    showToast(`Listo: ${done} ${done === 1 ? 'pieza puesta' : 'piezas puestas'}.`, 'success');
+  }
+
+  // Toque en la pantalla con "Tocar donde poner" encendido
+  function tap(clientX, clientY, rect, camera) {
+    if (!touching) return false;
+    ray.setFromCamera({ x: ((clientX - rect.left) / rect.width) * 2 - 1, y: -((clientY - rect.top) / rect.height) * 2 + 1 }, camera);
+    const shown = all().filter((e) => solid(e) && !ctx.isBoolOperand(e));
+    shown.forEach((e) => e.mesh.updateWorldMatrix(true, false));
+    const hit = ray.intersectObjects(shown.map((e) => e.mesh), false)[0];
+    if (!hit) return true;
+    const entry = shown.find((e) => e.mesh === hit.object);
+    if (entry.kind === 'hardware') return false; // tocar uno puesto lo elige
+
+    // Si se toco un agujero (o muy cerca), va centrado en el
+    let best = null, bestGap = Infinity;
+    all().filter((e) => HOLE_KINDS.includes(e.kind) && e.visible && ctx.isBoolOperand(e)).forEach((cutter) => {
+      const hole = mouthsFor(cutter);
+      hole.mouths.forEach((m) => {
+        const gap = ray.ray.distanceToPoint(m.p);
+        const along = m.p.clone().sub(ray.ray.origin).dot(ray.ray.direction);
+        if (gap < Math.max(m.r * 1.3, 5) && gap < bestGap && m.n.dot(ray.ray.direction) < 0 && along <= hit.distance + 1) {
+          best = { mouth: m, home: hole.home, color: hole.hostColor };
+          bestGap = gap;
+        }
+      });
+    });
+    if (!best) {
+      const n = hit.face.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld));
+      if (n.dot(ray.ray.direction) > 0) n.negate();
+      best = { mouth: { p: hit.point.clone(), n, r: 0, depth: 0, host: entry }, home: homeOf(entry), color: entry };
+    }
+    if (place(best.mouth, best.home, best.color)) ctx.finish();
+    else showToast('Ahí ya hay una.', 'info');
+    return true;
+  }
+
+  const picked = () => {
+    const ids = new Set();
+    ctx.selectionIds().forEach((id) => ctx.subtreeIds(id).forEach((i) => ids.add(i)));
+    return all().filter((e) => ids.has(e.id) && e.kind === 'hardware');
+  };
+
+  // Cambia la medida de los elegidos por la del panel
+  function changePicked() {
+    const items = picked();
+    if (!items.length) { showToast('Primero elige las piezas que quieres cambiar.', 'info'); return; }
+    items.forEach((e) => {
+      const old = e.primParams, type = choice.type;
+      const hw = paramsFor(type, { r: old.d / 2, depth: old.depth });
+      const look = TYPES[type];
+      const color = type !== 'tapon' ? look.color : (choice.color !== 'auto' ? colorFor(null) : null);
+      e.primParams = hw;
+      e.name = hardwareName(hw);
+      ctx.restyle(e, { color: color != null ? color : (old.type === 'tapon' ? null : TYPES.tapon.color), roughness: look.roughness, metalness: look.metalness });
+    });
+    ctx.save();
+  }
+
+  // Lo pasa al otro lado del agujero, mirando hacia alla
+  function flipPicked() {
+    const items = picked();
+    if (!items.length) { showToast('Primero elige las piezas que quieres voltear.', 'info'); return; }
+    items.forEach((e) => {
+      const up = UP.clone().applyQuaternion(e.mesh.quaternion);
+      e.mesh.position.addScaledVector(up, -(e.primParams.depth || 0));
+      e.mesh.rotateX(Math.PI);
+    });
+    ctx.save();
+  }
+
+  // --- Panel ---
+  function el(tag, props = {}, ...kids) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...kids);
+    return node;
+  }
+
+  function select(label, options, value, onChange) {
+    const s = el('select', {}, ...options.map(([v, t]) => el('option', { value: String(v), textContent: t })));
+    s.value = String(value);
+    s.addEventListener('change', () => onChange(s.value));
+    return el('label', {}, el('span', { textContent: label }), s);
+  }
+
+  function button(text, onClick, cls = '') {
+    const b = el('button', { type: 'button', textContent: text, className: cls });
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function render() {
+    const t = choice.type;
+    const fields = [select('Tipo', Object.entries(TYPES).map(([k, v]) => [k, v.label]), t, (v) => { choice.type = v; render(); })];
+    if (t === 'perno') {
+      fields.push(select('Grosor', PERNOS.map((p) => [p.d * IN, p.label]), choice.perno.d, (v) => { choice.perno.d = +v; }));
+      fields.push(select('Largo', LARGOS_PERNO.map(([v, l]) => [v * IN, l]), choice.perno.len, (v) => { choice.perno.len = +v; }));
+    } else if (t === 'tornillo') {
+      fields.push(select('Grosor', TORNILLOS.map((d) => [d, `${num(d)} mm`]), choice.tornillo.d, (v) => { choice.tornillo.d = +v; }));
+      fields.push(select('Largo', LARGOS_TORNILLO.map((l) => [l, `${l} mm`]), choice.tornillo.len, (v) => { choice.tornillo.len = +v; }));
+    } else {
+      fields.push(select('Agujero', [[0, 'Automático'], ...TAPONES.map((d) => [d, `${d} mm`])], choice.tapon.d, (v) => { choice.tapon.d = +v; }));
+      fields.push(select('Color', COLORES, choice.color, (v) => { choice.color = v; }));
+    }
+    const touch = button(touching ? '✋ Dejar de poner' : '👆 Tocar donde poner', () => {
+      touching = !touching;
+      if (touching) { ctx.deselect(); showToast('Toca la madera o un agujero para poner.', 'info'); }
+      render();
+    }, touching ? 'on' : '');
+    const close = button('✕', hide, 'close');
+    close.title = 'Cerrar';
+    panel.replaceChildren(
+      el('header', {}, el('b', { textContent: 'Herrajes' }), close),
+      ...fields,
+      button('⚡ Poner en los agujeros', fillHoles),
+      touch,
+      el('footer', {}, button('Cambiar elegidos', changePicked), button('Voltear', flipPicked))
+    );
+  }
+
+  function open(type) {
+    if (!panel) {
+      document.head.append(el('style', { textContent: `
+        #hwPanel{position:absolute;left:10px;top:10px;z-index:30;width:218px;display:flex;flex-direction:column;gap:6px;padding:9px;
+          background:rgba(32,32,34,.96);border:1px solid #454545;border-radius:8px;color:#ddd;font-size:12px;box-shadow:0 6px 18px rgba(0,0,0,.4)}
+        #hwPanel header{display:flex;justify-content:space-between;align-items:center}
+        #hwPanel label{display:flex;align-items:center;gap:6px}
+        #hwPanel label span{width:54px;color:#a0a0a0}
+        #hwPanel select{flex:1;min-width:0;background:#1f1f1f;color:#eee;border:1px solid #454545;border-radius:4px;padding:5px}
+        #hwPanel button{background:#3a3a3d;color:#eee;border:1px solid #505055;border-radius:5px;padding:7px;cursor:pointer;font-size:12px}
+        #hwPanel button.on{background:#2f6fb0;border-color:#5aa0e0}
+        #hwPanel button.close{padding:2px 8px}
+        #hwPanel footer{display:flex;gap:6px}
+        #hwPanel footer button{flex:1}` }));
+      panel = el('div', { id: 'hwPanel' });
+      ['pointerdown', 'wheel', 'dblclick'].forEach((n) => panel.addEventListener(n, (e) => e.stopPropagation()));
+      wrap.append(panel);
+    }
+    if (type) choice.type = type;
+    panel.style.display = 'flex';
+    render();
+  }
+
+  function hide() {
+    touching = false;
+    if (panel) panel.style.display = 'none';
+  }
+
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && touching) { touching = false; render(); } });
+
+  return { open, hide, tap };
+}
