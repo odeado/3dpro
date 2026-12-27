@@ -378,6 +378,7 @@ const KIND_LABEL = {
   cube: '🧊 Cubo', sphere: '⚪ Esfera', cylinder: '🥫 Cilindro',
   cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide',
   capsule: '💊 Cápsula', pipe: '⭕ Tubo Hueco', pyramid: '📐 Pirámide',
+  model: '📦 Pieza importada',
   disc: '💿 Disco', platonic: '💎 Platónico', null: '🗂️ Grupo (Nulo)',
   hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo',
   extrude: '📐 Extrusión', text: '🔤 Texto 3D',
@@ -422,7 +423,7 @@ const LIGHT_INTENSITY_SCALE = 50;
 // tipos ('lathe' y 'tube', ambos generados a partir de una curva). Funcion
 // centralizada para no repetir la lista en cada lugar.
 function isCustomGeomKind(kind) {
-  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft';
+  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft' || kind === 'model';
 }
 
 // "let" (no "const"): los deslizadores de grosor en la barra de contexto
@@ -7447,6 +7448,7 @@ function buildEntryFromSnapshot(s) {
   if (s.textureDataUrl && built.node.material) {
     loadTextureFromDataUrl(s.textureDataUrl).then(tex => {
       applyTextureToMaterial(getFrontMaterial(entry), tex);
+      if (entry.kind === 'model') dressModelTexture(entry, tex, s.color);
       if (entry.decalExtrusion) applyDecalExtrusion(entry, entry.decalExtrusion);
       syncEntryMaterialFX(entry, getFrontMaterial);
     }).catch(err => console.error('No se pudo restaurar una textura guardada:', err));
@@ -8218,6 +8220,175 @@ importJsonInput.addEventListener('change', (e) => {
   importJsonInput.value = '';
 });
 
+// --- Importar modelos (GLB, GLTF, FBX) ---
+// Cada parte del archivo entra como una figura suelta dentro de un grupo, asi
+// se elige, mueve, gira, agranda y pinta como cualquier otra.
+function dressModelTexture(entry, texture, color) {
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.needsUpdate = true;
+  const mat = getFrontMaterial(entry);
+  if (color != null) mat.color.setHex(color);
+  mat.transparent = mat.opacity < 1; // en una figura cerrada, "transparente" la desordena
+  mat.alphaTest = 0.5;
+  mat.needsUpdate = true;
+}
+
+async function importModelFiles(files) {
+  if (!files.length) return;
+  showToast('Importando…', 'info');
+  try {
+    const { importModel } = await import('./vendor/ModelImport.js');
+    const model = await importModel(files);
+    const before = sceneBox(), size = new THREE.Box3();
+    model.parts.forEach(p => {
+      p.geometry.computeBoundingBox();
+      size.union(p.geometry.boundingBox.clone().translate(p.position));
+    });
+    // Entra al lado de lo que ya hay, sin encimarse.
+    const at = new THREE.Vector3(before.isEmpty() ? 0 : before.max.x - size.min.x + 40, 0, 0);
+    let groupId = null;
+    if (model.parts.length > 1) {
+      const built = buildObject('null');
+      built.node.position.copy(at);
+      scene.add(built.node);
+      groupId = objIdCounter++;
+      built.pickMesh.userData.ownerId = groupId;
+      sceneObjects.set(groupId, { id: groupId, kind: 'null', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, name: model.name, collapsed: false });
+    }
+    let lastId = null, riggedId = null;
+    const textures = [];
+    model.parts.forEach(p => {
+      const built = buildObject('model', p.color, { roughness: p.roughness, metalness: p.metalness, opacity: p.opacity });
+      built.node.geometry.dispose();
+      built.node.geometry = p.geometry;
+      built.node.position.copy(p.position);
+      if (groupId == null) built.node.position.add(at);
+      parentNodeOf(groupId).add(built.node);
+      const id = lastId = objIdCounter++;
+      built.pickMesh.userData.ownerId = id;
+      const entry = { id, kind: 'model', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: groupId, sculpted: true,
+        name: groupId == null ? model.name : p.name, collapsed: false, textureDataUrl: p.textureDataUrl,
+        matTransmission: p.transmission, matIor: 1.5 };
+      sceneObjects.set(id, entry);
+      syncEntryMaterialFX(entry, getFrontMaterial);
+      if (p.textureDataUrl) textures.push(loadTextureFromDataUrl(p.textureDataUrl).then(tex => {
+        applyTextureToMaterial(getFrontMaterial(entry), tex);
+        dressModelTexture(entry, tex, p.color);
+        syncEntryMaterialFX(entry, getFrontMaterial);
+      }));
+      if (p.bones) { entry.rig = { on: false, bones: p.bones, pose: null, keys: [], attach: [] }; riggedId = id; }
+    });
+    await Promise.all(textures);
+    multiSelectedIds.clear();
+    selectObject(riggedId != null ? riggedId : (groupId != null ? groupId : lastId));
+    pushHistory();
+    frameScene();
+    const n = model.parts.length;
+    showToast(`"${model.name}" importado: ${n} ${n === 1 ? 'pieza' : 'piezas'}.` +
+      (riggedId != null ? ' Trae esqueleto: ve a Huesos y toca Activar.' : '') +
+      (model.warnings.length ? ' Ojo: ' + model.warnings.join('; ') + '.' : ''), model.warnings.length ? 'info' : 'success');
+  } catch (err) {
+    console.error('Importar modelo:', err);
+    showToast('No se pudo importar: ' + (err && err.message ? err.message : err), 'error');
+  }
+}
+
+const importModelInput = document.getElementById('importModelInput');
+document.getElementById('importModelBtn').addEventListener('click', () => importModelInput.click());
+importModelInput.addEventListener('change', () => {
+  const files = Array.from(importModelInput.files || []);
+  importModelInput.value = '';
+  importModelFiles(files);
+});
+// Tambien se puede soltar el archivo encima de la app.
+window.addEventListener('dragover', (e) => { if (e.dataTransfer && e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+window.addEventListener('drop', (e) => {
+  const files = Array.from(e.dataTransfer ? e.dataTransfer.files : []);
+  if (!files.length) return;
+  e.preventDefault();
+  if (files.some(f => /\.(glb|gltf|fbx)$/i.test(f.name))) importModelFiles(files);
+});
+
+// --- Separar piezas sueltas ---
+// Un archivo suele traer juntas cosas que no se tocan (las 4 ruedas en una
+// sola malla): cada isla pasa a ser una pieza aparte.
+function looseIslands(geo) {
+  const P = geo.attributes.position, idx = geo.index ? geo.index.array : null;
+  const count = idx ? idx.length : P.count, seen = new Map(), at = new Int32Array(P.count), up = [];
+  for (let i = 0; i < P.count; i++) {
+    const key = `${Math.round(P.getX(i) * 100)},${Math.round(P.getY(i) * 100)},${Math.round(P.getZ(i) * 100)}`;
+    if (!seen.has(key)) { seen.set(key, up.length); up.push(up.length); }
+    at[i] = seen.get(key);
+  }
+  const root = (a) => { while (up[a] !== a) a = up[a] = up[up[a]]; return a; };
+  const vert = (i) => (idx ? idx[i] : i);
+  for (let t = 0; t + 2 < count; t += 3) {
+    const a = root(at[vert(t)]);
+    up[root(at[vert(t + 1)])] = a;
+    up[root(at[vert(t + 2)])] = a;
+  }
+  const islands = new Map();
+  for (let t = 0; t + 2 < count; t += 3) {
+    const r = root(at[vert(t)]);
+    const list = islands.get(r) || islands.set(r, []).get(r);
+    list.push(vert(t), vert(t + 1), vert(t + 2));
+  }
+  return [...islands.values()].sort((a, b) => b.length - a.length);
+}
+
+function separateLooseParts() {
+  const e = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!e || !isSolidBooleanCandidate(e)) { showToast('Elige primero una pieza.', 'info'); return; }
+  const parent = e.parentId != null ? sceneObjects.get(e.parentId) : null;
+  if (e.rig || e.boolOp || isGenerator(e) || (parent && (isGenerator(parent) || parent.boolOp)) ||
+      Array.from(sceneObjects.values()).some(o => o.parentId === e.id)) {
+    showToast('Esta pieza tiene esqueleto, copias o piezas adentro: no se puede separar así.', 'info');
+    return;
+  }
+  const geo = e.mesh.geometry, islands = looseIslands(geo);
+  if (islands.length < 2) { showToast('Esta pieza es de un solo trozo.', 'info'); return; }
+  if (islands.length > 80) { showToast(`Serían ${islands.length} trozos: demasiados para separar.`, 'info'); return; }
+  const base = snapshotEntry(e);
+  ['sculptPositions', 'sculptIndex', 'sculptUv', 'sculptLoose', 'stickers'].forEach(k => delete base[k]);
+  e.mesh.updateMatrix();
+  const data = serializeGeometry(geo), ids = [];
+  islands.forEach((list, n) => {
+    const remap = new Map(), part = { position: [], normal: data.normal ? [] : null, uv: data.uv ? [] : null, index: [] };
+    list.forEach(i => {
+      if (!remap.has(i)) {
+        remap.set(i, remap.size);
+        part.position.push(...data.position.slice(i * 3, i * 3 + 3));
+        if (data.normal) part.normal.push(...data.normal.slice(i * 3, i * 3 + 3));
+        if (data.uv) part.uv.push(...data.uv.slice(i * 2, i * 2 + 2));
+      }
+      part.index.push(remap.get(i));
+    });
+    const g = geometryFromSerialized(part);
+    g.computeBoundingBox();
+    const c = g.boundingBox.getCenter(new THREE.Vector3());
+    g.translate(-c.x, -c.y, -c.z); // cada pieza gira alrededor de su centro
+    if (!part.normal) g.computeVertexNormals();
+    const where = c.applyMatrix4(e.mesh.matrix);
+    const snap = { ...base, id: objIdCounter++, kind: 'model', name: `${getOutlinerDisplayName(e)} ${n + 1}`,
+      px: where.x, py: where.y, pz: where.z, primParams: null, corners: null, rig: null, isMirrorOf: null,
+      hairGeometry: serializeGeometry(g) };
+    g.dispose();
+    const piece = buildEntryFromSnapshot(snap);
+    parentNodeOf(e.parentId).add(piece.mesh);
+    sceneObjects.set(piece.id, piece);
+    ids.push(piece.id);
+  });
+  transform.detach();
+  e.mesh.removeFromParent();
+  disposeEntry(e);
+  sceneObjects.delete(e.id);
+  multiSelectedIds.clear();
+  selectObject(ids[0]);
+  pushHistory();
+  showToast(`Separada en ${ids.length} piezas.`, 'success');
+}
+document.getElementById('menuSeparateBtn').addEventListener('click', separateLooseParts);
+
 // --- Botones "Agregar" ---
 document.querySelectorAll('.abtn, .spline-preset-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -8323,7 +8494,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
     cam = activeCamera;
   }
   const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
-  if (assembly.isTapping()) { assembly.tap(ownerId); return; }
+  if (assembly.pick(ownerId)) return; // con Armado abierto, tocar muestra quien es
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
@@ -13181,6 +13352,15 @@ function animate() {
 }
 
 // Animacion de armado (vendor/Assembly.js)
+// Las filas desde la raiz hasta una figura, con los mismos nombres que las capas
+function assemblyPath(id) {
+  const path = [];
+  for (let e = sceneObjects.get(id); e && path.length < 50; e = sceneObjects.get(e.parentId)) {
+    const base = e.boolOp && !e.name ? boolOperands(e)[0] : null; // hay varios "Booleano": decir de que
+    path.unshift({ id: e.id, entry: e, name: getOutlinerDisplayName(e) + (base ? ` (${getOutlinerDisplayName(base)})` : '') });
+  }
+  return path;
+}
 const assembly = createAssembly({
   wrap,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
@@ -13189,7 +13369,11 @@ const assembly = createAssembly({
   getPieces: () => Array.from(sceneObjects.values())
     .filter(e => e.visible && e.mesh.isMesh && e.kind !== 'null' && e.kind !== 'spline' && !isLightKind(e.kind) &&
       e.mesh.geometry.attributes.position && !isAncestorHidden(e) && !isBoolOperand(e))
-    .map(e => ({ id: e.id, entry: e, name: getOutlinerDisplayName(e), round: ['cylinder', 'cone', 'pipe', 'capsule'].includes(e.kind) })),
+    .map(e => ({
+      id: e.id, entry: e, name: getOutlinerDisplayName(e), round: ['cylinder', 'cone', 'pipe', 'capsule'].includes(e.kind),
+      path: assemblyPath(originalOf(e.id))
+    })),
+  scene,
   deselect: () => selectMany([]),
   save: () => pushHistory(),
   exportGLB: (motions) => exportToGLB(sceneObjects, `armado-${Date.now()}`, motions),
@@ -13703,6 +13887,7 @@ function buildPartsList() {
   sceneObjects.forEach(entry => {
     if (!entry.visible || isAncestorHidden(entry) || isBoolOperand(entry)) return;
     if (entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
+    if (entry.kind === 'model') return; // un mono o un camion importado no son tablas
     if (!entry.mesh.geometry) return;
     // Se mide en los ejes de la propia tabla: con la caja del mundo, una
     // repisa girada salia mas grande de lo que es.
