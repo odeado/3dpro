@@ -88,8 +88,8 @@ class CSGPlane {
             b.push(v.clone());
           }
         }
-        if (f.length >= 3) front.push(new CSGPolygon(f));
-        if (b.length >= 3) back.push(new CSGPolygon(b));
+        if (f.length >= 3) { const p = new CSGPolygon(f); if (p.plane) front.push(p); } // una astilla sin area hacia caer todo
+        if (b.length >= 3) { const p = new CSGPolygon(b); if (p.plane) back.push(p); } // una astilla sin area hacia caer todo
         break;
       }
     }

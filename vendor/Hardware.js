@@ -339,6 +339,31 @@ export function createHardware(ctx) {
   const cache = new Map(); // id de la pieza -> { key, base, geo, next }
   const swapped = [];
 
+  // Los agujeros que no se tocan entre si se restan juntos: de a uno la malla
+  // se multiplicaba con cada tornillo y la app se quedaba pegada
+  function cutHoles(source, matrix, holes) {
+    const inverse = matrix.clone().invert();
+    const batches = [];
+    holes.forEach((h) => {
+      const batch = batches.find((list) => !list.some((o) => o.box.intersectsBox(h.box)));
+      if (batch) batch.push(h); else batches.push([h]);
+    });
+    let acc = source.clone();
+    batches.forEach((batch) => {
+      const parts = batch.map((h) => {
+        const lathed = new THREE.LatheGeometry(h.shape.pts.map(([x, y]) => new THREE.Vector2(x, y)), 20);
+        const flat = lathed.toNonIndexed().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inverse, h.e.mesh.matrixWorld));
+        lathed.dispose();
+        return flat;
+      });
+      const cutter = merge(parts);
+      const out = performBooleanCSG(new THREE.Mesh(acc), new THREE.Mesh(cutter), 'subtract');
+      cutter.dispose();
+      if (out && out.attributes.position.count >= 3) { acc.dispose(); acc = out; }
+    });
+    return acc;
+  }
+
   function drill(force) {
     const holes = all().filter((e) => e.kind === 'hardware' && e.primParams && e.primParams.type !== 'tapon' &&
       e.visible && !ctx.isAncestorHidden(e)).map((e) => {
@@ -365,17 +390,14 @@ export function createHardware(ctx) {
         const old = cache.get(e.id);
         const now = performance.now();
         if (old && (old.key === key || (!force && now < old.next))) return;
-        const inverse = e.mesh.matrixWorld.clone().invert();
-        let acc = source.clone();
-        mine.forEach((h) => {
-          const lathed = new THREE.LatheGeometry(h.shape.pts.map(([x, y]) => new THREE.Vector2(x, y)), 20);
-          const a = new THREE.Mesh(acc), b = new THREE.Mesh(lathed);
-          a.matrixAutoUpdate = b.matrixAutoUpdate = false;
-          b.matrix.multiplyMatrices(inverse, h.e.mesh.matrixWorld);
-          const out = performBooleanCSG(a, b, 'subtract');
-          lathed.dispose();
-          if (out && out.attributes.position.count >= 3) { acc.dispose(); acc = out; }
-        });
+        let acc;
+        try {
+          acc = cutHoles(source, e.mesh.matrixWorld, mine);
+        } catch (err) { // una pieza que no se puede perforar no detiene la pantalla
+          console.error('No se pudo perforar la pieza', e.id, err);
+          cache.set(e.id, { key, base: geo, geo: source.clone(), next: 0 });
+          return;
+        }
         if (old) old.geo.dispose();
         cache.set(e.id, { key, base: geo, geo: acc, next: performance.now() + (performance.now() - now) * 3 });
       });
