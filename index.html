@@ -1103,20 +1103,27 @@
 
       <div id="shapeRow" class="context-group" style="display:none;">
         <button id="cornerStartBtn" class="context-btn" style="display:none; background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Elegir qué esquinas redondear">◜ Redondear esquinas</button>
+        <button id="quickCornerCloneBtn" class="context-btn" style="display:none; background:#1f3224; border-color:#34603d; color:#8ee8a4;" title="Repetir esta pieza en las 4 esquinas de la base">⛶ 4 esquinas</button>
         <button id="quickExtrudeBtn" class="context-btn" style="display:none; background:#1f3025; border-color:#336143; color:#85e3a8;" title="Dar volumen a la curva">⬆ Extruir spline</button>
-        <label id="quickDepthLabel" class="context-slider" style="display:none;">Extrusión<input id="quickDepthInput" class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="quickDepthUnit">mm</span></label>
+        <label id="quickDepthLabel" class="context-slider" style="display:none;">Extrusión<input id="quickDepthInput" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="quickDepthUnit">mm</span></label>
       </div>
 
       <div id="cornerRow" class="context-group" style="display:none;">
         <span style="font-size:11px; color:#ffd08a;">Tocá las esquinas</span>
-        <label class="context-slider">Radio<input id="cornerRadiusInput" type="range" min="1" max="300" step="1" value="50"><input id="cornerRadiusNum" class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="cornerUnit">mm</span></label>
+        <label class="context-slider">Radio<input id="cornerRadiusInput" data-nobox type="range" min="1" max="300" step="1" value="50"><input id="cornerRadiusNum" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="cornerUnit">mm</span></label>
         <button id="cornerAllBtn" class="context-btn">Las 4</button>
         <button id="cornerNoneBtn" class="context-btn">Ninguna</button>
         <button id="cornerFaceBtn" class="context-btn" title="Redondear las esquinas de otra cara">Otra cara</button>
         <button id="cornerDoneBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">✓ Listo</button>
       </div>
 
+      <div id="stickerRow" class="context-group" style="display:none;">
+        <span style="font-size:11px; color:#d9c2ff;">Arrastrá la calcomanía sobre la pieza</span>
+        <button id="stickerDoneBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">✓ Listo</button>
+      </div>
+
       <div id="defaultToolOptions" class="context-group">
+        <button id="guidesToggleBtn" class="context-btn active-cyan" title="Guías de centro: al mover, se pega al centro de otra pieza"><span>Centros: ON</span></button>
         <button id="snapToggleBtn" class="context-btn" title="Activar/Desactivar Imán / Snap"><svg aria-hidden="true"><use href="#i-snap"/></svg><span>Imán: OFF</span></button>
         <select id="snapGridSelect" class="axis-input" style="background:#1b1b1b; padding:3px 6px; border:1px solid #3c3c3c; border-radius:4px; font-size:11px; width:auto; text-align:left;" title="Paso de movimiento (0 = suave, solo imán entre caras/bordes)">
           <option value="0">Suave (Solo imán)</option>
@@ -1474,15 +1481,15 @@
                     <button id="dimUnitToggleBtn" class="context-btn" style="font-size:10px; padding:1px 6px; min-height:20px;" title="Cambiar entre milímetros y centímetros">mm / cm</button>
                   </div>
                   <div class="axis-row">
-                    <div class="axis-input-wrap"><span class="axis-tag tag-x">An</span><input id="sizeX" class="axis-input" type="number" step="1" min="1" placeholder="Ancho"></div>
-                    <div class="axis-input-wrap"><span class="axis-tag tag-y">Al</span><input id="sizeY" class="axis-input" type="number" step="1" min="1" placeholder="Alto"></div>
-                    <div class="axis-input-wrap"><span class="axis-tag tag-z">Pr</span><input id="sizeZ" class="axis-input" type="number" step="1" min="1" placeholder="Prof."></div>
+                    <div class="axis-input-wrap"><span class="axis-tag tag-x">An</span><input id="sizeX" data-len class="axis-input" type="number" step="1" min="1" placeholder="Ancho"></div>
+                    <div class="axis-input-wrap"><span class="axis-tag tag-y">Al</span><input id="sizeY" data-len class="axis-input" type="number" step="1" min="1" placeholder="Alto"></div>
+                    <div class="axis-input-wrap"><span class="axis-tag tag-z">Pr</span><input id="sizeZ" data-len class="axis-input" type="number" step="1" min="1" placeholder="Prof."></div>
                   </div>
                 </div>
                 <div class="prop-row" id="exactMoveRow">
                   <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
                     <label style="margin:0;">Mover exacto (<span id="exactUnitLabel">mm</span>)</label>
-                    <input id="exactStepInput" class="axis-input" type="number" step="1" min="0.1" value="30" style="width:58px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Cantidad exacta a desplazar (ej: 30 mm = 3 cm)">
+                    <input id="exactStepInput" data-len class="axis-input" type="number" step="1" min="0.1" value="30" style="width:58px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Cantidad exacta a desplazar (ej: 30 mm = 3 cm)">
                   </div>
                   <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap: 3px;">
                     <button class="context-btn exact-nudge-btn" data-nudge-axis="x" data-nudge-dir="-1" style="padding:3px 0; font-size:10px; justify-content:center; color:#ff8080;" title="Mover -X">X−</button>
@@ -1494,7 +1501,7 @@
                   </div>
                   <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:4px;">
                     <label style="margin:0;">Altura base / suelo (<span id="floorUnitLabel">mm</span>)</label>
-                    <input id="floorGapInput" class="axis-input" type="number" step="1" value="0" style="width:68px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Distancia exacta entre la parte inferior de la pieza y el suelo (Y=0)">
+                    <input id="floorGapInput" data-len class="axis-input" type="number" step="1" value="0" style="width:68px; text-align:right; background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:2px 5px;" title="Distancia exacta entre la parte inferior de la pieza y el suelo (Y=0)">
                   </div>
                 </div>
                 <div class="prop-row" id="pivotRow">
@@ -1559,6 +1566,7 @@
                 <div class="prop-row">
                   <label>Modo de Clonación</label>
                   <select id="clonerModeSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;">
+                    <option value="corners">4 esquinas</option>
                     <option value="linear">Lineal</option>
                     <option value="circular">Circular</option>
                     <option value="grid">Cuadrícula 3D</option>
@@ -1566,7 +1574,13 @@
                     <option value="object">Sobre un Objeto (Superficie)</option>
                   </select>
                 </div>
-                <div class="prop-row">
+                <div class="prop-row" id="clonerCornersRow" style="display:none;">
+                  <label>Base (dónde van las esquinas)</label>
+                  <select id="clonerCornerBaseSelect" class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;"></select>
+                  <label style="margin-top:6px; display:block;">Distancia al borde (<span id="clonerCornerUnit">mm</span>)</label>
+                  <input id="clonerCornerMargin" data-len class="axis-input" style="background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px;" type="number" inputmode="decimal" min="0" step="1">
+                </div>
+                <div class="prop-row" id="clonerCountRow">
                   <label>Cantidad de Copias: <span id="clonerCountVal">3</span></label>
                   <input id="clonerCountInput" type="range" min="0" max="36" step="1" value="3">
                 </div>
@@ -1632,7 +1646,7 @@
                   <input id="clonerObjOffsetInput" type="range" min="-60" max="60" step="1" value="0">
                   <label style="margin-top:6px;"><input id="clonerObjAlignCheck" type="checkbox" checked> Alinear +Y con la normal (pinchos)</label>
                 </div>
-                <div class="cloner-effector-block">
+                <div class="cloner-effector-block" id="clonerEffectorBlock">
                   <div class="cloner-effector-title" style="display:flex; justify-content:space-between; align-items:center;">
                     <span>Efector Aleatorio / Progresivo</span>
                     <button id="clonerReseedBtn" class="context-btn" style="padding:1px 6px; min-height:20px; font-size:10px;" title="Generar otra combinación aleatoria">🎲 Variar</button>
@@ -1782,6 +1796,7 @@
               </div>
               <div class="prop-group">
                 <button id="cloneSymBtn" class="context-btn btn-mirror" style="justify-content:center;">+ Modificador Simetría</button>
+                <button id="cornerCloneBtn" class="context-btn" style="justify-content:center; background:#1f3224; border-color:#34603d; color:#8ee8a4;" title="Repetir esta pieza en las 4 esquinas de la base">⛶ Repartir en las 4 esquinas</button>
                 <button id="arrayCloneBtn" class="context-btn" style="justify-content:center; background:#1f3224; border-color:#34603d; color:#8ee8a4;">+ Modificador Clonador</button>
                 <button id="subdivApplyBtn" class="context-btn" style="display:none; justify-content:center; background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Suaviza y subdivide la malla (Subdivision Surface)">✨ Subdividir / Suavizar (Subsurf)</button>
 
@@ -1956,7 +1971,7 @@
 
                 <div class="prop-row" style="margin-top:4px;">
                   <label class="context-btn" style="justify-content:center; cursor:pointer;">
-                    Cargar Textura Propia (PNG)...
+                    Textura que cubre la pieza (PNG)...
                     <input id="materialTextureInput" type="file" accept=".png,image/png" style="display:none;">
                   </label>
                 </div>
@@ -1965,6 +1980,25 @@
                     <label style="font-size:11px; color:#9aa0a8;">Textura cargada (Color Base tiñe la textura).</label>
                   </div>
                   <button id="materialTextureClearBtn" class="context-btn btn-danger" style="justify-content:center;">Quitar Textura</button>
+                </div>
+                <div id="stickerBlock" style="border-top:1px dashed #3e3e3e; padding-top:8px; margin-top:2px; display:flex; flex-direction:column; gap:6px;">
+                  <label class="context-btn" style="justify-content:center; cursor:pointer; background:#2e2440; border-color:#6b4f9a; color:#d9c2ff;">
+                    🏷️ Pegar calcomanía (PNG)...
+                    <input id="stickerInput" type="file" accept=".png,image/png" style="display:none;">
+                  </label>
+                  <div id="stickerEdit" style="display:none; flex-direction:column; gap:6px;">
+                    <div id="stickerList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+                    <div class="prop-row">
+                      <label>Tamaño (<span id="stickerUnit">mm</span>)</label>
+                      <input id="stickerSize" data-len type="number" inputmode="decimal" min="0.1" step="1" class="axis-input">
+                    </div>
+                    <div class="prop-row">
+                      <label>Giro (grados)</label>
+                      <input id="stickerRot" type="range" min="-180" max="180" step="5" value="0">
+                    </div>
+                    <button id="stickerMoveBtn" class="context-btn" style="justify-content:center;">✥ Mover calcomanía</button>
+                    <button id="stickerDelBtn" class="context-btn btn-danger" style="justify-content:center;">Quitar calcomanía</button>
+                  </div>
                 </div>
                 <div id="propsDecalExtrudeRow" style="display:none;">
                   <div class="prop-row">
@@ -2074,6 +2108,7 @@
         <label>Modo</label>
         <select id="arrayMode">
           <option value="linear">Lineal (fila)</option>
+          <option value="corners">4 esquinas de otra pieza</option>
           <option value="circular">Circular (corona)</option>
           <option value="grid">Cuadrícula (3D)</option>
           <option value="spline">Sobre una Curva</option>
@@ -2081,7 +2116,7 @@
         </select>
       </div>
 
-      <div class="modal-field">
+      <div class="modal-field" id="arrayCountField">
         <label>Cantidad de copias</label>
         <input id="arrayCount" type="number" min="1" max="100" value="3">
       </div>

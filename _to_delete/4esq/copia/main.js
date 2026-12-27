@@ -1,0 +1,13795 @@
+// Fase 4: guardar/abrir proyectos (localStorage, sin cuenta todavia),
+// exportar imagen PNG transparente, e instalable como PWA (manifest.json +
+// sw.js, registrado al final de este archivo). Se suma tambien el Toroide
+// como forma (util para bocas/ojos: aplastado con Escalar queda como un
+// aro o una media luna).
+
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
+import { TransformControls } from './vendor/three-addons/TransformControls.js';
+import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
+import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
+import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
+import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
+import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
+import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
+import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
+import { initValueSteppers } from './vendor/ValueStepper.js';
+import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
+import { syncStickers, stickerGeometry, nearestVertices } from './vendor/Stickers.js';
+import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides.js';
+import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
+import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
+import {
+  buildFaceGroups,
+  extrudeSelectedFaces,
+  insetSelectedFaces,
+  scaleSelectedFaces,
+  nudgeSelectedFacesNormal,
+  deleteSelectedFaces,
+  buildEditHighlightGeometry,
+  buildEditSelectionBorderGeometry,
+  buildCleanQuadWireGeometry
+} from './vendor/EditMode.js';
+import {
+  MOVES, MY_MOVE, clipFrames, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
+  handlePoint, isHuman, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
+} from './vendor/RigMode.js';
+import {
+  esc, baseName,
+  BOARD_PRESETS,
+  SHEET_PRESETS,
+  EDGE_BAND_OPTIONS,
+  computeEdgeBandMeters,
+  getSheetForThickness,
+  fmtDim,
+  getPanelColor,
+  extractGroupedPanels,
+  buildEditorPlanchaJSON,
+  renderCutSheetSVG
+} from './vendor/FurnitureCutList.js';
+
+// --- Notificaciones tipo "toast" (reemplazan los alert() nativos) ---
+// Los alert() del navegador bloquean TODO el hilo (incluida la animacion
+// 3D) hasta que el usuario aprieta OK -- en una tablet, con las manos
+// ocupadas sobre la mesa de trabajo, un dialogo del sistema que hay que
+// cerrar con un toque extra molesta mas que un aviso chico que aparece
+// arriba, se lee, y se cierra solo. Inspirado en el sistema de
+// notificaciones del proyecto de referencia Cinema 4D Web que compartio
+// Andres (ver "showNotification" en su App.tsx), reimplementado en CSS/JS
+// propio (sin React) -- ver contenedor #toastContainer y estilos .toast en
+// index.html.
+const toastContainer = document.getElementById('toastContainer');
+function showToast(message, type = 'info') {
+  if (!toastContainer) { alert(message); return; } // resguardo si el HTML no tiene el contenedor
+  const toast = document.createElement('div');
+  toast.className = 'toast toast-' + type;
+  toast.textContent = message;
+  toastContainer.appendChild(toast);
+  const remove = () => {
+    toast.classList.add('toast-out');
+    setTimeout(() => toast.remove(), 200);
+  };
+  toast.addEventListener('click', remove); // se puede cerrar antes tocandolo
+  setTimeout(remove, 4200);
+}
+
+const wrap = document.getElementById('canvasWrap');
+const layerList = document.getElementById('layerList');
+const layerEmpty = document.getElementById('layerEmpty');
+const multiSelectToolbar = document.getElementById('multiSelectToolbar');
+const multiSelectCountEl = document.getElementById('multiSelectCount');
+const groupSelectedBtn = document.getElementById('groupSelectedBtn');
+const clearMultiSelectBtn = document.getElementById('clearMultiSelectBtn');
+if (groupSelectedBtn) {
+  groupSelectedBtn.addEventListener('click', () => {
+    groupSelection();
+  });
+}
+if (clearMultiSelectBtn) {
+  clearMultiSelectBtn.addEventListener('click', () => { multiSelectedIds.clear(); renderLayerList(); });
+}
+const propsPanel = document.getElementById('propsPanel');
+const propsColor = document.getElementById('propsColor');
+const propsRoughness = document.getElementById('propsRoughness');
+const propsMetalness = document.getElementById('propsMetalness');
+const propsOpacity = document.getElementById('propsOpacity');
+const propsWireframe = document.getElementById('propsWireframe');
+const alignOriginBtn = document.getElementById('alignOriginBtn');
+const alignGroundBtn = document.getElementById('alignGroundBtn');
+const focusCamBtn = document.getElementById('focusCamBtn');
+const exportObjBtn = document.getElementById('exportObjBtn');
+const exportFbxBtn = document.getElementById('exportFbxBtn');
+const exportGlbBtn = document.getElementById('exportGlbBtn');
+const exportJsonBtn = document.getElementById('exportJsonBtn');
+const importJsonBtn = document.getElementById('importJsonBtn');
+const importJsonInput = document.getElementById('importJsonInput');
+const shadowToggle = document.getElementById('shadowToggle');
+const toggleSidePanelBtn = document.getElementById('toggleSidePanelBtn');
+const rightPanel = document.getElementById('rightPanel');
+const symmetryXInput = document.getElementById('symmetryX');
+const undoBtn = document.getElementById('undoBtn');
+const redoBtn = document.getElementById('redoBtn');
+const lightRange = document.getElementById('lightRange');
+const saveBtn = document.getElementById('saveBtn');
+const openBtn = document.getElementById('openBtn');
+const exportBtn = document.getElementById('exportBtn');
+const openModal = document.getElementById('openModal');
+const closeOpenModal = document.getElementById('closeOpenModal');
+const projectListModal = document.getElementById('projectListModal');
+const projectListEmpty = document.getElementById('projectListEmpty');
+const toolbar = document.getElementById('toolbar');
+const brushRow = document.getElementById('brushRow');
+const brushSizeInput = document.getElementById('brushSize');
+const brushStrengthInput = document.getElementById('brushStrength');
+const brushSizeValueEl = document.getElementById('brushSizeValue');
+const brushStrengthValueEl = document.getElementById('brushStrengthValue');
+const densityBtn = document.getElementById('densityBtn');
+const hairRow = document.getElementById('hairRow');
+const hairRootRadiusInput = document.getElementById('hairRootRadius');
+const hairTipRadiusInput = document.getElementById('hairTipRadius');
+
+// Tab switcher for right inspector panel (mobile) + Blender Properties icon rail
+const propIconRailBtns = document.querySelectorAll('.prop-rail-btn');
+const propsPanelEl = document.getElementById('propsPanel');
+const tabAttributesEl = document.getElementById('tabAttributes');
+const tabEnvironmentEl = document.getElementById('tabEnvironment');
+let activePropCategory = 'all';
+
+function setPropCategory(cat) {
+  activePropCategory = cat || 'all';
+  propIconRailBtns.forEach(b => b.classList.toggle('active', b.dataset.propCat === activePropCategory));
+  if (activePropCategory === 'environment') {
+    if (tabAttributesEl) tabAttributesEl.classList.remove('active');
+    if (tabEnvironmentEl) tabEnvironmentEl.classList.add('active');
+  } else {
+    if (tabEnvironmentEl) tabEnvironmentEl.classList.remove('active');
+    if (tabAttributesEl) tabAttributesEl.classList.add('active');
+    if (propsPanelEl) {
+      propsPanelEl.classList.remove('cat-object', 'cat-modifiers', 'cat-material');
+      if (activePropCategory !== 'all') propsPanelEl.classList.add('cat-' + activePropCategory);
+    }
+  }
+}
+
+propIconRailBtns.forEach(btn => {
+  btn.addEventListener('click', () => setPropCategory(btn.dataset.propCat));
+});
+
+// Collapsible Blender property section headers
+document.querySelectorAll('.prop-section-header').forEach(hdr => {
+  hdr.addEventListener('click', () => {
+    const block = hdr.closest('.prop-section-block');
+    if (block) block.classList.toggle('collapsed');
+  });
+});
+
+function closeAllDropdowns() {
+  document.querySelectorAll('.dropdown').forEach(d => {
+    d.classList.remove('active');
+    d.classList.remove('show');
+  });
+}
+
+// Unified dropdown click + desktop menu-bar hover-switch handler
+document.querySelectorAll('.dropbtn').forEach(btn => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const dropdown = btn.closest('.dropdown');
+    const wasOpen = dropdown && (dropdown.classList.contains('active') || dropdown.classList.contains('show'));
+    closeAllDropdowns();
+    if (dropdown && !wasOpen) {
+      dropdown.classList.add('active');
+      dropdown.classList.add('show');
+    }
+  });
+  btn.addEventListener('pointerenter', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const anyOpen = document.querySelector('.dropdown.active, .dropdown.show');
+    const dropdown = btn.closest('.dropdown');
+    if (anyOpen && dropdown && anyOpen !== dropdown) {
+      closeAllDropdowns();
+      dropdown.classList.add('active');
+      dropdown.classList.add('show');
+    }
+  });
+});
+
+document.querySelectorAll('.dropdown-content button').forEach(itemBtn => {
+  itemBtn.addEventListener('click', () => {
+    closeAllDropdowns();
+    if (typeof itemBtn.blur === 'function') itemBtn.blur();
+  });
+});
+
+[['menuGroupBtn', () => groupSelection()], ['menuUngroupBtn', () => ungroupSelection()],
+ ['menuDuplicateBtn', () => duplicateSelection()], ['menuDeleteBtn', () => deleteSelection()]].forEach(([id, fn]) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener('click', fn);
+});
+
+window.addEventListener('pointerdown', (e) => {
+  if (!e.target || !e.target.closest || !e.target.closest('.dropdown')) {
+    closeAllDropdowns();
+  }
+  if (quickAddMenu && quickAddMenu.classList.contains('open')) {
+    const inQa = e.target && e.target.closest && (
+      e.target.closest('#quickAddMenu') ||
+      e.target.closest('#quickAddTriggerBtn') ||
+      e.target.closest('#leftQuickAddBtn')
+    );
+    if (!inQa) closeQuickAddMenu();
+  }
+});
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b2f33);
+
+const perspCam = new THREE.PerspectiveCamera(50, wrap.clientWidth / wrap.clientHeight, 0.5, 15000);
+perspCam.position.set(180, 160, 260);
+
+// Camara ortografica para las vistas Frente/Atras/Izquierda/Derecha/Arriba/
+// Abajo -- sin la distorsion de perspectiva, para que sirvan de verdad para
+// alinear cosas ("disenios perfectos"), no solo la vista libre en 3D.
+const ORTHO_HALF_HEIGHT = 220;
+const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+
+// Camaras fijas para el modo "4 vistas a la vez" (como Cinema4D): a
+// diferencia de orthoCam (que se reposiciona segun la vista elegida en modo
+// de una sola vista), estas quedan quietas en Frente/Izquierda/Arriba para
+// que las cuatro vistas se vean todas juntas y a la vez.
+const gridFrontCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+const gridLeftCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+const gridTopCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 15000);
+
+let activeCamera = perspCam;
+let fourViewMode = false;
+let currentViewKey = 'perspective';
+let activeQuadrant = 'tl';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+wrap.appendChild(renderer.domElement);
+
+// Generador de mapas de entorno (HDRI) -- convierte la imagen panoramica
+// cargada por el usuario o los estudios procedurales en reflejos/iluminacion PBR.
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+pmremGenerator.compileEquirectangularShader();
+let currentEnvRenderTarget = null; // HDR externo cargado por el usuario
+let currentStudioRenderTarget = null; // Entorno de estudio PBR integrado
+
+const BASE_DIR_INTENSITY = 1.5;
+const BASE_FILL_INTENSITY = 0.55;
+const BASE_HEMI_INTENSITY = 0.35;
+const BASE_AMBIENT_INTENSITY = 0.35;
+const dirLight = new THREE.DirectionalLight(0xffffff, BASE_DIR_INTENSITY);
+dirLight.position.set(600, 1100, 750);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.width = 2048;
+dirLight.shadow.mapSize.height = 2048;
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 5000;
+const shadowDist = 1200;
+dirLight.shadow.camera.left = -shadowDist;
+dirLight.shadow.camera.right = shadowDist;
+dirLight.shadow.camera.top = shadowDist;
+dirLight.shadow.camera.bottom = -shadowDist;
+dirLight.shadow.bias = -0.0005;
+scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight(0xbcd0ff, BASE_FILL_INTENSITY);
+fillLight.position.set(-140, 80, -130);
+scene.add(fillLight);
+
+const hemiLight = new THREE.HemisphereLight(0xe4eeff, 0x222630, BASE_HEMI_INTENSITY);
+scene.add(hemiLight);
+
+const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
+scene.add(ambientLight);
+
+const groundGeo = new THREE.PlaneGeometry(4000, 4000);
+const groundMat = new THREE.ShadowMaterial({ opacity: 0.25 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.1;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Grilla de 2400 x 2400 mm (2.4 m x 2.4 m), cada cuadro = 50 mm (5 cm)
+const grid = new THREE.GridHelper(2400, 48, 0x5c626a, 0x363a40);
+scene.add(grid);
+
+const orbit = new OrbitControls(perspCam, renderer.domElement);
+orbit.target.set(0, 20, 0);
+orbit.enableDamping = true;
+
+const transform = new TransformControls(perspCam, renderer.domElement);
+let stickerMoveId = null; // pieza cuya calcomanía se está moviendo
+const centerLines = createGuideLines(scene); // guías de centro (como InDesign)
+transform.size = 1.3;
+const transformHelper = transform.getHelper ? transform.getHelper() : transform;
+scene.add(transformHelper);
+transform.addEventListener('dragging-changed', (e) => {
+  orbit.enabled = !e.value;
+  if (!e.value) pushHistory(); // se soltó el gizmo: guardar el estado nuevo para poder deshacerlo
+});
+
+const DEFAULT_COLOR = 0xe0762f;
+
+const sceneObjects = new Map(); // id -> { id, kind, mesh, visible }
+let objIdCounter = 1;
+let selectedId = null;
+let toolMode = 'translate'; // 'translate' | 'rotate' | 'scale' | 'sculpt'
+
+// Seleccion multiple en el panel de Objetos (checkboxes), aparte de
+// `selectedId` (la seleccion "de edicion", una sola figura a la vez) -- solo
+// sirve para juntar varias figuras sueltas en un Nulo nuevo de un solo toque
+// (ver createGroupFromIds() mas abajo). Pedido de Andres: "no tener tantos
+// simetria [separados]" -- agrupando primero varias figuras y aplicando
+// despues UNA Simetria/Clonador sobre el grupo entero (eso ya funciona,
+// ver deepCloneSubtree/mirrorEntrySubtreeInPlace).
+const multiSelectedIds = new Set();
+// Cache del id del Nulo compartido "Pelo" (ver getOrCreateHairGroup() mas
+// abajo) -- se resetea a null cada vez que se reconstruye la escena entera
+// (rebuildSceneFrom, deshacer/rehacer y guardar/abrir) para que se vuelva a
+// buscar por su marca `isHairGroup` en vez de arrastrar un id viejo.
+let hairGroupId = null;
+// Arrastrar filas del panel de Objetos con el lapiz/dedo (agarre "⠿" en
+// Acciones, ver renderRow() mas abajo) -- pedido de Andres para reordenar y
+// re-agrupar sin tener que tocar 🔗/🔓/⬆️/⬇️ una por una. `rowDrag` guarda el
+// estado del arrastre en curso (null cuando no se esta arrastrando nada);
+// ver startRowDrag()/updateDragTarget()/finishRowDrag()/moveEntryTo() mas
+// abajo.
+let rowDrag = null;
+
+const KIND_LABEL = {
+  cube: '🧊 Cubo', sphere: '⚪ Esfera', cylinder: '🥫 Cilindro',
+  cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide',
+  capsule: '💊 Cápsula', pipe: '⭕ Tubo Hueco', pyramid: '📐 Pirámide',
+  disc: '💿 Disco', platonic: '💎 Platónico', null: '🗂️ Grupo (Nulo)',
+  hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo',
+  extrude: '📐 Extrusión', text: '🔤 Texto 3D',
+  boolean: '✂️ Booleano', subdiv: '✨ Subdividido', loft: '⛵ Loft',
+  'light-point': '💡 Luz Puntual', 'light-spot': '🔦 Luz Foco', decal: '🏷️ Calcomanía'
+};
+
+// Una luz (Puntual/Foco) no tiene superficie ni volumen -- igual que un
+// Nulo, no cuenta para Lista de Piezas/exportar OBJ, no se puede esculpir,
+// y sus tiradores de Escalar no tienen sentido (ya los excluye solo el
+// chequeo de "!entry.mesh.geometry" que ya existe en varios lugares, porque
+// el nodo de una luz es un THREE.Group sin geometria propia -- igual que un
+// Nulo). Centralizado para los lugares que sí necesitan distinguirla a
+// propósito de un Nulo (Lista de Piezas, exportar OBJ).
+function isLightKind(kind) {
+  return kind === 'light-point' || kind === 'light-spot';
+}
+
+// El slider de "Intensidad" en Atributos usa numeros comodos y familiares
+// (por defecto 60/80, hasta 300) pensados como si esta luz no se apagara
+// con la distancia -- pero THREE.PointLight/THREE.SpotLight en esta
+// version de three.js SIEMPRE usan unidades fotometricas reales (candela),
+// que se dividen por la distancia AL CUADRADO (ley de la inversa del
+// cuadrado). Como toda esta app trabaja en milimetros con figuras de
+// decenas/cientos de mm, esa division deja practicamente CERO luz visible
+// con numeros como 60-300 (Andres las probo en su celular: subio todos los
+// sliders al maximo y no vio ningun cambio -- se confirmo con una prueba
+// midiendo el color renderizado real, no solo el valor guardado). Esta
+// constante convierte el numero "comodo" del slider a las unidades reales
+// que necesita el motor 3D, sin tener que exponerle a Andres numeros como
+// "12000" en la interfaz. Calibrado a ojo (ver /tmp en el historial de
+// pruebas) para que el valor por defecto ya se note claramente a una
+// distancia tipica (unas pocas decenas de mm) sin quemar la imagen a blanco.
+const LIGHT_INTENSITY_SCALE = 50;
+
+// 'spline' (curva editable, sin generador aplicado todavia) y 'lathe' (ya
+// convertida en un solido de revolucion) comparten con 'hair' el mismo
+// mecanismo de fondo: su geometria no sale de una formula fija (como un
+// cubo o una esfera), sino que hay que guardarla/reconstruirla entera --
+// asi que en todos los lugares donde el codigo ya sabia tratar 'hair'
+// distinto (clonar, guardar/deshacer, exportar), se trata igual a estos
+// tipos ('lathe' y 'tube', ambos generados a partir de una curva). Funcion
+// centralizada para no repetir la lista en cada lugar.
+function isCustomGeomKind(kind) {
+  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft';
+}
+
+// "let" (no "const"): los deslizadores de grosor en la barra de contexto
+// del modo Pelo cambian estos valores en vivo (ver hairRootRadiusInput /
+// hairTipRadiusInput mas abajo), asi el usuario controla que tan grueso
+// sale cada trazo nuevo -- antes estaban fijos y por eso el pelo se veia
+// siempre igual de grueso ("como ramas").
+let HAIR_ROOT_RADIUS = 4;
+let HAIR_TIP_RADIUS = 0.6;
+const HAIR_DEFAULT_COLOR = 0x3b2415;
+const HAIR_MIN_SPACING = 4; // unidades: no agregar un punto nuevo del trazo si esta muy cerca del anterior
+const SPLINE_DEFAULT_COLOR = 0x4fa8e8; // celeste: para distinguir la curva "de guia" de una figura solida
+const SPLINE_PREVIEW_RADIUS = 3; // grosor (mm) del tubo delgado que representa la curva antes de aplicar un generador
+const TUBE_DEFAULT_ROOT_RADIUS = 14; // grosor por defecto al aplicar el generador Tubo (mango/asa/marco tipico)
+const TUBE_DEFAULT_TIP_RADIUS = 14;
+const TUBE_DEFAULT_RADIAL_SEGMENTS = 10;
+const EXTRUDE_DEFAULT_DEPTH = 18; // el espesor de tablero de siempre
+const EXTRUDE_DEFAULT_BEVEL_SIZE = 2;
+
+// --- Texto 3D: varias tipografias para elegir (pedido explicito: "varias
+// fuentes para elegir", no una sola por defecto) -- son los clasicos .json
+// "typeface" que ya trae three.js de ejemplo, cada uno con su contorno de
+// letras ya vectorizado (no hace falta convertir nada nuevo). Se precargan
+// todas apenas arranca la app, en paralelo y sin bloquear el resto, para
+// que despues cambiar de fuente en Atributos sea instantaneo.
+const FONT_SOURCES = {
+  helvetiker: { label: 'Redonda', url: './vendor/fonts/helvetiker_regular.typeface.json' },
+  helvetiker_bold: { label: 'Redonda Negrita', url: './vendor/fonts/helvetiker_bold.typeface.json' },
+  optimer: { label: 'Geométrica', url: './vendor/fonts/optimer_regular.typeface.json' },
+  gentilis: { label: 'Clásica', url: './vendor/fonts/gentilis_regular.typeface.json' },
+  droid_sans: { label: 'Moderna', url: './vendor/fonts/droid_sans_regular.typeface.json' },
+};
+const TEXT_DEFAULT_FONT = 'helvetiker';
+const TEXT_DEFAULT_TEXT = 'Hola';
+const TEXT_DEFAULT_SIZE = 60;
+const TEXT_DEFAULT_DEPTH = 20;
+const TEXT_DEFAULT_BEVEL_SIZE = 1.5;
+
+const fontLoader = new FontLoader();
+const fontCache = {};        // fontKey -> Font ya cargada
+const fontLoadPromises = {}; // fontKey -> Promise (para no pedirla dos veces)
+function loadFont(key) {
+  const src = FONT_SOURCES[key] ? key : TEXT_DEFAULT_FONT;
+  if (fontCache[src]) return Promise.resolve(fontCache[src]);
+  if (fontLoadPromises[src]) return fontLoadPromises[src];
+  fontLoadPromises[src] = new Promise((resolve) => {
+    fontLoader.load(FONT_SOURCES[src].url, (font) => { fontCache[src] = font; resolve(font); },
+      undefined, (err) => { console.error('No se pudo cargar la tipografia', src, err); resolve(null); });
+  });
+  return fontLoadPromises[src];
+}
+Object.keys(FONT_SOURCES).forEach(k => loadFont(k)); // precarga de entrada, en paralelo
+
+// Arma la geometria 3D de un texto con la tipografia ya cargada -- si la
+// tipografia pedida todavia no esta lista, devuelve una geometria vacia (el
+// llamador se encarga de reconstruir de nuevo cuando termine de cargar).
+function buildTextGeometry(text, fontKey, size, depth, bevelEnabled, bevelSize) {
+  const font = fontCache[fontKey] || fontCache[TEXT_DEFAULT_FONT];
+  if (!font || !text) return new THREE.BufferGeometry();
+  const geo = new TextGeometry(text, {
+    font, size, depth, curveSegments: 8,
+    bevelEnabled: !!bevelEnabled,
+    bevelThickness: bevelEnabled ? bevelSize : 0,
+    bevelSize: bevelEnabled ? bevelSize : 0,
+    bevelSegments: 2,
+  });
+  geo.computeBoundingBox();
+  // El texto arranca con su origen en la esquina inferior izquierda de la
+  // primera letra -- se centra en su propio medio para que el gizmo y los
+  // tiradores queden en el centro, igual que en cualquier otra figura.
+  const bb = geo.boundingBox;
+  geo.translate(-(bb.max.x + bb.min.x) / 2, -(bb.max.y + bb.min.y) / 2, -(bb.max.z + bb.min.z) / 2);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Arma un tubo afinado (grueso en la raiz, fino en la punta) que pasa por
+// "points" -- mismo metodo que usa THREE.TubeGeometry por dentro
+// (computeFrenetFrames para no torcerse), pero con el radio variando a lo
+// largo de la curva en vez de ser fijo, para que se vea como un pelo de
+// verdad y no como un fideo.
+function buildTaperedTubeGeometry(points, rootRadius, tipRadius, radialSegments = 6) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const segs = Math.max(6, (points.length - 1) * 3);
+  const frames = curve.computeFrenetFrames(segs, false);
+  const vertices = [];
+  const normals = [];
+  const uvs = [];
+  const indices = [];
+  const P = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    curve.getPointAt(u, P);
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+    const r = rootRadius + (tipRadius - rootRadius) * u;
+    for (let j = 0; j <= radialSegments; j++) {
+      const v = (j / radialSegments) * Math.PI * 2;
+      const sin = Math.sin(v), cos = -Math.cos(v);
+      normal.set(cos * N.x + sin * B.x, cos * N.y + sin * B.y, cos * N.z + sin * B.z).normalize();
+      normals.push(normal.x, normal.y, normal.z);
+      vertices.push(P.x + r * normal.x, P.y + r * normal.y, P.z + r * normal.z);
+      uvs.push(u, j / radialSegments);
+    }
+  }
+
+  for (let j = 1; j <= segs; j++) {
+    for (let i = 1; i <= radialSegments; i++) {
+      const a = (radialSegments + 1) * (j - 1) + (i - 1);
+      const b = (radialSegments + 1) * j + (i - 1);
+      const c = (radialSegments + 1) * j + i;
+      const d = (radialSegments + 1) * (j - 1) + i;
+      indices.push(a, b, d);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setIndex(indices);
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+// Recorre 'points' (una lista de puntos con .clone(), Vector2 o Vector3)
+// tramo por tramo y arma una lista MAS FINA de puntos siguiendo el
+// contorno: por defecto pasa LISO (Catmull-Rom, bisel redondo) por cada
+// punto, pero si 'sharp[i]' es true para uno de los dos puntos de un
+// tramo, ESE tramo sale como linea RECTA -- asi un punto marcado "esquina
+// dura" no se redondea, igual que el punto "corner" de un editor de
+// vectores tipo Illustrator (a diferencia del punto "smooth" que sigue
+// curvando liso). Sirve tanto para la linea guia de la Curva como para el
+// contorno que arma la Extrusion -- por eso trabaja en generico, no sabe
+// nada de "spline" ni de "extrude".
+function sampleCurveWithCorners(points, closed, sharp, samplesPerSeg) {
+  const n = points.length;
+  if (n < 2) return points.map(p => p.clone());
+  samplesPerSeg = samplesPerSeg || 8;
+  const at = (i) => closed ? points[((i % n) + n) % n] : points[Math.max(0, Math.min(n - 1, i))];
+  const isSharp = (i) => !!(sharp && sharp[((i % n) + n) % n]);
+  const segCount = closed ? n : n - 1;
+  const out = [];
+  for (let i = 0; i < segCount; i++) {
+    const p0 = at(i), p1 = at(i + 1);
+    if (isSharp(i) || isSharp(i + 1)) {
+      // Esquina dura de cualquiera de los dos extremos del tramo: recto.
+      out.push(p0.clone());
+    } else {
+      // Los dos extremos son "lisos": se arma un Catmull-Rom local con los
+      // 2 vecinos de cada lado y se toma SOLO el tramo del medio (p0->p1),
+      // que corresponde a t en [1/3, 2/3) cuando se le pasan 4 puntos.
+      const local = new THREE.CatmullRomCurve3([at(i - 1).clone(), p0.clone(), p1.clone(), at(i + 2).clone()], false);
+      for (let s = 0; s < samplesPerSeg; s++) {
+        out.push(local.getPoint((1 / 3) + (s / samplesPerSeg) * (1 / 3)));
+      }
+    }
+  }
+  out.push((closed ? at(0) : at(segCount)).clone());
+  return out;
+}
+
+// Una Curva/Spline TODAVIA SIN CONVERTIR no es una figura solida de verdad
+// -- es solo una guia, igual que en Cinema4D/Blender se ve como una linea
+// finita, no como un tubo grueso. Esta funcion arma esa geometria de linea
+// (suavizada con el mismo Catmull-Rom que ya usa el resto del Spline,
+// salvo en los puntos marcados como "esquina dura" via 'sharp' -- ver
+// sampleCurveWithCorners); "closed" la cierra en loop (para poder usarla
+// con el generador de Extrusion). Se usa tanto para el trazo en
+// construccion como para el objeto 'spline' ya terminado -- y se vuelve a
+// llamar cada vez que se arrastra/agrega/saca un punto o se cambia si un
+// punto es esquina dura o lisa.
+function buildSplineLineGeometry(points, closed, sharp) {
+  if (!points || points.length < 2) {
+    const pts = points && points.length === 1 ? [points[0].clone(), points[0].clone()] : [];
+    return new THREE.BufferGeometry().setFromPoints(pts);
+  }
+  const spaced = sampleCurveWithCorners(points, !!closed, sharp, 8);
+  return new THREE.BufferGeometry().setFromPoints(spaced);
+}
+
+// Crea el objeto THREE.Line de una Curva a partir de su geometria ya armada
+// -- centraliza el material para que el trazo en construccion, el objeto
+// terminado y la reconstruccion al deshacer/clonar se vean siempre igual.
+function buildSplineLineObject(geo, colorHex) {
+  const mat = new THREE.LineBasicMaterial({ color: colorHex != null ? colorHex : SPLINE_DEFAULT_COLOR });
+  return new THREE.Line(geo, mat);
+}
+
+// Un Pelo no tiene una "forma de fabrica" como un cubo o una esfera -- su
+// geometria sale entera del trazo dibujado. Para poder reconstruirlo (al
+// deshacer/rehacer, abrir un proyecto guardado, o clonarlo) se guarda/
+// restaura el buffer completo (posiciones, normales, uvs, indice), no solo
+// un puñado de parametros.
+function serializeGeometry(geo) {
+  return {
+    position: Array.from(geo.attributes.position.array),
+    // Una Curva/Spline sin convertir se ve ahora como THREE.Line/LineLoop --
+    // esa geometria solo tiene atributo "position" (sin normal/uv), a
+    // diferencia de un solido de verdad. Se guarda null en ese caso.
+    normal: geo.attributes.normal ? Array.from(geo.attributes.normal.array) : null,
+    uv: geo.attributes.uv ? Array.from(geo.attributes.uv.array) : null,
+    index: geo.index ? Array.from(geo.index.array) : null
+  };
+}
+
+function geometryFromSerialized(data) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(data.position, 3));
+  if (data.normal) geo.setAttribute('normal', new THREE.Float32BufferAttribute(data.normal, 3));
+  if (data.uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
+  if (data.index) geo.setIndex(data.index);
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+const PRIM_SPECS = {
+  cube: {
+    defaults: { segX: 12, segY: 12, segZ: 12 },
+    build: (p) => new THREE.BoxGeometry(66, 66, 66, p.segX, p.segY, p.segZ),
+    fields: [
+      { key: 'segX', label: 'Segmentos X', min: 1, max: 32, step: 1 },
+      { key: 'segY', label: 'Segmentos Y', min: 1, max: 32, step: 1 },
+      { key: 'segZ', label: 'Segmentos Z', min: 1, max: 32, step: 1 }
+    ]
+  },
+  sphere: {
+    defaults: { radius: 42, widthSegs: 48, heightSegs: 36 },
+    build: (p) => new THREE.SphereGeometry(p.radius, p.widthSegs, p.heightSegs),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 4, max: 200, step: 1 },
+      { key: 'widthSegs', label: 'Seg. Ancho', min: 6, max: 64, step: 1 },
+      { key: 'heightSegs', label: 'Seg. Alto', min: 4, max: 48, step: 1 }
+    ]
+  },
+  cylinder: {
+    defaults: { radiusTop: 36, radiusBottom: 36, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    build: (p) => new THREE.CylinderGeometry(p.radiusTop, p.radiusBottom, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
+    fields: [
+      { key: 'radiusTop', label: 'Radio Sup. (mm)', min: 0, max: 200, step: 1 },
+      { key: 'radiusBottom', label: 'Radio Inf. (mm)', min: 0, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'openEnded', label: 'Hueco (sin tapas)', type: 'checkbox' }
+    ]
+  },
+  cone: {
+    defaults: { radius: 42, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    build: (p) => new THREE.ConeGeometry(p.radius, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 2, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'openEnded', label: 'Sin base', type: 'checkbox' }
+    ]
+  },
+  torus: {
+    defaults: { radius: 42, tube: 15, radialSegs: 24, tubularSegs: 64 },
+    build: (p) => new THREE.TorusGeometry(p.radius, p.tube, p.radialSegs, p.tubularSegs),
+    fields: [
+      { key: 'radius', label: 'Radio Mayor (mm)', min: 6, max: 200, step: 1 },
+      { key: 'tube', label: 'Grosor Aro (mm)', min: 1, max: 80, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Sección', min: 4, max: 48, step: 1 },
+      { key: 'tubularSegs', label: 'Seg. Aro', min: 8, max: 96, step: 1 }
+    ]
+  },
+  plane: {
+    defaults: { segW: 24, segH: 24 },
+    build: (p) => new THREE.PlaneGeometry(90, 90, p.segW, p.segH),
+    fields: [
+      { key: 'segW', label: 'Subdiv. X', min: 1, max: 64, step: 1 },
+      { key: 'segH', label: 'Subdiv. Y', min: 1, max: 64, step: 1 }
+    ]
+  },
+  capsule: {
+    defaults: { radius: 22, length: 44, capSegs: 8, radialSegs: 24 },
+    build: (p) => new THREE.CapsuleGeometry(p.radius, p.length, p.capSegs, p.radialSegs),
+    fields: [
+      { key: 'radius', label: 'Radio (mm)', min: 2, max: 150, step: 1 },
+      { key: 'length', label: 'Largo Cuerpo (mm)', min: 0, max: 250, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 6, max: 48, step: 1 }
+    ]
+  },
+  pipe: {
+    defaults: { outerRadius: 42, innerRadius: 24, height: 70, radialSegs: 32 },
+    build: (p) => buildPipeGeometry(p.outerRadius, p.innerRadius, p.height, p.radialSegs),
+    fields: [
+      { key: 'outerRadius', label: 'Radio Exterior (mm)', min: 4, max: 200, step: 1 },
+      { key: 'innerRadius', label: 'Radio Interior (mm)', min: 1, max: 190, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 }
+    ]
+  },
+  pyramid: {
+    defaults: { radius: 44, height: 78, sides: 4 },
+    build: (p) => {
+      const s = Math.max(3, Math.round(p.sides));
+      const g = new THREE.ConeGeometry(p.radius, p.height, s, 1);
+      if (s === 4) g.rotateY(Math.PI / 4);
+      return g;
+    },
+    fields: [
+      { key: 'radius', label: 'Radio Base (mm)', min: 4, max: 200, step: 1 },
+      { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
+      { key: 'sides', label: 'Lados', min: 3, max: 12, step: 1 }
+    ]
+  },
+  disc: {
+    defaults: { outerRadius: 45, innerRadius: 0, segs: 32 },
+    build: (p) => {
+      const segs = Math.max(3, Math.round(p.segs));
+      const g = p.innerRadius > 0
+        ? new THREE.RingGeometry(Math.min(p.innerRadius, p.outerRadius - 1), p.outerRadius, segs)
+        : new THREE.CircleGeometry(p.outerRadius, segs);
+      g.rotateX(-Math.PI / 2);
+      return g;
+    },
+    fields: [
+      { key: 'outerRadius', label: 'Radio Ext. (mm)', min: 4, max: 250, step: 1 },
+      { key: 'innerRadius', label: 'Hueco Int. (0=lleno)', min: 0, max: 200, step: 1 },
+      { key: 'segs', label: 'Segmentos', min: 3, max: 64, step: 1 }
+    ]
+  },
+  platonic: {
+    defaults: { shape: 'icosa', radius: 42, detail: 0 },
+    build: (p) => {
+      const d = Math.max(0, Math.min(3, Math.round(p.detail)));
+      if (p.shape === 'tetra') return new THREE.TetrahedronGeometry(p.radius, d);
+      if (p.shape === 'octa') return new THREE.OctahedronGeometry(p.radius, d);
+      if (p.shape === 'dodeca') return new THREE.DodecahedronGeometry(p.radius, d);
+      return new THREE.IcosahedronGeometry(p.radius, d);
+    },
+    fields: [
+      { key: 'shape', label: 'Poliedro', type: 'select', options: [
+        { value: 'tetra', label: 'Tetraedro (4 caras)' },
+        { value: 'octa', label: 'Octaedro (8 caras)' },
+        { value: 'dodeca', label: 'Dodecaedro (12 caras)' },
+        { value: 'icosa', label: 'Icosaedro (20 caras)' }
+      ]},
+      { key: 'radius', label: 'Radio (mm)', min: 4, max: 200, step: 1 },
+      { key: 'detail', label: 'Subdivisión', min: 0, max: 3, step: 1 }
+    ]
+  }
+};
+
+function resolvePrimParams(kind, primParams) {
+  const spec = PRIM_SPECS[kind];
+  if (!spec) return null;
+  return { ...spec.defaults, ...(primParams || {}) };
+}
+
+function geometryFor(kind, primParams) {
+  if (kind === 'decal') return new THREE.PlaneGeometry(100, 100, 1, 1);
+  const spec = PRIM_SPECS[kind] || PRIM_SPECS.cube;
+  return spec.build(resolvePrimParams(kind in PRIM_SPECS ? kind : 'cube', primParams));
+}
+
+// Crea el Object3D (o Mesh) de una figura, mas el objeto que de verdad se
+// usa para detectar el toque (pickMesh) -- para una figura normal son lo
+// mismo; para un Nulo, "node" es el grupo vacio que se mueve/rota/escala
+// (y que arrastra con el a todo lo que se agrupe adentro), y "pickMesh" es
+// una esfera invisible mas grande, para poder tocarlo comodo con el dedo.
+// Ícono chico (octaedro) que representa a una luz en el visor -- las luces
+// de three.js no tienen ninguna geometría visible propia, así que sin esto
+// serían invisibles/imposibles de encontrar y seleccionar en la escena.
+// Se colorea con el mismo color de la luz para reconocerla de un vistazo.
+function buildLightIconMesh(colorHex) {
+  const icon = new THREE.Mesh(
+    new THREE.OctahedronGeometry(9, 0),
+    new THREE.MeshBasicMaterial({ color: colorHex, wireframe: true, depthTest: false })
+  );
+  icon.renderOrder = 999; // se ve siempre por encima de la figura, como un ícono de UI
+  return icon;
+}
+
+function buildObject(kind, colorHex, extra) {
+  if (kind === 'null') {
+    const group = new THREE.Object3D();
+    const axes = new THREE.AxesHelper(28);
+    group.add(axes);
+    const hitMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(18, 8, 6),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    group.add(hitMesh);
+    return { node: group, pickMesh: hitMesh };
+  }
+
+  if (kind === 'light-point' || kind === 'light-spot') {
+    const lc = (extra && extra.lightColor != null) ? extra.lightColor : 0xffe9b3;
+    const intensity = (extra && extra.lightIntensity != null) ? extra.lightIntensity : (kind === 'light-point' ? 60 : 80);
+    const castShadow = extra && extra.lightCastShadow != null ? !!extra.lightCastShadow : false;
+    const group = new THREE.Object3D();
+    const icon = buildLightIconMesh(lc);
+    group.add(icon);
+    // Esfera invisible más grande que el ícono, para que sea cómodo tocarla
+    // con el dedo/lápiz (mismo criterio que el pickMesh de un Nulo).
+    const hitMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(16, 8, 6),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    group.add(hitMesh);
+
+    let light;
+    if (kind === 'light-point') {
+      const distance = (extra && extra.lightDistance != null) ? extra.lightDistance : 0;
+      const decay = (extra && extra.lightDecay != null) ? extra.lightDecay : 2;
+      light = new THREE.PointLight(lc, intensity * LIGHT_INTENSITY_SCALE, distance, decay);
+    } else {
+      const distance = (extra && extra.lightDistance != null) ? extra.lightDistance : 0;
+      const decay = (extra && extra.lightDecay != null) ? extra.lightDecay : 2;
+      const angleDeg = (extra && extra.lightAngle != null) ? extra.lightAngle : 35;
+      const penumbra = (extra && extra.lightPenumbra != null) ? extra.lightPenumbra : 0.3;
+      light = new THREE.SpotLight(lc, intensity * LIGHT_INTENSITY_SCALE, distance, THREE.MathUtils.degToRad(angleDeg), penumbra, decay);
+      // El objetivo (hacia dónde apunta) es un hijo del propio grupo, a una
+      // distancia fija "hacia abajo" en su espacio LOCAL -- así, rotar el
+      // grupo con el gizmo de Rotar apunta la luz, sin necesitar un target
+      // aparte que el usuario tenga que mover a mano (como en three.js por
+      // defecto, donde el target vive suelto en (0,0,0) si no se lo mueve).
+      const target = new THREE.Object3D();
+      target.position.set(0, -100, 0);
+      group.add(target);
+      light.target = target;
+    }
+    light.castShadow = castShadow;
+    if (castShadow) {
+      light.shadow.mapSize.width = 512;
+      light.shadow.mapSize.height = 512;
+      light.shadow.bias = -0.001;
+    }
+    group.add(light);
+    group.userData.light = light; // acceso directo sin recorrer children
+    group.userData.icon = icon; // para poder recolorear el icono en vivo
+    return { node: group, pickMesh: hitMesh };
+  }
+
+  const roughness = (extra && extra.roughness != null) ? extra.roughness : (kind === 'hair' ? 0.6 : 0.5);
+  const metalness = (extra && extra.metalness != null) ? extra.metalness : 0.05;
+  const opacity = (extra && extra.opacity != null) ? extra.opacity : 1.0;
+  const wireframe = (extra && extra.wireframe != null) ? !!extra.wireframe : false;
+
+  if (kind === 'spline') {
+    // Una Curva sin convertir todavia no es un solido -- se ve como una
+    // linea fina (THREE.Line), no como una malla con caras. El estado
+    // "cerrada" ya viene horneado en la geometria guardada/serializada.
+    const geo = extra && extra.geometryData ? geometryFromSerialized(extra.geometryData) : new THREE.BufferGeometry();
+    const line = buildSplineLineObject(geo, colorHex);
+    return { node: line, pickMesh: line };
+  }
+
+  if (isCustomGeomKind(kind)) {
+    const geo = extra && extra.geometryData ? geometryFromSerialized(extra.geometryData) : new THREE.BufferGeometry();
+    const defaultColor = kind === 'hair' ? HAIR_DEFAULT_COLOR : (kind === 'spline' ? SPLINE_DEFAULT_COLOR : DEFAULT_COLOR);
+    const mat = new THREE.MeshPhysicalMaterial({
+      color: colorHex != null ? colorHex : defaultColor,
+      roughness, metalness, opacity,
+      transparent: opacity < 1,
+      wireframe,
+      side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return { node: mesh, pickMesh: mesh };
+  }
+
+  const primParams = extra && extra.primParams ? { ...extra.primParams } : undefined;
+  const geo = geometryFor(kind, primParams);
+  const openSurface = kind === 'plane' || kind === 'decal' || kind === 'disc' || !!(primParams && primParams.openEnded);
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: colorHex != null ? colorHex : DEFAULT_COLOR,
+    roughness, metalness, opacity,
+    transparent: opacity < 1,
+    wireframe,
+    side: openSurface ? THREE.DoubleSide : THREE.FrontSide
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return { node: mesh, pickMesh: mesh };
+}
+
+let placeAngle = 0;
+let placeCount = 0;
+function nextPlacement() {
+  if (placeCount === 0) { placeCount++; return { x: 0, y: 0, z: 0 }; }
+  placeCount++;
+  const radius = 110;
+  const p = { x: Math.cos(placeAngle) * radius, y: 0, z: Math.sin(placeAngle) * radius };
+  placeAngle += Math.PI / 3;
+  return p;
+}
+
+function ensureObjectModeForInsert() {
+  if (typeof toolMode !== 'undefined' &&
+      (toolMode === 'edit' || toolMode === 'rig' || toolMode === 'sculpt' || toolMode === 'spline' || toolMode === 'hair')) {
+    setMode(lastObjectTransformMode || 'translate');
+  }
+}
+
+function addSplinePreset(presetKey) {
+  const spec = SPLINE_PRESETS[presetKey];
+  if (!spec) return;
+  ensureObjectModeForInsert();
+  const splineParams = resolveSplineParams(presetKey, {});
+  const data = generateSplinePresetData(presetKey, splineParams);
+  if (!data) return;
+
+  const geo = buildSplineLineGeometry(data.points, data.closed, data.sharp);
+  const mesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
+  const pos = nextPlacement();
+  mesh.position.set(pos.x, pos.y, pos.z);
+  scene.add(mesh);
+
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null,
+    sculpted: false, name: '➰ ' + spec.label, collapsed: false,
+    splinePoints: data.points, closed: !!data.closed, splineSharp: data.sharp,
+    splinePreset: presetKey, splineParams
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+function addBoardPreset(boardKey) {
+  const spec = BOARD_PRESETS[boardKey];
+  if (!spec) return;
+  ensureObjectModeForInsert();
+  const built = buildObject('cube', spec.color, { roughness: 0.62, metalness: 0.02, primParams: { segX: 1, segY: 1, segZ: 1 } });
+  // BoxGeometry(66, 66, 66) scaled to exact mm dimensions (w, h, d)
+  built.node.scale.set(spec.w / 66, spec.h / 66, spec.d / 66);
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, spec.h * 0.5, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: null, sculpted: false,
+    name: spec.label, collapsed: false,
+    primParams: { segX: 1, segY: 1, segZ: 1 },
+    texLib: 'madera', texTiles: 2, texBump: 0.18
+  });
+  const entry = sceneObjects.get(id);
+  syncEntryMaterialFX(entry, getFrontMaterial);
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+function addPrimitive(kind) {
+  if (kind === 'mono-guide') { showMonoGuide(0); return; }
+  if (kind === 'mono' || kind === 'mono-cube') { ensureObjectModeForInsert(); addMono(kind); return; }
+  if (kind && kind.startsWith('board-')) { addBoardPreset(kind); return; }
+  if (kind && kind.startsWith('spline-')) { addSplinePreset(kind); return; }
+  ensureObjectModeForInsert();
+  if (kind === 'text') { addTextPrimitive(); return; }
+  if (kind === 'light-point' || kind === 'light-spot') { addLight(kind); return; }
+  const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
+  const built = buildObject(kind, undefined, { primParams });
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, pos.y, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, primParams });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+// Agregar una luz (Puntual o Foco): a diferencia de una primitiva, guarda
+// ademas sus propios parametros (color/intensidad/alcance/etc.) sueltos en
+// la entry -- igual patron que clonerCount/symAxis en otros modificadores --
+// para poder seguir editandolos en vivo desde Atributos despues de creada.
+function addLight(kind) {
+  // Antes de agregar la luz nueva -- que ya deja seleccionada a ELLA misma
+  // al final de esta funcion (ver selectObject(id) mas abajo) -- se guarda
+  // que habia seleccionado antes, si habia algo: es el candidato mas
+  // probable a ser lo que Andres quiere iluminar.
+  const previousSelection = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const defaults = kind === 'light-point'
+    ? { lightColor: 0xffe9b3, lightIntensity: 60, lightDistance: 0, lightDecay: 2, lightCastShadow: false }
+    : { lightColor: 0xffe9b3, lightIntensity: 80, lightDistance: 0, lightDecay: 2, lightAngle: 35, lightPenumbra: 0.3, lightCastShadow: false };
+  const built = buildObject(kind, undefined, defaults);
+  const pos = nextPlacement();
+  pos.y = 120; // arranca en alto, como cualquier lampara -- a ras del piso queda raro/confuso
+  built.node.position.set(pos.x, pos.y, pos.z);
+  if (kind === 'light-spot') {
+    // Una Luz Foco que no apunta a nada es indistinguible de una que no
+    // funciona -- antes SIEMPRE arrancaba con la misma rotacion fija
+    // (medio hacia abajo/adelante en Z+), que solo por casualidad apuntaba
+    // cerca de una figura. Ahora, si habia algo seleccionado antes de
+    // agregar la luz, apunta directo hacia ese objeto (el caso normal:
+    // seleccionaste la figura que queres iluminar y despues agregaste la
+    // luz); si no habia nada seleccionado, mantiene el mismo comportamiento
+    // de siempre (hacia abajo/adelante) como punto de partida razonable.
+    if (previousSelection && previousSelection.mesh) {
+      previousSelection.mesh.updateMatrixWorld(true);
+      const aimPoint = new THREE.Vector3();
+      previousSelection.mesh.getWorldPosition(aimPoint);
+      const dir = aimPoint.sub(built.node.position).normalize();
+      if (dir.lengthSq() > 0.0001) {
+        // El "adelante" de esta Luz Foco es su eje LOCAL -Y (ver el hijo
+        // "target" en buildObject, a (0,-100,0)) -- no el -Z de siempre en
+        // three.js -- por eso no se puede usar Object3D.lookAt() directo,
+        // hace falta el quaternion que lleva (0,-1,0) hasta la direccion real.
+        built.node.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+      } else {
+        built.node.rotation.x = -Math.PI / 2.2;
+      }
+    } else {
+      built.node.rotation.x = -Math.PI / 2.2; // apunta medio hacia abajo/adelante, no derecho para abajo
+    }
+  }
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null,
+    sculpted: false, name: null, collapsed: false, ...defaults
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+// El Texto 3D no arma su geometria con una formula fija como un cubo --
+// necesita esperar a que la tipografia elegida termine de cargar (async) y
+// despues generar el contorno de cada letra con TextGeometry. Por eso tiene
+// su propia funcion de creacion en vez de pasar por buildObject() directo.
+async function addTextPrimitive() {
+  const font = await loadFont(TEXT_DEFAULT_FONT);
+  const built = buildObject('text', undefined, {});
+  built.node.geometry.dispose();
+  built.node.geometry = font
+    ? buildTextGeometry(TEXT_DEFAULT_TEXT, TEXT_DEFAULT_FONT, TEXT_DEFAULT_SIZE, TEXT_DEFAULT_DEPTH, false, TEXT_DEFAULT_BEVEL_SIZE)
+    : new THREE.BufferGeometry();
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, pos.y, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'text', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false,
+    text: TEXT_DEFAULT_TEXT, fontKey: TEXT_DEFAULT_FONT, textSize: TEXT_DEFAULT_SIZE, textDepth: TEXT_DEFAULT_DEPTH, textBevel: false, textBevelSize: TEXT_DEFAULT_BEVEL_SIZE
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+// --- Texturas de imagen (PNG con canal alpha) ---
+// Compartido por dos casos de uso: (a) aplicar una imagen como textura del
+// material de CUALQUIER figura ya existente, desde Atributos > Material
+// (reemplaza el color solido por la imagen, respetando su transparencia --
+// ver applyTextureToMaterial), y (b) crear una Calcomania nueva (un Plano
+// pre-cargado con la imagen, para "pegar" un logo suelto en la escena, ver
+// addDecalWithFile mas abajo). A diferencia del HDRI (que queda solo en
+// memoria de la sesion, ver mas abajo, "Entorno / HDRI"), esta imagen SI se
+// guarda embebida en el diseño -- por eso se reduce antes a un maximo de
+// 1024px de lado: una foto de varios MB entera desbordaria el localStorage
+// que usa "Guardar diseño" (ver saveProjectsMap).
+const TEXTURE_MAX_DIM = 1024;
+const textureImageCache = {}; // dataURL -> THREE.Texture ya decodificada, para no recrearla si se repite (p.ej. Deshacer/Rehacer)
+const textureLoader = new THREE.TextureLoader();
+
+function downscaleImageToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let width = img.naturalWidth, height = img.naturalHeight;
+      const scale = Math.min(1, TEXTURE_MAX_DIM / Math.max(width, height));
+      width = Math.max(1, Math.round(width * scale));
+      height = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width; canvas.height = height;
+      canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+      resolve({ dataUrl: canvas.toDataURL('image/png'), width, height });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('No se pudo leer la imagen')); };
+    img.src = url;
+  });
+}
+
+function loadTextureFromDataUrl(dataUrl) {
+  if (textureImageCache[dataUrl]) return Promise.resolve(textureImageCache[dataUrl]);
+  return new Promise((resolve, reject) => {
+    textureLoader.load(dataUrl, (tex) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      textureImageCache[dataUrl] = tex;
+      resolve(tex);
+    }, undefined, reject);
+  });
+}
+
+// Combina reducir + decodificar -- devuelve todo lo que hace falta tanto
+// para guardar (dataUrl, para snapshotEntry) como para mostrar (texture,
+// width/height para ajustar la proporcion del plano en una Calcomania).
+async function loadTextureFromFile(file) {
+  const { dataUrl, width, height } = await downscaleImageToDataUrl(file);
+  const texture = await loadTextureFromDataUrl(dataUrl);
+  return { dataUrl, width, height, texture };
+}
+
+// Deja el color base en blanco (sin tinte) para que la imagen se vea con
+// sus colores reales apenas se carga -- el control de Color Base en
+// Atributos sigue funcionando despues como un tinte opcional (three.js
+// multiplica color * textura). "transparent = true" siempre que haya
+// textura, SIN IMPORTAR el valor del slider de Opacidad -- ver el listener
+// de propsOpacity mas abajo, que respeta este mismo criterio.
+function applyTextureToMaterial(mat, texture) {
+  mat.map = texture;
+  mat.color.set(0xffffff);
+  mat.transparent = true;
+  mat.needsUpdate = true;
+}
+
+// Un material de una figura puede ser UN solo THREE.Material (la mayoria de
+// las figuras) o un ARRAY de dos (una Calcomania extruida: [0]=frente/atras
+// con la imagen, [1]=lados solidos, ver "Extrusion de Calcomania" mas abajo).
+// Estas dos funciones dejan que el resto del código (panel de Atributos,
+// sincronizacion en vivo de Clonador/Simetria, etc.) trate "la" materia
+// principal de una figura sin tener que acordarse en cada lugar de si es un
+// array o no.
+function getFrontMaterial(entry) {
+  const m = entry.mesh.material;
+  return Array.isArray(m) ? m[0] : m;
+}
+function getSideMaterial(entry) {
+  const m = entry.mesh.material;
+  return Array.isArray(m) ? (m[1] || null) : null;
+}
+function forEachMaterial(entry, fn) {
+  const m = entry.mesh.material;
+  if (!m) return;
+  (Array.isArray(m) ? m : [m]).forEach(fn);
+}
+
+async function applyTextureToEntry(entry, file) {
+  const { dataUrl, width, height, texture } = await loadTextureFromFile(file);
+  entry.textureDataUrl = dataUrl;
+  entry.textureAspect = width / height;
+  // Una imagen NUEVA invalida cualquier contorno ya trazado de la Extrusion
+  // de Calcomania (ver mas abajo) -- si estaba extruida, se vuelve a trazar
+  // sola con la imagen nueva la proxima vez que haga falta (applyDecalExtrusion).
+  entry._decalShapes = null;
+  const mat = getFrontMaterial(entry);
+  if (mat) applyTextureToMaterial(mat, texture);
+  if (entry.decalExtrusion) applyDecalExtrusion(entry, entry.decalExtrusion);
+  return { width, height };
+}
+
+function clearEntryTexture(entry) {
+  entry.textureDataUrl = null;
+  entry.textureAspect = null;
+  entry._decalShapes = null;
+  const mat = getFrontMaterial(entry);
+  if (mat) {
+    mat.map = null;
+    mat.transparent = mat.opacity < 1.0;
+    mat.needsUpdate = true;
+  }
+  // Sin imagen no hay nada que extruir -- una Calcomania sin textura vuelve
+  // a ser un plano comun (mismo criterio que "Quitar Textura" en cualquier
+  // otra figura).
+  if (entry.decalExtrusion) applyDecalExtrusion(entry, 0);
+}
+
+// ===================== Extrusión de Calcomanía (logo 3D sólido) =====================
+// Reporte de Andres, con capturas de un Clonador circular sobre una
+// Calcomania: "ahora si, podremos agregarle extrude a los logos?" -- pide
+// que el logo (hoy un plano con una imagen PNG pegada, ver mas arriba) se
+// pueda convertir en una figura 3D SOLIDA con la silueta exacta del logo
+// (como cortada con laser y con volumen), en vez de quedar siempre chata.
+//
+// La idea: trazar el CONTORNO del canal alfa de la imagen (que pixeles son
+// "parte del logo" y cuales son fondo transparente) y extruirlo con
+// THREE.ExtrudeGeometry -- el mismo generador que ya usa Texto 3D y el
+// generador "Extrusion" de un perfil dibujado a mano, solo que el perfil
+// aca sale de la imagen en vez de dibujarse con el lapiz.
+//
+// Trazado ("marching squares" simplificado): en vez de la tabla clasica de
+// 16 casos con sus 2 variantes ambiguas, se recorre cada celda "adentro" de
+// la mascara y se agrega, por cada lado que da a una celda "afuera" (o al
+// borde de la imagen), UN SEGMENTO fijo para ese lado -- esto es mas simple
+// de razonar y no tiene casos ambiguos aparte de un pixel tocando a otro
+// solo por la diagonal (ver mas abajo), y al recorrer cada segmento a partir
+// del anterior arma solo, sin ambigüedad, loops CERRADOS: el contorno
+// externo de una isla queda en un sentido y el de un agujero (una letra
+// como "O" o "A") sale con el sentido CONTRARIO -- eso es exactamente lo
+// que necesita THREE.Shape para saber cual anillo restar de cual (holes).
+const DECAL_TRACE_MAX_DIM = 220; // resolucion de la grilla de rastreo -- mas alto = contorno mas fiel, pero mas lento y con mas vertices
+const DECAL_ALPHA_THRESHOLD = 60; // 0-255: un pixel con menos alfa que esto cuenta como "afuera" del logo
+const DECAL_SIMPLIFY_EPS = 1.4; // en celdas de la grilla de rastreo -- limpia el "escalerita" de los bordes diagonales/curvos
+const DECAL_SIDE_DEFAULT_COLOR = 0x27314a; // gris azulado oscuro, se puede cambiar con "Color lateral" en Atributos
+
+function decalTraceMaskToLoops(mask, w, h) {
+  const at = (x, y) => (x < 0 || y < 0 || x >= w || y >= h) ? 0 : mask[y * w + x];
+  const outgoing = new Map(); // "x,y" -> [{x,y}, ...] (casi siempre 1 solo, 2 en un contacto diagonal)
+  const addEdge = (x1, y1, x2, y2) => {
+    const k = x1 + ',' + y1;
+    let arr = outgoing.get(k);
+    if (!arr) { arr = []; outgoing.set(k, arr); }
+    arr.push({ x: x2, y: y2 });
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!at(x, y)) continue;
+      if (!at(x - 1, y)) addEdge(x, y, x, y + 1);         // borde izquierdo de esta celda
+      if (!at(x + 1, y)) addEdge(x + 1, y + 1, x + 1, y); // borde derecho
+      if (!at(x, y - 1)) addEdge(x + 1, y, x, y);         // borde de arriba
+      if (!at(x, y + 1)) addEdge(x, y + 1, x + 1, y + 1); // borde de abajo
+    }
+  }
+  const edgeKey = (a, b) => a.x + ',' + a.y + '>' + b.x + ',' + b.y;
+  const used = new Set();
+  const loops = [];
+  for (const [startKey, edges] of outgoing) {
+    const [sx, sy] = startKey.split(',').map(Number);
+    const startPt = { x: sx, y: sy };
+    for (const e0 of edges) {
+      if (used.has(edgeKey(startPt, e0))) continue;
+      const loop = [startPt];
+      let next = e0;
+      used.add(edgeKey(startPt, next));
+      let guard = 0;
+      while (!(next.x === startPt.x && next.y === startPt.y)) {
+        loop.push(next);
+        const opts = outgoing.get(next.x + ',' + next.y) || [];
+        let chosen = null;
+        for (const cand of opts) { if (!used.has(edgeKey(next, cand))) { chosen = cand; break; } }
+        // Un "chosen" nulo (grilla mal formada) no deberia pasar nunca dado
+        // como se arman los segmentos arriba, pero cortar el loop en vez de
+        // colgarse es la salvaguarda mas simple si algun caso raro se escapa.
+        if (!chosen || ++guard > 200000) break;
+        used.add(edgeKey(next, chosen));
+        next = chosen;
+      }
+      if (loop.length >= 3) loops.push(loop);
+    }
+  }
+  return loops;
+}
+
+function decalPolygonArea(loop) {
+  let a = 0;
+  for (let i = 0; i < loop.length; i++) {
+    const p = loop[i], q = loop[(i + 1) % loop.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return a / 2;
+}
+
+function decalPointInPolygon(pt, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y, xj = poly[j].x, yj = poly[j].y;
+    const intersect = ((yi > pt.y) !== (yj > pt.y)) &&
+      (pt.x < (xj - xi) * (pt.y - yi) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+// Agrupa los loops sueltos de decalTraceMaskToLoops en una lista de "shapes"
+// { outer, holes:[...] } -- soporta anidamiento de varios niveles (un
+// agujero con una islita solida adentro, poco comun pero posible en una
+// tipografia fantasiosa) tratando cada nivel PAR de anidamiento como un
+// contorno externo nuevo (una figura extra independiente) y cada nivel IMPAR
+// como agujero de su padre mas cercano.
+function decalClassifyLoopsIntoShapes(loops) {
+  const withMeta = loops.map(loop => ({ loop, area: Math.abs(decalPolygonArea(loop)), parent: null, depth: 0 }));
+  const byAreaAsc = [...withMeta].sort((a, b) => a.area - b.area);
+  byAreaAsc.forEach(cur => {
+    const testPt = cur.loop[0];
+    let bestParent = null;
+    byAreaAsc.forEach(cand => {
+      if (cand === cur || cand.area <= cur.area) return;
+      if (decalPointInPolygon(testPt, cand.loop) && (!bestParent || cand.area < bestParent.area)) bestParent = cand;
+    });
+    cur.parent = bestParent;
+  });
+  withMeta.forEach(n => {
+    let d = 0, cur = n, guard = 0;
+    while (cur.parent && guard++ < 1000) { d++; cur = cur.parent; }
+    n.depth = d;
+  });
+  const shapesByOuter = new Map();
+  withMeta.filter(n => n.depth % 2 === 0).forEach(n => shapesByOuter.set(n, { outer: n.loop, holes: [] }));
+  withMeta.filter(n => n.depth % 2 === 1).forEach(n => {
+    const parentShape = shapesByOuter.get(n.parent);
+    if (parentShape) parentShape.holes.push(n.loop);
+  });
+  return [...shapesByOuter.values()];
+}
+
+function decalPointLineDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+function decalDpSimplifyOpen(points, epsilon) {
+  if (points.length < 3) return points.slice();
+  let maxDist = -1, maxIdx = -1;
+  const a = points[0], b = points[points.length - 1];
+  for (let i = 1; i < points.length - 1; i++) {
+    const d = decalPointLineDist(points[i], a, b);
+    if (d > maxDist) { maxDist = d; maxIdx = i; }
+  }
+  if (maxDist <= epsilon) return [a, b];
+  const left = decalDpSimplifyOpen(points.slice(0, maxIdx + 1), epsilon);
+  const right = decalDpSimplifyOpen(points.slice(maxIdx), epsilon);
+  return left.slice(0, -1).concat(right);
+}
+// Douglas-Peucker es para una polilinea ABIERTA -- para un loop CERRADO se
+// lo corta en dos mitades (por dos puntos cualquiera, con un loop no importa
+// cuales) y se simplifica cada mitad por separado, uniendolas despues.
+function decalSimplifyClosedPolygon(loop, epsilon) {
+  if (loop.length < 6) return loop.slice();
+  const n = loop.length;
+  const splitB = Math.floor(n / 2);
+  const part1 = loop.slice(0, splitB + 1);
+  const part2 = loop.slice(splitB).concat([loop[0]]);
+  const s1 = decalDpSimplifyOpen(part1, epsilon);
+  const s2 = decalDpSimplifyOpen(part2, epsilon);
+  return s1.slice(0, -1).concat(s2.slice(0, -1));
+}
+
+// Arma la lista de THREE.Shape (con sus holes) a partir de una imagen ya
+// cargada (un <img>/ImageBitmap, como el que ya trae toda textura decodificada
+// via loadTextureFromDataUrl) -- las coordenadas quedan en un cuadrado de
+// -50..50 (el mismo tamaño base que PlaneGeometry(100,100), ver geometryFor),
+// asi el mismo mesh.scale no-uniforme que ya usa la Calcomania chata para
+// respetar la proporcion real de la imagen (ver addDecalWithFile) sigue
+// funcionando igual sin ningun caso especial.
+function buildDecalExtrudeShapes(img) {
+  const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+  if (!iw || !ih) return [];
+  const scale = Math.min(1, DECAL_TRACE_MAX_DIM / Math.max(iw, ih));
+  const tw = Math.max(1, Math.round(iw * scale));
+  const th = Math.max(1, Math.round(ih * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = tw; canvas.height = th;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, tw, th);
+  ctx.drawImage(img, 0, 0, tw, th);
+  let data;
+  try {
+    data = ctx.getImageData(0, 0, tw, th).data;
+  } catch (err) {
+    console.error('No se pudo leer el canal alfa de la imagen para extruirla:', err);
+    return [];
+  }
+  const mask = new Uint8Array(tw * th);
+  for (let i = 0; i < tw * th; i++) mask[i] = data[i * 4 + 3] >= DECAL_ALPHA_THRESHOLD ? 1 : 0;
+
+  const loops = decalTraceMaskToLoops(mask, tw, th).map(l => decalSimplifyClosedPolygon(l, DECAL_SIMPLIFY_EPS));
+  if (!loops.length) return [];
+  const shapesData = decalClassifyLoopsIntoShapes(loops);
+
+  const toShapeXY = (p) => new THREE.Vector2((p.x / tw) * 100 - 50, ((th - p.y) / th) * 100 - 50);
+  return shapesData.map(({ outer, holes }) => {
+    const shape = new THREE.Shape(outer.map(toShapeXY));
+    holes.forEach(h => shape.holes.push(new THREE.Path(h.map(toShapeXY))));
+    return shape;
+  });
+}
+
+// Prende o apaga la extrusion de una Calcomania -- 0 (o sin textura) vuelve
+// a ser el plano chato de siempre (un solo material); mayor a 0 la convierte
+// en una figura solida con dos materiales, [0] frente/atras (con la imagen)
+// y [1] lados (color solido aparte, ver "Color lateral" en Atributos). El
+// contorno trazado se cachea en entry._decalShapes (se invalida solo cuando
+// cambia la imagen, ver applyTextureToEntry/clearEntryTexture) para que
+// tocar solo la profundidad no tenga que volver a trazar cada vez.
+function applyDecalExtrusion(entry, depthMM) {
+  const mats = Array.isArray(entry.mesh.material) ? entry.mesh.material : [entry.mesh.material];
+  const front0 = mats[0];
+  if (!front0) return;
+  const snap = {
+    map: front0.map || null,
+    color: front0.color.getHex(),
+    roughness: front0.roughness,
+    metalness: front0.metalness,
+    opacity: front0.opacity,
+    wireframe: !!front0.wireframe
+  };
+  const depth = depthMM > 0 ? depthMM : 0;
+
+  let newGeo, newMat;
+  if (!depth) {
+    newGeo = new THREE.PlaneGeometry(100, 100, 1, 1);
+    newMat = new THREE.MeshStandardMaterial({
+      map: snap.map, color: snap.color, roughness: snap.roughness, metalness: snap.metalness,
+      opacity: snap.opacity, transparent: !!snap.map || snap.opacity < 1.0, wireframe: snap.wireframe,
+      side: THREE.DoubleSide
+    });
+  } else {
+    let shapes = entry._decalShapes;
+    if (!shapes) {
+      if (!snap.map || !snap.map.image) return; // sin imagen todavia (p.ej. textura restaurandose) -- se reintenta cuando la textura resuelva
+      shapes = buildDecalExtrudeShapes(snap.map.image);
+      entry._decalShapes = shapes;
+    }
+    if (!shapes.length) return; // imagen sin ningun pixel con suficiente alfa -- no hay nada que extruir
+    newGeo = new THREE.ExtrudeGeometry(shapes, { depth, bevelEnabled: false, curveSegments: 1 });
+    const front = new THREE.MeshStandardMaterial({
+      map: snap.map, color: snap.color, roughness: snap.roughness, metalness: snap.metalness,
+      opacity: snap.opacity, transparent: snap.opacity < 1.0, wireframe: snap.wireframe,
+      side: THREE.FrontSide
+    });
+    const side = new THREE.MeshStandardMaterial({
+      color: entry.decalSideColor != null ? entry.decalSideColor : DECAL_SIDE_DEFAULT_COLOR,
+      roughness: snap.roughness, metalness: snap.metalness,
+      opacity: snap.opacity, transparent: snap.opacity < 1.0, wireframe: snap.wireframe,
+      side: THREE.FrontSide
+    });
+    newMat = [front, side];
+  }
+
+  const oldGeo = entry.mesh.geometry;
+  entry.mesh.geometry = newGeo;
+  entry.mesh.material = newMat;
+  entry.decalExtrusion = depth;
+  oldGeo.dispose();
+  mats.forEach(m => m.dispose());
+}
+
+// La Calcomania pide el PNG de una (ver el manejador de decalFileInput) y
+// recien arma la figura cuando la imagen ya esta lista -- mismo patron que
+// addTextPrimitive (esperar antes de crear, no crear vacio y rellenar
+// despues), asi el Deshacer inicial ya la encuentra completa.
+async function addDecalWithFile(file) {
+  let loaded;
+  try {
+    loaded = await loadTextureFromFile(file);
+  } catch (err) {
+    console.error('No se pudo cargar la imagen de la calcomania:', err);
+    showToast('No se pudo cargar esa imagen. ¿Es un PNG válido?', 'error');
+    return;
+  }
+  ensureObjectModeForInsert();
+  const built = buildObject('decal');
+  applyTextureToMaterial(built.node.material, loaded.texture);
+  // El Plano base nace cuadrado (ver geometryFor) -- si la imagen es
+  // rectangular, se ajusta UN SOLO eje de escala para no deformarla (mismo
+  // mecanismo de "Tamaño" que ya usa cualquier otra figura de este editor).
+  const aspect = loaded.width / loaded.height;
+  if (aspect >= 1) built.node.scale.y = 1 / aspect;
+  else built.node.scale.x = aspect;
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, pos.y, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'decal', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null,
+    sculpted: false, name: null, collapsed: false,
+    textureDataUrl: loaded.dataUrl, textureAspect: aspect,
+    decalExtrusion: 0, decalSideColor: null
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
+// "Adaptar a Curva": en vez de armar el texto recto (una sola TextGeometry
+// centrada), ubica y orienta CADA LETRA por separado siguiendo una Curva ya
+// dibujada (splinePoints de otra figura tipo Curva/Revolucion/Tubo/
+// Extrusion) -- el mismo efecto que ya hace el editor de Andres para el
+// otro proyecto (C:\Scripts\Indesing, funcion layoutTextOnSpline), pero
+// adaptado aca para que funcione sobre CUALQUIER curva dibujada a mano (no
+// solo un circulo perfecto): Indesing usa un plano fijo con una normal
+// constante porque su "spline" siempre es un circulo; una curva cualquiera
+// en 3D no tiene un plano fijo, asi que en cambio se usa el marco de Frenet
+// de la curva en cada punto (computeFrenetFrames) -- la misma tecnica que
+// ya usa buildTaperedTubeGeometry para que el Pelo no se retuerza -- para
+// que cada letra quede "parada" sobre la curva y girando con ella.
+//
+// A diferencia de Indesing (que arma un THREE.Group con una TextGeometry
+// por letra), aca se funden TODAS las letras en UNA sola BufferGeometry
+// (mergeIndexedGeometries, la misma que junta las tapas del Lathe) porque
+// el resto de esta app da por sentado que cada figura es UNA sola malla
+// (tocar para seleccionar, el cuadro de los tiradores, el gizmo, guardar/
+// clonar) -- se pierde poder tocar una letra suelta, pero esta app tampoco
+// lo permite para ninguna otra figura compuesta.
+//
+// Las letras se calculan en el espacio LOCAL del objetivo (entry.splinePoints
+// del objetivo ya estan en ese espacio) y despues se copia la posicion/
+// rotacion/escala del objetivo entero sobre el propio Texto -- asi mover,
+// rotar o escalar la curva mueve el texto pegado con ella (ver el sync en
+// vivo dentro de animate()), sin tener que rearmar la geometria letra por
+// letra en cada cuadro (solo hace falta rearmarla cuando cambia la FORMA de
+// la curva o algun parametro propio del texto/la adaptacion).
+function layoutTextOnSpline(entry) {
+  const target = sceneObjects.get(entry.textSplineTargetId);
+  if (!target || !canEditSplinePoints(target) || !target.splinePoints || target.splinePoints.length < 2) return false;
+  const font = fontCache[entry.fontKey] || fontCache[TEXT_DEFAULT_FONT];
+  if (!font) return false;
+
+  const rawText = entry.text || '';
+  const baseCount = [...rawText].length;
+  if (baseCount === 0) return false;
+  const letterCount = (entry.textLetterCount != null && entry.textLetterCount > 0) ? Math.round(entry.textLetterCount) : baseCount;
+  if (letterCount < 1) return false;
+  const chars = [...rawText];
+
+  const closed = !!target.closed;
+  const curve = new THREE.CatmullRomCurve3(target.splinePoints, closed);
+  const segs = Math.max(64, (target.splinePoints.length - 1) * 8, letterCount * 4);
+  const frames = curve.computeFrenetFrames(segs, closed);
+  // El Frenet Frame de three.js elige el signo inicial de "normal" con una
+  // heuristica interna (perpendicular al primer tangente, sin preferencia
+  // por ningun "arriba") -- para una curva mas o menos horizontal (el caso
+  // comun: un aro, una curva ondulada dibujada mirando desde arriba) eso
+  // puede hacer que TODAS las letras salgan boca abajo, siempre para el
+  // mismo lado (ver reporte visual: "FELIZ CUMPLE" salio invertido letra
+  // por letra en un aro). Se corrige una sola vez aca, en base al promedio
+  // de hacia donde apunta "normal" en toda la vuelta: si apunta mas para
+  // abajo que para arriba, se da vuelta entera (si ya apuntaba para arriba,
+  // esto no cambia nada).
+  let upBias = 0;
+  for (let i = 0; i <= segs; i++) upBias += frames.normals[i].y;
+  if (upBias < 0) { for (let i = 0; i <= segs; i++) frames.normals[i].negate(); }
+
+  const startU = (entry.textStartPercent != null ? entry.textStartPercent : 0) / 100;
+  const coverage = (entry.textCoveragePercent != null ? entry.textCoveragePercent : 100) / 100;
+  // Vuelta completa (curva cerrada + 100% de cobertura): cada letra ocupa
+  // una porcion igual, sin que la ultima se pise con la primera. Arco
+  // parcial: la primera y la ultima letra caen justo en los dos extremos
+  // pedidos (por eso se divide por letterCount-1, no por letterCount).
+  const fullLoop = closed && coverage >= 0.999;
+  const step = fullLoop ? (coverage / letterCount) : (letterCount > 1 ? coverage / (letterCount - 1) : 0);
+
+  const alignToTangent = entry.textAlignToTangent !== false;
+  const flipUp = !!entry.textFlipUp;
+  const tiltRad = (entry.textTiltDeg || 0) * Math.PI / 180;
+  const reverse = !!entry.textReverseDirection;
+
+  // "Alinear al tangente" apagado: todas las letras conservan la MISMA
+  // orientacion (la del primer punto del arco) en vez de ir girando con la
+  // curva -- util para un texto que solo sigue la POSICION del trazo pero
+  // se lee siempre derecho.
+  const fixedIdx = Math.min(segs, Math.max(0, Math.round(((startU % 1 + 1) % 1) * segs)));
+  const fixedTangent = frames.tangents[fixedIdx].clone();
+  const fixedNormal = frames.normals[fixedIdx].clone();
+
+  const pieces = [];
+  const P = new THREE.Vector3();
+  const m = new THREE.Matrix4();
+  const up = new THREE.Vector3();
+  const fwd = new THREE.Vector3();
+
+  for (let i = 0; i < letterCount; i++) {
+    const ch = chars[(reverse ? (letterCount - 1 - i) : i) % chars.length];
+    let u = startU + i * step;
+    u = ((u % 1) + 1) % 1; // vuelta completa: siempre dentro de [0,1)
+    if (!closed) u = Math.min(1, Math.max(0, u));
+    if (ch === ' ') continue; // el espacio ocupa su lugar en el arco pero no dibuja nada
+
+    curve.getPointAt(u, P);
+    const idx = Math.min(segs, Math.max(0, Math.round(u * segs)));
+    const tangent = alignToTangent ? frames.tangents[idx] : fixedTangent;
+    up.copy(alignToTangent ? frames.normals[idx] : fixedNormal);
+    fwd.copy(tangent).cross(up); // binormal: hacia "afuera" de la curva (grosor de la letra)
+
+    if (flipUp) { up.negate(); fwd.negate(); }
+    if (tiltRad) {
+      const cos = Math.cos(tiltRad), sin = Math.sin(tiltRad);
+      const upX = up.x * cos + fwd.x * sin, upY = up.y * cos + fwd.y * sin, upZ = up.z * cos + fwd.z * sin;
+      const fwX = -up.x * sin + fwd.x * cos, fwY = -up.y * sin + fwd.y * cos, fwZ = -up.z * sin + fwd.z * cos;
+      up.set(upX, upY, upZ);
+      fwd.set(fwX, fwY, fwZ);
+    }
+
+    const letterGeo = buildTextGeometry(ch, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize);
+    if (!letterGeo.attributes.position || letterGeo.attributes.position.count === 0) { letterGeo.dispose(); continue; }
+    m.makeBasis(tangent, up, fwd);
+    m.setPosition(P);
+    letterGeo.applyMatrix4(m);
+    pieces.push(letterGeo);
+  }
+
+  if (pieces.length === 0) return false;
+  const merged = mergeIndexedGeometries(pieces);
+  pieces.forEach(g => g.dispose());
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = merged;
+  entry.mesh.position.copy(target.mesh.position);
+  entry.mesh.quaternion.copy(target.mesh.quaternion);
+  entry.mesh.scale.copy(target.mesh.scale);
+  return true;
+}
+
+// Cualquier cambio de forma en una Curva/Revolucion/Tubo/Extrusion tiene
+// que actualizar tambien cualquier Texto 3D que este "adaptado" a ella --
+// ver regenerateEntryFromPoints (arrastrar puntos, Cerrar curva, Punto
+// duro, sliders del generador) y removeObject (si se borra el objetivo).
+function relayoutTextsAttachedTo(targetId) {
+  sceneObjects.forEach(e => {
+    if (e.kind === 'text' && e.textSplineTargetId === targetId) rebuildTextGeometry(e);
+  });
+}
+
+// Reconstruye la geometria de un Texto 3D ya existente a partir de sus
+// parametros actuales (entry.text/fontKey/textSize/textDepth/textBevel...)
+// -- se llama cada vez que se toca cualquiera de los controles en vivo de
+// Atributos, para que el cambio se vea al instante. Si el texto esta
+// "adaptado a curva" (textSplineTargetId), arma las letras siguiendo esa
+// curva en cambio -- ver layoutTextOnSpline.
+function rebuildTextGeometry(entry) {
+  if (!entry || entry.kind !== 'text') return;
+  if (entry.textSplineTargetId != null) {
+    if (layoutTextOnSpline(entry)) return;
+    // El objetivo ya no sirve (se borro, o dejo de tener puntos editables)
+    // -- se cae de nuevo a texto recto en vez de dejar la malla vieja o
+    // vacia pegada en pantalla.
+    entry.textSplineTargetId = null;
+  }
+  const geo = buildTextGeometry(entry.text, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize);
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = geo;
+}
+
+function disposeEntry(entry) {
+  if (entry._rig) entry._rig.base.dispose();
+  entry.mesh.traverse(obj => {
+    if (obj.geometry) obj.geometry.dispose();
+    // Una Calcomania extruida tiene un ARRAY de 2 materiales (ver
+    // applyDecalExtrusion) en vez de uno solo.
+    if (obj.material) (Array.isArray(obj.material) ? obj.material : [obj.material]).forEach(m => m.dispose());
+  });
+}
+
+// =====================================================================
+// CAPAS: la regla es una sola -- lo que esta adentro obedece a lo que esta
+// arriba. Un Clonador o una Simetria son un "generador": tienen adentro la
+// pieza original, y sus copias las maneja el generador (no se listan ni se
+// eligen sueltas; siguen contando en el visor, el despiece y al exportar).
+// =====================================================================
+function isGenerator(entry) {
+  return !!entry && (entry.clonerMode != null || entry.symmetrySourceId != null);
+}
+
+function generatorSourceId(gen) {
+  return gen.clonerMode != null ? gen.clonerSourceId : gen.symmetrySourceId;
+}
+
+// Si la figura es (o esta adentro de) una copia automatica, devuelve el id
+// del generador mas de afuera que la maneja; si no, null.
+function generatorOfCopy(id) {
+  let cur = sceneObjects.get(id), found = null, guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.clonerMode != null ? !!(p.clonerChildIds && p.clonerChildIds.includes(cur.id))
+                             : (p.symmetrySourceId != null && cur.isMirrorOf === p.symmetrySourceId)) found = p.id;
+    cur = p;
+  }
+  return found;
+}
+
+function isLocked(entry) {
+  for (let cur = entry, guard = 0; cur && guard++ < 50; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+    if (cur.locked) return true;
+  }
+  return false;
+}
+
+function parentNodeOf(parentId) {
+  const p = parentId != null ? sceneObjects.get(parentId) : null;
+  return p ? p.mesh : scene;
+}
+
+// Primer contenedor hacia arriba que no sea un generador (null = la raiz).
+function plainParentId(entry) {
+  let pid = entry.parentId;
+  while (pid != null && isGenerator(sceneObjects.get(pid))) pid = sceneObjects.get(pid).parentId;
+  return pid != null ? pid : null;
+}
+
+// Cambia de contenedor sin mover la figura de su lugar en el mundo.
+function reparentEntry(entry, parentId) {
+  const node = parentNodeOf(parentId);
+  node.updateWorldMatrix(true, false);
+  node.attach(entry.mesh);
+  entry.parentId = parentId != null ? parentId : null;
+}
+
+function reorderEntry(id, referenceId, insertBefore) {
+  const ids = Array.from(sceneObjects.keys()).filter(k => k !== id);
+  const refIdx = referenceId != null ? ids.indexOf(referenceId) : -1;
+  ids.splice(refIdx === -1 ? ids.length : (insertBefore ? refIdx : refIdx + 1), 0, id);
+  const rebuilt = ids.map(k => [k, sceneObjects.get(k)]);
+  sceneObjects.clear();
+  rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
+}
+
+// Caja en el mundo de una figura con todo lo que tiene adentro, sin contar
+// los ejes ni la esfera invisible de los Nulos.
+function entryWorldBox(entry) {
+  const box = new THREE.Box3(), tmp = new THREE.Box3();
+  entry.mesh.updateWorldMatrix(true, true);
+  getSubtreeIds(entry.id).forEach(id => {
+    const e = sceneObjects.get(id);
+    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || isBoolOperand(e)))) return;
+    if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
+    box.union(tmp.copy(e.mesh.geometry.boundingBox).applyMatrix4(e.mesh.matrixWorld));
+  });
+  return box;
+}
+
+function moveEntryWorld(entry, x, y, z) {
+  const parent = entry.mesh.parent;
+  parent.updateWorldMatrix(true, false);
+  const inv = new THREE.Matrix3().setFromMatrix4(parent.matrixWorld).invert();
+  entry.mesh.position.add(new THREE.Vector3(x, y, z).applyMatrix3(inv));
+}
+
+// --- Seleccion unica: una figura activa (selectedId) y, si hay varias, el
+// conjunto completo en multiSelectedIds (que siempre incluye a la activa).
+function selectionIds() {
+  if (multiSelectedIds.size) return Array.from(multiSelectedIds).filter(id => sceneObjects.has(id));
+  return selectedId != null ? [selectedId] : [];
+}
+
+function dropNested(ids) {
+  return ids.filter(id => !ids.some(o => o !== id && isDescendantOf(id, o)));
+}
+
+// Para agrupar o borrar, la pieza original de un generador y el generador
+// son una sola cosa: se toma el generador entero.
+function wholeUnits(ids) {
+  const out = new Set();
+  ids.forEach(id => {
+    const g = generatorOfCopy(id);
+    let cur = sceneObjects.get(g != null ? g : id);
+    while (cur && cur.parentId != null && isGenerator(sceneObjects.get(cur.parentId))) cur = sceneObjects.get(cur.parentId);
+    if (cur) out.add(cur.id);
+  });
+  return dropNested(Array.from(out));
+}
+
+function toggleInSelection(id) {
+  if (multiSelectedIds.size === 0 && selectedId != null) multiSelectedIds.add(selectedId);
+  if (multiSelectedIds.has(id)) {
+    multiSelectedIds.delete(id);
+    const rest = Array.from(multiSelectedIds);
+    selectObject(id === selectedId ? (rest.length ? rest[rest.length - 1] : null) : selectedId);
+  } else {
+    multiSelectedIds.add(id);
+    selectObject(id);
+  }
+  renderLayerList();
+}
+
+function selectMany(ids) {
+  multiSelectedIds.clear();
+  if (ids.length > 1) ids.forEach(id => multiSelectedIds.add(id));
+  selectObject(ids.length ? ids[ids.length - 1] : null);
+  renderLayerList();
+}
+
+// Saca de la escena una figura con todo lo que tiene adentro (sin historial).
+function removeSubtree(rootId) {
+  const ids = getSubtreeIds(rootId);
+  const gone = new Set(ids);
+  if (toolMode === 'edit' && gone.has(editEntryId)) setMode(lastObjectTransformMode || 'translate');
+  if (gone.has(rigEntryId)) {
+    if (toolMode === 'rig') setMode(lastObjectTransformMode || 'translate');
+    rigEntryId = null;
+  }
+  // Un Texto 3D "adaptado" a una curva que se borra vuelve a ser texto recto.
+  sceneObjects.forEach(e => {
+    if (e.kind === 'text' && gone.has(e.textSplineTargetId) && !gone.has(e.id)) {
+      e.textSplineTargetId = null;
+      rebuildTextGeometry(e);
+    }
+  });
+  if (gone.has(selectedId)) selectObject(null);
+  const root = sceneObjects.get(rootId);
+  root.mesh.removeFromParent();
+  disposeEntry(root); // recorre tambien los hijos
+  ids.forEach(id => { sceneObjects.delete(id); multiSelectedIds.delete(id); });
+}
+
+function deleteEntries(ids) {
+  const units = wholeUnits(ids);
+  const free = units.filter(id => !isLocked(sceneObjects.get(id)));
+  if (free.length < units.length) showToast('Hay piezas bloqueadas: desbloquealas con el candado para borrarlas.', 'info');
+  if (!free.length) return;
+  free.forEach(removeSubtree);
+  renderLayerList();
+  pushHistory();
+}
+
+function deleteSelection() { deleteEntries(selectionIds()); }
+function removeObject(id) { if (sceneObjects.has(id)) deleteEntries([id]); }
+
+// Copia una figura entera dejandola en el mismo lugar y en el mismo grupo.
+// La copia de una pieza que esta dentro de un Clonador/Simetria sale al lado
+// del generador, porque ahi adentro solo va la original.
+function cloneInPlace(id) {
+  const src = sceneObjects.get(id);
+  const newId = deepCloneSubtree(id);
+  const clone = sceneObjects.get(newId);
+  clone.locked = false;
+  parentNodeOf(src.parentId).add(clone.mesh);
+  clone.parentId = src.parentId;
+  const target = plainParentId(src);
+  if (target !== src.parentId) reparentEntry(clone, target);
+  clone.name = src.name && !/^(🔁|🪞)/.test(src.name) ? baseName(src.name) + ' (copia)' : src.name;
+  reorderEntry(newId, id, false);
+  return newId;
+}
+
+function duplicateSelection() {
+  const ids = dropNested(selectionIds());
+  if (!ids.length) return;
+  const copies = ids.map(id => {
+    const nid = cloneInPlace(id);
+    moveEntryWorld(sceneObjects.get(nid), 24, 0, 24);
+    return nid;
+  });
+  selectMany(copies);
+  pushHistory();
+}
+
+function groupSelection() {
+  const gid = createGroupFromIds(selectionIds());
+  if (gid == null) return;
+  multiSelectedIds.clear();
+  selectObject(gid);
+  pushHistory();
+  startInlineRename(gid);
+}
+
+// Grupo: lo desarma y deja lo de adentro un nivel mas arriba. Pieza suelta
+// dentro de un grupo: sale un nivel.
+function ungroupSelection() {
+  const freed = [];
+  dropNested(selectionIds()).forEach(id => {
+    const entry = sceneObjects.get(id);
+    if (isGenerator(entry) || isGenerator(sceneObjects.get(entry.parentId))) {
+      showToast('Es un Clonador o Simetría: usá "Convertir en piezas" o "Quitar" en su menú.', 'info');
+      return;
+    }
+    if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return; }
+    if (entry.boolOp) { releaseBoolean(entry); return; }
+    if (entry.kind === 'null') {
+      const kids = Array.from(sceneObjects.values()).filter(e => e.parentId === id);
+      if (!kids.length) return;
+      kids.forEach(k => { reparentEntry(k, entry.parentId); freed.push(k.id); });
+      removeSubtree(id);
+    } else if (entry.parentId != null) {
+      const g = sceneObjects.get(entry.parentId);
+      reparentEntry(entry, g.parentId);
+      reorderEntry(id, g.id, false);
+      freed.push(id);
+    }
+  });
+  if (!freed.length) return;
+  selectMany(freed);
+  pushHistory();
+}
+
+// "Convertir en piezas": las copias pasan a ser figuras normales en un grupo.
+function convertGeneratorToPieces(gen) {
+  const src = sceneObjects.get(generatorSourceId(gen));
+  sceneObjects.forEach(e => {
+    if (e.parentId !== gen.id) return;
+    e.isMirrorOf = null;
+    e.clonerCloneIndex = null;
+    e.clonerCloneTotal = null;
+    if (e.name) e.name = baseName(e.name);
+  });
+  if (!gen.name || /^(🔁|🪞)/.test(gen.name)) gen.name = src ? 'Grupo ' + baseName(getOutlinerDisplayName(src)) : null;
+  gen.clonerMode = null;
+  gen.clonerChildIds = null;
+  gen.clonerSourceId = null;
+  gen.symmetrySourceId = null;
+  selectObject(gen.id);
+  renderLayerList();
+  pushHistory();
+}
+
+// "Quitar": se va el generador con sus copias y queda solo la original.
+function dissolveGenerator(gen) {
+  const src = sceneObjects.get(generatorSourceId(gen));
+  if (!src) return;
+  if (gen.clonerMode != null && gen.clonerOriginLocal && gen.clonerOriginQuat) {
+    src.mesh.position.set(gen.clonerOriginLocal.x, gen.clonerOriginLocal.y, gen.clonerOriginLocal.z);
+    src.mesh.quaternion.fromArray(gen.clonerOriginQuat);
+  }
+  gen.mesh.updateWorldMatrix(true, true);
+  reparentEntry(src, gen.parentId);
+  reorderEntry(src.id, gen.id, true);
+  removeSubtree(gen.id);
+  selectObject(src.id);
+  renderLayerList();
+  pushHistory();
+}
+
+// Huella de la pieza original (con todo lo de adentro, menos su propia
+// posicion/giro/escala, que ya se siguen en vivo cuadro a cuadro).
+function sourceSignature(srcId) {
+  if (!sceneObjects.has(srcId)) return null;
+  return JSON.stringify(getSubtreeIds(srcId).filter(id => id === srcId || generatorOfCopy(id) == null).map(id => {
+    const s = snapshotEntry(sceneObjects.get(id));
+    delete s.collapsed; delete s.locked; delete s.clonerChildIds;
+    if (id === srcId) ['px', 'py', 'pz', 'rx', 'ry', 'rz', 'sx', 'sy', 'sz', 'parentId'].forEach(k => delete s[k]);
+    return s;
+  }));
+}
+
+function refreshGenerators() {
+  const depth = e => { let d = 0; for (let p = e; p && p.parentId != null && d < 50; d++) p = sceneObjects.get(p.parentId); return d; };
+  Array.from(sceneObjects.values())
+    .filter(e => isGenerator(e) && generatorOfCopy(e.id) == null)
+    .sort((a, b) => depth(b) - depth(a))
+    .forEach(gen => {
+      if (gen.clonerMode != null) syncClonerChildrenLive(gen);
+      if (sourceSignature(generatorSourceId(gen)) === gen._sig) return;
+      if (gen.clonerMode != null) updateClonerLive(gen);
+      else rebuildMirror(gen);
+    });
+}
+
+function copySculptIfAny(srcEntry, destNode) {
+  if (!srcEntry.sculpted || !srcEntry.mesh.geometry || !destNode.geometry) return false;
+  // Antes copiaba solo el arreglo de posiciones, y solo si el largo
+  // coincidia con el de una figura recien construida sin esculpir. Desde
+  // la Subdivision Dinamica del Esculpir (dyntopoSubdivideNearBrush, ver
+  // mas abajo) una figura esculpida puede tener MAS vertices/triangulos
+  // que la version "de fabrica" de su kind -- clonar la geometria entera
+  // (posiciones + UV + indice) es lo unico que sigue siendo correcto sin
+  // importar cuanto haya crecido la malla.
+  const cloned = srcEntry.mesh.geometry.clone();
+  destNode.geometry.dispose();
+  destNode.geometry = cloned;
+  return true;
+}
+
+// Vuelve a armar el espejo de una Simetria a partir de la pieza original.
+// Los dos cuelgan del Nulo de la Simetria, asi que se espeja en sus ejes.
+function rebuildMirror(sym) {
+  const src = sceneObjects.get(sym.symmetrySourceId);
+  if (!src) return;
+  Array.from(sceneObjects.values())
+    .filter(e => e.parentId === sym.id && e.isMirrorOf === src.id)
+    .forEach(e => removeSubtree(e.id));
+  const mirrorId = deepCloneSubtree(src.id);
+  const mirror = sceneObjects.get(mirrorId);
+  sym.mesh.add(mirror.mesh);
+  mirror.parentId = sym.id;
+  mirror.isMirrorOf = src.id;
+  mirror.locked = false;
+  mirror.name = `${baseName(getOutlinerDisplayName(src))} (Espejo ${(sym.symAxis || 'x').toUpperCase()})`;
+  mirrorEntrySubtreeInPlace(mirrorId, symAxisIndex(sym.symAxis));
+  syncMirrorTransform(mirror);
+  sym._sig = sourceSignature(src.id);
+}
+
+function cloneObjectSymmetry(id) {
+  const unit = wholeUnits([id])[0];
+  const src = sceneObjects.get(unit);
+  if (!src) return;
+  if (unit !== id) showToast('La pieza ya está en un Clonador o Simetría: se aplica al conjunto.', 'info');
+
+  // El Nulo va en X=0 del mundo (el plano del espejo), en el mismo grupo.
+  const nullBuilt = buildObject('null', undefined, {});
+  const worldPos = new THREE.Vector3();
+  src.mesh.getWorldPosition(worldPos);
+  nullBuilt.node.position.set(0, worldPos.y, worldPos.z);
+  scene.add(nullBuilt.node);
+  const nullId = objIdCounter++;
+  nullBuilt.pickMesh.userData.ownerId = nullId;
+  const sym = {
+    id: nullId, kind: 'null', mesh: nullBuilt.node, pickMesh: nullBuilt.pickMesh,
+    visible: true, parentId: null, sculpted: false, name: null, collapsed: false,
+    symmetrySourceId: unit, symAxis: 'x' // symmetrySourceId dice cual es la original
+  };
+  sceneObjects.set(nullId, sym);
+  reparentEntry(sym, src.parentId);
+  reorderEntry(nullId, unit, true);
+  reparentEntry(src, nullId);
+  rebuildMirror(sym);
+
+  selectObject(nullId);
+  renderLayerList();
+  pushHistory();
+}
+
+// --- Agrupar / desagrupar (el Nulo funciona como "mango": lo que se mete
+// adentro se mueve/rota/escala junto con el cuando se transforma el Nulo) ---
+function isDescendantOf(candidateId, ancestorId) {
+  let cur = sceneObjects.get(candidateId);
+  let guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    if (cur.parentId === ancestorId) return true;
+    cur = sceneObjects.get(cur.parentId);
+  }
+  return false;
+}
+
+function groupInto(childId, parentId) {
+  if (!moveEntryTo(childId, parentId, null, false)) return;
+  renderLayerList();
+  pushHistory();
+}
+
+// Arma la lista de "raices" (sin padre) y, para cada Nulo, sus hijos
+// directos -- en el orden en que aparecen en sceneObjects (que es el mismo
+// orden que usan moveObject/reordenar). El panel de capas recorre esto en
+// profundidad para que cada figura salga debajo de su grupo, no suelta por
+// ahi solo con sangria.
+function buildTree() {
+  const rootIds = [];
+  const childrenOf = new Map();
+  sceneObjects.forEach(e => {
+    if (generatorOfCopy(e.id) != null) return; // las copias las maneja su generador
+    if (e.parentId != null && sceneObjects.has(e.parentId)) {
+      if (!childrenOf.has(e.parentId)) childrenOf.set(e.parentId, []);
+      childrenOf.get(e.parentId).push(e.id);
+    } else {
+      rootIds.push(e.id);
+    }
+  });
+  return { rootIds, childrenOf };
+}
+
+// Sube o baja una figura un lugar entre sus HERMANOS (misma figura padre,
+// o el nivel de arriba de todo si no tiene). El orden se guarda de verdad
+// (no es solo visual): se intercambian las dos posiciones dentro del Map
+// sceneObjects, asi que el nuevo orden sobrevive deshacer/rehacer y
+// guardar el proyecto, porque snapshotScene/rebuildSceneFrom recorren el
+// Map en este mismo orden.
+function moveObject(id, direction) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  const parentKey = entry.parentId != null ? entry.parentId : null;
+  const siblingIds = Array.from(sceneObjects.values())
+    .filter(e => (e.parentId != null ? e.parentId : null) === parentKey && generatorOfCopy(e.id) == null)
+    .map(e => e.id);
+  const idx = siblingIds.indexOf(id);
+  const swapWith = siblingIds[idx + direction];
+  if (swapWith == null) return; // ya esta en una punta de la lista
+  const ids = Array.from(sceneObjects.keys());
+  const i = ids.indexOf(id), j = ids.indexOf(swapWith);
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  const rebuilt = ids.map(k => [k, sceneObjects.get(k)]);
+  sceneObjects.clear();
+  rebuilt.forEach(([k, e]) => sceneObjects.set(k, e));
+  renderLayerList();
+  pushHistory();
+}
+
+// Solo es un estado de VISTA del panel (que carpetas estan abiertas o
+// cerradas) -- se guarda igual en el snapshot para que un grupo cerrado
+// siga cerrado despues de deshacer/abrir el proyecto, pero no hace falta
+// meterlo en el historial de deshacer como una accion en si misma.
+function toggleCollapse(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  entry.collapsed = !entry.collapsed;
+  renderLayerList();
+}
+
+function toggleVisible(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  entry.visible = !entry.visible;
+  entry.mesh.visible = entry.visible;
+  if (!entry.visible && selectedId != null && (selectedId === id || isDescendantOf(selectedId, id))) selectObject(null);
+  renderLayerList();
+  pushHistory();
+}
+
+function setColor(id, hex) {
+  const entry = sceneObjects.get(id);
+  if (!entry || !entry.mesh.material) return;
+  // En una Calcomania extruida, "Color Base" tiñe el FRENTE (donde va la
+  // imagen) -- el color de los LADOS es aparte, ver "Color lateral" y
+  // setDecalSideColor mas abajo.
+  const mat = getFrontMaterial(entry);
+  if (mat) mat.color.set(hex);
+}
+
+function setDecalSideColor(id, hex) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  entry.decalSideColor = new THREE.Color(hex).getHex();
+  const side = getSideMaterial(entry);
+  if (side) side.color.set(hex);
+}
+
+const noSelectionMsg = document.getElementById('noSelectionMsg');
+const matSection = document.getElementById('matSection');
+const dimRow = document.getElementById('dimRow');
+const symPropsSection = document.getElementById('symPropsSection');
+const clonerPropsSection = document.getElementById('clonerPropsSection');
+const textPropsSection = document.getElementById('textPropsSection');
+const lightPropsSection = document.getElementById('lightPropsSection');
+const lightPropsTitle = document.getElementById('lightPropsTitle');
+const lightColorInput = document.getElementById('lightColorInput');
+const lightIntensityInput = document.getElementById('lightIntensityInput');
+const lightIntensityVal = document.getElementById('lightIntensityVal');
+const lightDistanceInput = document.getElementById('lightDistanceInput');
+const lightDistanceVal = document.getElementById('lightDistanceVal');
+const lightDecayInput = document.getElementById('lightDecayInput');
+const lightDecayVal = document.getElementById('lightDecayVal');
+const lightSpotOnlyRow = document.getElementById('lightSpotOnlyRow');
+const lightAngleInput = document.getElementById('lightAngleInput');
+const lightAngleVal = document.getElementById('lightAngleVal');
+const lightPenumbraInput = document.getElementById('lightPenumbraInput');
+const lightPenumbraVal = document.getElementById('lightPenumbraVal');
+const lightShadowCheck = document.getElementById('lightShadowCheck');
+const materialTextureInput = document.getElementById('materialTextureInput');
+const materialTextureInfoRow = document.getElementById('materialTextureInfoRow');
+const materialTextureClearBtn = document.getElementById('materialTextureClearBtn');
+const propsDecalExtrudeRow = document.getElementById('propsDecalExtrudeRow');
+const propsDecalExtrusion = document.getElementById('propsDecalExtrusion');
+const propsDecalSideColorRow = document.getElementById('propsDecalSideColorRow');
+const propsDecalSideColor = document.getElementById('propsDecalSideColor');
+
+// Transform inputs
+const posX = document.getElementById('posX');
+const posY = document.getElementById('posY');
+const posZ = document.getElementById('posZ');
+const rotX = document.getElementById('rotX');
+const rotY = document.getElementById('rotY');
+const rotZ = document.getElementById('rotZ');
+const sizeX = document.getElementById('sizeX');
+const sizeY = document.getElementById('sizeY');
+const sizeZ = document.getElementById('sizeZ');
+const exactStepInput = document.getElementById('exactStepInput');
+const exactUnitLabel = document.getElementById('exactUnitLabel');
+const floorGapInput = document.getElementById('floorGapInput');
+const floorUnitLabel = document.getElementById('floorUnitLabel');
+
+function updateTransformInputs() {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || !entry.mesh) return;
+
+  const locked = isLocked(entry);
+  [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].forEach(inp => { if (inp) inp.disabled = locked; });
+
+  if (document.activeElement && [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].includes(document.activeElement)) {
+    return;
+  }
+
+  const p = entry.mesh.position;
+  if (posX) posX.value = p.x.toFixed(1).replace(/\.0$/, '');
+  if (posY) posY.value = p.y.toFixed(1).replace(/\.0$/, '');
+  if (posZ) posZ.value = p.z.toFixed(1).replace(/\.0$/, '');
+
+  const r = entry.mesh.rotation;
+  if (rotX) rotX.value = THREE.MathUtils.radToDeg(r.x).toFixed(1).replace(/\.0$/, '');
+  if (rotY) rotY.value = THREE.MathUtils.radToDeg(r.y).toFixed(1).replace(/\.0$/, '');
+  if (rotZ) rotZ.value = THREE.MathUtils.radToDeg(r.z).toFixed(1).replace(/\.0$/, '');
+
+  if (entry.mesh.geometry) {
+    if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+    const bb = entry.mesh.geometry.boundingBox;
+    const baseW = Math.max(0.1, bb.max.x - bb.min.x);
+    const baseH = Math.max(0.1, bb.max.y - bb.min.y);
+    const baseD = Math.max(0.1, bb.max.z - bb.min.z);
+    const uDiv = (typeof displayUnit !== 'undefined' && displayUnit === 'cm') ? 10 : 1;
+    if (sizeX) sizeX.value = ((baseW * Math.abs(entry.mesh.scale.x)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (sizeY) sizeY.value = ((baseH * Math.abs(entry.mesh.scale.y)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (sizeZ) sizeZ.value = ((baseD * Math.abs(entry.mesh.scale.z)) / uDiv).toFixed(1).replace(/\.0$/, '');
+    if (floorGapInput) {
+      entry.mesh.updateMatrixWorld(true);
+      const bWorld = entryWorldBox(entry);
+      floorGapInput.value = (bWorld.min.y / uDiv).toFixed(1).replace(/\.0$/, '');
+    }
+    if (dimRow) dimRow.style.display = 'flex';
+  } else {
+    if (dimRow) dimRow.style.display = 'none';
+  }
+}
+
+// Input listeners for Transform & Dimensions
+[posX, posY, posZ].forEach((inp, idx) => {
+  if (!inp) return;
+  const axes = ['x', 'y', 'z'];
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry) return;
+    const val = parseFloat(inp.value);
+    if (!isNaN(val)) entry.mesh.position[axes[idx]] = val;
+    refreshSplinePointHandles(); // si se esta editando una Curva/Revolucion/Tubo/Extrusion, sus bolitas tienen que seguir a la figura tambien al mover por numero (mismo motivo que Centrar/Al suelo)
+    refreshDependentCloners(entry.id);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+[rotX, rotY, rotZ].forEach((inp, idx) => {
+  if (!inp) return;
+  const axes = ['x', 'y', 'z'];
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry) return;
+    const val = parseFloat(inp.value);
+    if (!isNaN(val)) entry.mesh.rotation[axes[idx]] = THREE.MathUtils.degToRad(val);
+    refreshSplinePointHandles();
+    refreshDependentCloners(entry.id);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+[sizeX, sizeY, sizeZ].forEach((inp, idx) => {
+  if (!inp) return;
+  const axes = ['x', 'y', 'z'];
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.geometry) return;
+    const rawVal = parseFloat(inp.value);
+    const val = (typeof displayUnit !== 'undefined' && displayUnit === 'cm') ? rawVal * 10 : rawVal;
+    if (!isNaN(val) && val > 0) {
+      if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+      const bb = entry.mesh.geometry.boundingBox;
+      const baseSizes = [
+        Math.max(0.1, bb.max.x - bb.min.x),
+        Math.max(0.1, bb.max.y - bb.min.y),
+        Math.max(0.1, bb.max.z - bb.min.z)
+      ];
+      
+      const ax = axes[idx];
+      const oldScale = entry.mesh.scale[ax];
+      const newScale = (val / baseSizes[idx]) * (oldScale < 0 ? -1 : 1);
+
+      // Crece manteniendo fija la cara de abajo/izquierda/atras, este donde
+      // este el pivote y aunque la pieza este girada.
+      const dirV = new THREE.Vector3();
+      dirV[ax] = 1;
+      dirV.applyQuaternion(entry.mesh.quaternion);
+      entry.mesh.position.addScaledVector(dirV, bb.min[ax] * (oldScale - newScale));
+      entry.mesh.scale[ax] = newScale;
+
+      updateTransformInputs();
+      updateHandles(selectedId);
+      refreshSplinePointHandles();
+      refreshDependentCloners(entry.id);
+    }
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+transform.addEventListener('objectChange', () => {
+  if (toolMode === 'rig') { onRigGizmoChange(); return; }
+  if (snapEnabled && selectedId != null) {
+    applyLiveFurnitureSnap(selectedId);
+  }
+  updateTransformInputs();
+});
+
+// El gizmo clasico de TransformControls (los brazos de colores) y los
+// tiradores directos en mm (las bolitas en el centro de cada cara) hacen
+// lo mismo en modo Escalar -- tenerlos prendidos los dos a la vez hacia
+// facil agarrar el equivocado sin darse cuenta. Esta funcion decide cual
+// gizmo clasico mostrar (o ninguno) segun el modo actual; se usa en vez de
+// repetir "transform.attach(...)" suelto en cada lugar que puede cambiar
+// la seleccion o el modo.
+const primParamsSection = document.getElementById('primParamsSection');
+const primParamsTitle = document.getElementById('primParamsTitle');
+const primParamsBody = document.getElementById('primParamsBody');
+const subdivApplyBtn = document.getElementById('subdivApplyBtn');
+const boolPropsSection = document.getElementById('boolPropsSection');
+const boolTargetSelect = document.getElementById('boolTargetSelect');
+const boolUnionBtn = document.getElementById('boolUnionBtn');
+const boolSubBtn = document.getElementById('boolSubBtn');
+const boolIntBtn = document.getElementById('boolIntBtn');
+const loftPropsRow = document.getElementById('loftPropsRow');
+const loftTargetSelect = document.getElementById('loftTargetSelect');
+const loftApplyBtn = document.getElementById('loftApplyBtn');
+
+function refreshDependentCloners(targetId) {
+  if (targetId == null) return;
+  sceneObjects.forEach(c => {
+    if ((c.clonerMode === 'object' && c.clonerObjId === targetId) ||
+        (c.clonerMode === 'spline' && c.clonerSplineId === targetId)) {
+      updateClonerLive(c);
+    }
+  });
+}
+
+function rebuildSplinePresetGeometry(entry) {
+  if (!entry || entry.kind !== 'spline' || !entry.splinePreset || !SPLINE_PRESETS[entry.splinePreset]) return;
+  const params = resolveSplineParams(entry.splinePreset, entry.splineParams);
+  if (!entry.splineParams) entry.splineParams = params;
+  else Object.assign(entry.splineParams, params);
+  const data = generateSplinePresetData(entry.splinePreset, entry.splineParams);
+  if (!data) return;
+  entry.splinePoints = data.points;
+  entry.closed = !!data.closed;
+  entry.splineSharp = data.sharp;
+  const nextGeo = buildSplineLineGeometry(data.points, data.closed, data.sharp);
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = nextGeo;
+  if (splineEditingId === entry.id && typeof rebuildSplineEditHandles === 'function') {
+    rebuildSplineEditHandles(entry);
+  }
+  updateTransformInputs();
+  updateHandles(entry.id);
+  refreshDependentCloners(entry.id);
+}
+
+function renderParamFields(fields, getParams, onChange) {
+  fields.forEach(f => {
+    const curParams = getParams();
+    if (f.type === 'checkbox') {
+      const row = document.createElement('div');
+      row.className = 'prop-row-inline';
+      const lbl = document.createElement('label');
+      lbl.textContent = f.label;
+      const inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.checked = !!curParams[f.key];
+      inp.addEventListener('change', () => {
+        getParams()[f.key] = inp.checked;
+        onChange(true);
+      });
+      row.appendChild(lbl);
+      row.appendChild(inp);
+      primParamsBody.appendChild(row);
+    } else if (f.type === 'select') {
+      const row = document.createElement('div');
+      row.className = 'prop-row';
+      const lbl = document.createElement('label');
+      lbl.textContent = f.label;
+      const sel = document.createElement('select');
+      sel.className = 'axis-input';
+      sel.style.cssText = 'background:var(--bg-input); padding:5px; border:1px solid #3f3f3f; border-radius:4px; text-align:left;';
+      f.options.forEach(opt => {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sel.appendChild(o);
+      });
+      sel.value = curParams[f.key];
+      sel.addEventListener('change', () => {
+        getParams()[f.key] = sel.value;
+        onChange(true);
+      });
+      row.appendChild(lbl);
+      row.appendChild(sel);
+      primParamsBody.appendChild(row);
+    } else {
+      const row = document.createElement('div');
+      row.className = 'prop-row';
+      const lbl = document.createElement('label');
+      const valSpan = document.createElement('span');
+      valSpan.textContent = String(curParams[f.key]);
+      lbl.textContent = f.label + ': ';
+      lbl.appendChild(valSpan);
+      const inp = document.createElement('input');
+      inp.type = 'range';
+      inp.min = String(f.min);
+      inp.max = String(f.max);
+      inp.step = String(f.step);
+      inp.value = String(curParams[f.key]);
+      inp.addEventListener('input', () => {
+        const v = parseFloat(inp.value);
+        getParams()[f.key] = v;
+        valSpan.textContent = String(v);
+        onChange(false);
+      });
+      inp.addEventListener('change', () => pushHistory());
+      row.appendChild(lbl);
+      row.appendChild(inp);
+      primParamsBody.appendChild(row);
+    }
+  });
+}
+
+function rebuildPrimitiveGeometry(entry) {
+  if (!entry || !PRIM_SPECS[entry.kind] || entry.sculpted) return;
+  const params = resolvePrimParams(entry.kind, entry.primParams);
+  if (!entry.primParams) entry.primParams = params;
+  else Object.assign(entry.primParams, params);
+  const nextGeo = geometryFor(entry.kind, entry.primParams);
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = nextGeo;
+  if (entry.corners) applyCorners(entry);
+  if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
+    const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!entry.primParams.openEnded;
+    entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
+  }
+  updateTransformInputs();
+  updateHandles(entry.id);
+  if (entry.parentId != null) {
+    const p = sceneObjects.get(entry.parentId);
+    if (p && p.clonerMode) updateClonerLive(p);
+  }
+  refreshDependentCloners(entry.id);
+}
+
+function renderPrimParamsSection(entry) {
+  if (!primParamsSection || !primParamsBody) return;
+  const spec = PRIM_SPECS[entry.kind];
+  const splineSpec = entry.kind === 'spline' && entry.splinePreset ? SPLINE_PRESETS[entry.splinePreset] : null;
+  if (!spec && !splineSpec) {
+    primParamsSection.style.display = 'none';
+    primParamsBody.innerHTML = '';
+    return;
+  }
+  primParamsSection.style.display = 'flex';
+  if (primParamsTitle) primParamsTitle.textContent = 'Parámetros · ' + getOutlinerDisplayName(entry);
+  primParamsBody.innerHTML = '';
+
+  if (splineSpec) {
+    entry.splineParams = resolveSplineParams(entry.splinePreset, entry.splineParams);
+    renderParamFields(splineSpec.fields, () => entry.splineParams, (commit) => {
+      rebuildSplinePresetGeometry(entry);
+      if (commit) pushHistory();
+    });
+    return;
+  }
+
+  if (entry.sculpted) {
+    const note = document.createElement('div');
+    note.style.cssText = 'font-size:11px; color:#9e9e9e; line-height:1.35;';
+    note.textContent = 'Esta figura fue esculpida o modificada a mano; sus parámetros de primitiva están bloqueados para no perder los cambios.';
+    primParamsBody.appendChild(note);
+    return;
+  }
+
+  entry.primParams = resolvePrimParams(entry.kind, entry.primParams);
+  renderParamFields(spec.fields, () => entry.primParams, (commit) => {
+    rebuildPrimitiveGeometry(entry);
+    if (commit) pushHistory();
+  });
+}
+
+function isSolidBooleanCandidate(entry) {
+  return !!(entry && entry.mesh && entry.mesh.geometry && entry.kind !== 'null' && !isLightKind(entry.kind) && entry.kind !== 'spline' && entry.kind !== 'hair');
+}
+
+// =====================================================================
+// BOOLEANO VIVO (como el Boole de Cinema 4D): el Booleano es una figura que
+// lleva las piezas ADENTRO. La primera es la pieza y las demas la cortan (o
+// se le unen). Las de adentro no se dibujan: se ven en rojo transparente al
+// elegir el Booleano, y al moverlas o cambiarlas el resultado se rehace.
+// =====================================================================
+const BOOL_LABELS = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección' };
+
+function isBoolOperand(entry) {
+  const p = entry && entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  return !!(p && p.boolOp && isSolidBooleanCandidate(entry));
+}
+
+function boolOperands(bool) {
+  return Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id && isSolidBooleanCandidate(e));
+}
+
+// El Booleano vivo que se esta trabajando: el elegido, o el que lo contiene.
+function boolContext(entry) {
+  if (!entry) return null;
+  if (isBoolOperand(entry)) return sceneObjects.get(entry.parentId);
+  return entry.boolOp ? entry : null;
+}
+
+// Geometria de una pieza para calcular: un cubo sin retoques va con 6 caras
+// planas, que sale mucho mas rapido y limpio que sus caras subdivididas.
+let boolPlainBox = null;
+function boolSourceGeometry(e) {
+  if (e.kind === 'cube' && !e.sculpted && !e.corners && !e._rig) {
+    return boolPlainBox || (boolPlainBox = new THREE.BoxGeometry(66, 66, 66));
+  }
+  return e.mesh.geometry;
+}
+
+function boolStandIn(geometry, matrix) {
+  const m = new THREE.Mesh(geometry);
+  m.matrixAutoUpdate = false;
+  m.matrix.copy(matrix);
+  return m;
+}
+
+// Resultado en las medidas propias del Booleano. null = no quedo nada.
+function computeBoolean(parts, op) {
+  if (!parts.length) return null;
+  parts.forEach(p => p.mesh.updateMatrix());
+  let acc = boolSourceGeometry(parts[0]).clone().applyMatrix4(parts[0].mesh.matrix);
+  const identity = new THREE.Matrix4();
+  for (let i = 1; i < parts.length; i++) {
+    const next = performBooleanCSG(boolStandIn(acc, identity), boolStandIn(boolSourceGeometry(parts[i]), parts[i].mesh.matrix), op);
+    acc.dispose();
+    if (!next || !next.attributes.position || next.attributes.position.count < 3) return null;
+    acc = next;
+  }
+  acc.computeBoundingBox();
+  acc.computeBoundingSphere();
+  return acc;
+}
+
+function boolSignature(bool, parts) {
+  return bool.boolOp + parts.map(p => {
+    p.mesh.updateMatrix();
+    const g = p.mesh.geometry;
+    return `|${p.id}:${g.uuid}:${g.attributes.position.version}:${p.mesh.matrix.elements.map(v => v.toFixed(4)).join(',')}`;
+  }).join('');
+}
+
+// Rehace los Booleanos cuyas piezas cambiaron. Mientras se arrastra va
+// espaciando el calculo segun lo que tarda; "force" lo hace en el acto.
+function updateBooleans(force) {
+  const bools = Array.from(sceneObjects.values()).filter(e => e.boolOp && generatorOfCopy(e.id) == null);
+  if (!bools.length) return;
+  const depth = e => { let d = 0; for (let p = e; p && p.parentId != null && d < 50; d++) p = sceneObjects.get(p.parentId); return d; };
+  bools.sort((a, b) => depth(b) - depth(a)).forEach(bool => {
+    const all = boolOperands(bool);
+    if (!all.length) { bool.boolOp = null; return; } // sin piezas queda como figura fija
+    const parts = all.filter(p => p.visible); // el ojo de una pieza apaga su corte
+    const sig = boolSignature(bool, parts);
+    if (sig === bool._boolSig) return;
+    const now = performance.now();
+    if (!force && now < (bool._boolNext || 0)) return;
+    const geo = computeBoolean(parts, bool.boolOp);
+    bool._boolNext = performance.now() + (performance.now() - now) * 3;
+    bool._boolSig = sig;
+    if (!geo) {
+      if (parts.length) showToast('Con las piezas así no queda nada del Booleano: se muestra la forma anterior.', 'info');
+      return;
+    }
+    bool.mesh.geometry.dispose();
+    bool.mesh.geometry = geo;
+    if (selectedId === bool.id) { updateTransformInputs(); updateHandles(bool.id); }
+    refreshDependentCloners(bool.id);
+  });
+}
+
+// Siluetas de las piezas de adentro, para verlas y tocarlas.
+const boolGhosts = new THREE.Group();
+scene.add(boolGhosts);
+const boolGhostMap = new Map();
+function updateBooleanView() {
+  sceneObjects.forEach(e => {
+    const hidden = isBoolOperand(e);
+    if (hidden !== !!e._operand) {
+      e._operand = hidden;
+      e.mesh.layers.set(hidden ? 1 : 0); // capa 1: ni se dibuja ni se toca
+    }
+  });
+  const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const bool = boolContext(sel);
+  const wanted = new Map();
+  if (bool && toolMode !== 'sculpt' && bool.visible && !isAncestorHidden(bool)) {
+    boolOperands(bool).forEach((p, i) => {
+      // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
+      if (p.visible && (i > 0 || p.id === selectedId)) wanted.set(p.id, { p, base: i === 0 });
+    });
+  }
+  boolGhostMap.forEach((ghost, id) => {
+    if (wanted.has(id)) return;
+    boolGhosts.remove(ghost);
+    ghost.material.dispose();
+    ghost.children[0].geometry.dispose();
+    ghost.children[0].material.dispose();
+    boolGhostMap.delete(id);
+  });
+  wanted.forEach(({ p, base }, id) => {
+    let ghost = boolGhostMap.get(id);
+    if (!ghost) {
+      ghost = new THREE.Mesh(p.mesh.geometry, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+      ghost.add(new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ transparent: true, depthTest: false })));
+      ghost.matrixAutoUpdate = false;
+      ghost.renderOrder = 5;
+      ghost.userData.ownerId = id;
+      boolGhosts.add(ghost);
+      boolGhostMap.set(id, ghost);
+    }
+    const lines = ghost.children[0];
+    if (ghost.userData.geo !== p.mesh.geometry.uuid) {
+      ghost.userData.geo = p.mesh.geometry.uuid;
+      ghost.geometry = p.mesh.geometry; // compartida con la pieza: no se libera aca
+      lines.geometry.dispose();
+      lines.geometry = new THREE.EdgesGeometry(p.mesh.geometry, 30);
+    }
+    const color = base ? 0x4da3ff : 0xff6b6b;
+    ghost.material.color.setHex(color);
+    ghost.material.opacity = id === selectedId ? 0.28 : 0.1;
+    lines.material.color.setHex(color);
+    lines.material.opacity = id === selectedId ? 1 : 0.6;
+    p.mesh.updateWorldMatrix(true, false);
+    ghost.matrix.copy(p.mesh.matrixWorld);
+    ghost.matrixWorldNeedsUpdate = true;
+  });
+}
+
+function addBooleanOperand(bool, entry, op) {
+  if (!moveEntryTo(entry.id, bool.id, null, false)) return false;
+  bool.boolOp = op;
+  entry.visible = true;
+  entry.mesh.visible = true;
+  updateBooleans(true);
+  return true;
+}
+
+function applyBooleanOp(entryA, entryB, op) {
+  if (!isSolidBooleanCandidate(entryA) || !isSolidBooleanCandidate(entryB) || entryA.id === entryB.id) {
+    showToast('Elegí dos figuras sólidas distintas para aplicar el Booleano.', 'error');
+    return false;
+  }
+  entryA = boolContext(entryA) || entryA;
+  if (entryA === entryB || isDescendantOf(entryA.id, entryB.id) || isDescendantOf(entryB.id, entryA.id)) {
+    showToast('Esa pieza ya está dentro del Booleano.', 'info');
+    return false;
+  }
+  if ([entryA, entryB].some(e => isLocked(e) || generatorOfCopy(e.id) != null || isGenerator(sceneObjects.get(e.parentId)))) {
+    showToast('Una pieza está bloqueada o es parte de un Clonador o Simetría: desbloqueala o usá "Convertir en piezas".', 'info');
+    return false;
+  }
+  if (entryA.boolOp) {
+    if (!addBooleanOperand(entryA, entryB, op)) return false;
+  } else {
+    // El Booleano nace donde esta la primera pieza, sin escala propia (asi
+    // una tabla estirada no deforma lo que se gire adentro).
+    entryA.mesh.updateWorldMatrix(true, false);
+    entryB.mesh.updateWorldMatrix(true, false);
+    const node = parentNodeOf(entryA.parentId);
+    node.updateWorldMatrix(true, false);
+    const local = node.matrixWorld.clone().invert().multiply(entryA.mesh.matrixWorld);
+    const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+    local.decompose(pos, quat, scl);
+    const inv = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1)).invert().multiply(node.matrixWorld.clone().invert());
+    const parts = [entryA, entryB].map(e => ({ kind: e.kind, sculpted: e.sculpted, corners: e.corners, _rig: e._rig,
+      mesh: { geometry: e.mesh.geometry, updateMatrix() {}, matrix: inv.clone().multiply(e.mesh.matrixWorld) } }));
+    const geo = computeBoolean(parts, op);
+    if (!geo) {
+      showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
+      return false;
+    }
+    const snap = snapshotEntry(entryA);
+    Object.assign(snap, { id: objIdCounter++, kind: 'boolean', boolOp: op, parentId: entryA.parentId, name: null,
+      px: pos.x, py: pos.y, pz: pos.z, sx: 1, sy: 1, sz: 1, visible: true, collapsed: false, locked: false,
+      primParams: null, corners: null, rig: null, isMirrorOf: null, hairGeometry: serializeGeometry(geo) });
+    const euler = new THREE.Euler().setFromQuaternion(quat);
+    Object.assign(snap, { rx: euler.x, ry: euler.y, rz: euler.z });
+    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose; delete snap.stickers;
+    geo.dispose();
+    const bool = buildEntryFromSnapshot(snap);
+    node.add(bool.mesh);
+    sceneObjects.set(bool.id, bool);
+    reorderEntry(bool.id, entryA.id, true);
+    reparentEntry(entryA, bool.id);
+    reparentEntry(entryB, bool.id);
+    reorderEntry(entryB.id, entryA.id, false);
+    entryB.visible = true;
+    entryB.mesh.visible = true;
+    bool._boolSig = boolSignature(bool, boolOperands(bool));
+  }
+  const bool = boolContext(entryB) || entryA;
+  multiSelectedIds.clear();
+  updateBooleanView();
+  renderLayerList();
+  selectObject(bool.id);
+  pushHistory();
+  showToast(`Booleano (${BOOL_LABELS[op] || op}). Tocá la silueta roja para mover el corte.`, 'success');
+  return true;
+}
+
+// Deja las piezas sueltas otra vez y borra el resultado.
+function releaseBoolean(bool) {
+  const parts = Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id);
+  parts.slice().reverse().forEach(p => {
+    reparentEntry(p, bool.parentId);
+    reorderEntry(p.id, bool.id, false);
+  });
+  removeSubtree(bool.id);
+  updateBooleanView();
+  selectMany(parts.map(p => p.id));
+  pushHistory();
+}
+
+// Se queda la forma tal como esta y se van las piezas de adentro.
+function flattenBoolean(bool) {
+  updateBooleans(true);
+  const parts = boolOperands(bool);
+  bool.boolOp = null;
+  parts.forEach(p => removeSubtree(p.id));
+  updateBooleanView();
+  renderLayerList();
+  selectObject(bool.id);
+  pushHistory();
+}
+
+function boolBlocksEdit(entry) {
+  if (!entry || !(entry.boolOp || isBoolOperand(entry))) return false;
+  showToast('Es un Booleano: para esculpir o editar la forma, primero usá "Convertir en pieza".', 'info');
+  return true;
+}
+
+function applySubdivisionSurface(entry) {
+  if (!isSolidBooleanCandidate(entry) || boolBlocksEdit(entry)) return false;
+  hideRig(entry); // se suaviza la malla sin doblar y el esqueleto se conserva
+  const subGeo = subdivideSurfaceGeometry(entry.mesh.geometry);
+  if (!subGeo) {
+    if (toolMode !== 'edit') showRig(entry, true);
+    showToast('No se pudo subdividir (la malla ya tiene demasiados polígonos).', 'info');
+    return false;
+  }
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = subGeo;
+  entry.kind = 'subdiv';
+  entry.sculpted = false;
+  entry.primParams = undefined;
+  if (toolMode !== 'edit') showRig(entry, true);
+  renderLayerList();
+  selectObject(entry.id);
+  pushHistory();
+  showToast('Subdivisión suave (Subdivision Surface) aplicada.', 'success');
+  return true;
+}
+
+function applyLoftFromEntries(splineEntries) {
+  const valid = (splineEntries || []).filter(e => e && e.kind === 'spline' && e.splinePoints && e.splinePoints.length >= 2);
+  if (valid.length < 2) {
+    showToast('Hacen falta al menos 2 Curvas para crear un Loft.', 'error');
+    return null;
+  }
+  const worldProfiles = valid.map(e => {
+    e.mesh.updateMatrixWorld(true);
+    return e.splinePoints.map(p => p.clone().applyMatrix4(e.mesh.matrixWorld));
+  });
+  const closedProf = valid.every(e => !!e.closed);
+  const loftGeo = buildLoftGeometry(worldProfiles, closedProf, 32);
+  if (!loftGeo) return null;
+
+  const built = buildObject('loft', DEFAULT_COLOR, { geometryData: serializeGeometry(loftGeo) });
+  loftGeo.dispose();
+  built.node.material.side = THREE.DoubleSide;
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'loft', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: null, sculpted: false, name: '⛵ Loft', collapsed: false
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+  showToast('Superficie Loft creada entre las curvas.', 'success');
+  return id;
+}
+
+function syncTransformGizmo(entry) {
+  // En modo Curva, Edicion de caras, Huesos, Esculpir o Pelo el gizmo clasico
+  // del objeto entero no debe superponerse con los controles propios del modo.
+  if (entry && !isLocked(entry) && stickerMoveId !== entry.id &&
+      toolMode !== 'sculpt' &&
+      toolMode !== 'hair' &&
+      toolMode !== 'scale' &&
+      toolMode !== 'spline' &&
+      toolMode !== 'edit' &&
+      toolMode !== 'rig') {
+    transform.attach(entry.mesh);
+  } else if (toolMode !== 'rig') {
+    transform.detach();
+  }
+}
+
+// --- Ver adentro: opacidad de piezas o grupos, solo en pantalla. No toca el
+// material (no cambia el color, el despiece ni lo que se exporta). ---
+const xrayRow = document.getElementById('xrayRow');
+const xrayInput = document.getElementById('xrayInput');
+const xrayVal = document.getElementById('xrayVal');
+
+// Opacidad que le toca a una figura: la suya, la de sus grupos y, si es una
+// copia de Simetria/Clonador, la de su original.
+function xrayOf(entry) {
+  let v = 1;
+  for (let cur = entry, guard = 0; cur && guard++ < 50; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+    const parent = cur.parentId != null ? sceneObjects.get(cur.parentId) : null;
+    const srcId = cur.isMirrorOf != null ? cur.isMirrorOf
+      : (parent && parent.clonerChildIds && parent.clonerChildIds.includes(cur.id) ? parent.clonerSourceId : null);
+    const src = srcId != null ? sceneObjects.get(srcId) : null;
+    v = Math.min(v, cur.xray != null ? cur.xray : 1, src && src.xray != null ? src.xray : 1);
+  }
+  return v;
+}
+
+// El material transparente se pone solo mientras se dibuja el cuadro.
+const xraySwapped = [];
+function xrayMaterial(mesh, m, i, opacity) {
+  const cache = mesh.userData.xrayMats || (mesh.userData.xrayMats = []);
+  const g = cache[i] || (cache[i] = new THREE.MeshStandardMaterial({ transparent: true, depthWrite: false }));
+  if (g.map !== m.map) { g.map = m.map; g.needsUpdate = true; }
+  g.color.copy(m.color);
+  if (m.emissive) { g.emissive.copy(m.emissive); g.emissiveIntensity = m.emissiveIntensity; }
+  g.roughness = m.roughness;
+  g.metalness = m.metalness;
+  g.wireframe = m.wireframe;
+  g.side = m.side;
+  g.opacity = opacity * m.opacity;
+  return g;
+}
+function applyXray() {
+  sceneObjects.forEach(entry => {
+    const mesh = entry.mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+    const v = xrayOf(entry);
+    if (v >= 1) return;
+    const original = mesh.material;
+    xraySwapped.push([mesh, original]);
+    mesh.material = Array.isArray(original)
+      ? original.map((m, i) => xrayMaterial(mesh, m, i, v))
+      : xrayMaterial(mesh, original, 0, v);
+  });
+}
+function restoreXray() {
+  xraySwapped.forEach(([mesh, material]) => { mesh.material = material; });
+  xraySwapped.length = 0;
+}
+
+function updateXrayUI(entry) {
+  if (!xrayRow) return;
+  xrayRow.style.display = isLightKind(entry.kind) || entry.kind === 'spline' ? 'none' : '';
+  const pct = Math.round((entry.xray != null ? entry.xray : 1) * 100);
+  xrayInput.value = pct;
+  xrayVal.textContent = pct;
+}
+if (xrayInput) {
+  xrayInput.addEventListener('input', () => {
+    const v = parseInt(xrayInput.value, 10) / 100;
+    selectionIds().forEach(id => { sceneObjects.get(id).xray = v < 1 ? v : null; });
+    xrayVal.textContent = xrayInput.value;
+  });
+  xrayInput.addEventListener('change', () => { pushHistory(); });
+  document.getElementById('xrayResetBtn').addEventListener('click', () => {
+    let changed = false;
+    sceneObjects.forEach(e => { if (e.xray != null) { e.xray = null; changed = true; } });
+    xrayInput.value = 100;
+    xrayVal.textContent = 100;
+    if (changed) pushHistory();
+  });
+}
+
+function selectObject(id) {
+  const gen = id != null ? generatorOfCopy(id) : null;
+  if (gen != null) id = gen; // una copia no se edita suelta: se elige su Clonador/Simetria
+  if (id == null || !multiSelectedIds.has(id)) multiSelectedIds.clear();
+  selectedId = id;
+  const entry = id != null ? sceneObjects.get(id) : null;
+  if (entry) {
+    expandAncestorsOf(id);
+    syncTransformGizmo(entry);
+    propsPanel.style.display = 'flex';
+    if (noSelectionMsg) noSelectionMsg.style.display = 'none';
+
+    updateXrayUI(entry);
+    // Update Transform & Dimensions
+    updateTransformInputs();
+    renderPrimParamsSection(entry);
+
+    // Material properties + Explorador Material FX
+    if (entry.mesh.material) {
+      if (matSection) matSection.style.display = 'block';
+      const frontMat = getFrontMaterial(entry);
+      propsColor.value = '#' + frontMat.color.getHexString();
+      propsRoughness.value = frontMat.roughness != null ? frontMat.roughness : 0.5;
+      propsMetalness.value = frontMat.metalness != null ? frontMat.metalness : 0.05;
+      propsOpacity.value = frontMat.opacity != null ? frontMat.opacity : 1.0;
+      propsWireframe.checked = !!frontMat.wireframe;
+      if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
+      if (typeof syncMaterialFXUI === 'function') syncMaterialFXUI(entry);
+      syncStickerUI(entry);
+    } else {
+      if (matSection) matSection.style.display = 'none';
+    }
+
+    // "Extrusion" de Calcomania -- convertir el plano con la imagen en una
+    // figura 3D solida con la silueta exacta del logo (ver
+    // applyDecalExtrusion). Solo tiene sentido para kind:'decal'.
+    if (propsDecalExtrudeRow) {
+      const isDecal = entry.kind === 'decal';
+      propsDecalExtrudeRow.style.display = isDecal ? 'block' : 'none';
+      if (isDecal) {
+        propsDecalExtrusion.value = entry.decalExtrusion || 0;
+        const sideMat = getSideMaterial(entry);
+        const sideHex = sideMat ? sideMat.color.getHex() : (entry.decalSideColor != null ? entry.decalSideColor : DECAL_SIDE_DEFAULT_COLOR);
+        propsDecalSideColor.value = '#' + new THREE.Color(sideHex).getHexString();
+        if (propsDecalSideColorRow) propsDecalSideColorRow.style.display = entry.decalExtrusion ? 'block' : 'none';
+      }
+    }
+
+    // Propiedades de Luz (Puntual/Foco) -- no tienen material (mesh.material
+    // no existe, es un Group), asi que viven en su propia seccion aparte.
+    if (lightPropsSection) {
+      const isLight = isLightKind(entry.kind);
+      lightPropsSection.style.display = isLight ? 'block' : 'none';
+      if (isLight) {
+        const light = entry.mesh.userData.light;
+        lightPropsTitle.textContent = KIND_LABEL[entry.kind];
+        lightColorInput.value = '#' + (new THREE.Color(entry.lightColor != null ? entry.lightColor : 0xffe9b3)).getHexString();
+        lightIntensityInput.value = entry.lightIntensity != null ? entry.lightIntensity : (light ? light.intensity / LIGHT_INTENSITY_SCALE : 60);
+        lightIntensityVal.textContent = lightIntensityInput.value;
+        lightDistanceInput.value = entry.lightDistance != null ? entry.lightDistance : 0;
+        lightDistanceVal.textContent = lightDistanceInput.value;
+        lightDecayInput.value = entry.lightDecay != null ? entry.lightDecay : 2;
+        lightDecayVal.textContent = lightDecayInput.value;
+        lightShadowCheck.checked = !!entry.lightCastShadow;
+        const isSpot = entry.kind === 'light-spot';
+        lightSpotOnlyRow.style.display = isSpot ? 'block' : 'none';
+        if (isSpot) {
+          lightAngleInput.value = entry.lightAngle != null ? entry.lightAngle : 35;
+          lightAngleVal.textContent = lightAngleInput.value;
+          lightPenumbraInput.value = entry.lightPenumbra != null ? entry.lightPenumbra : 0.3;
+          lightPenumbraVal.textContent = lightPenumbraInput.value;
+        }
+      }
+    }
+
+    // Symmetry modifier properties
+    if (symPropsSection) {
+      const isSym = entry.symmetrySourceId != null || (entry.parentId && sceneObjects.get(entry.parentId)?.symmetrySourceId != null);
+      symPropsSection.style.display = isSym ? 'block' : 'none';
+      if (isSym) {
+        const symEntry = entry.symmetrySourceId != null ? entry : sceneObjects.get(entry.parentId);
+        const symAxisSelect = document.getElementById('symAxisSelect');
+        const symOffsetInput = document.getElementById('symOffsetInput');
+        if (symAxisSelect) symAxisSelect.value = symEntry.symAxis || 'x';
+        if (symOffsetInput) symOffsetInput.value = symEntry.symOffset || 0;
+      }
+    }
+
+    // Cloner modifier properties
+    if (clonerPropsSection) {
+      const isCloner = entry.clonerMode != null || (entry.parentId && sceneObjects.get(entry.parentId)?.clonerMode != null);
+      clonerPropsSection.style.display = isCloner ? 'block' : 'none';
+      if (isCloner) {
+        const clonerEntry = entry.clonerMode != null ? entry : sceneObjects.get(entry.parentId);
+        const clonerModeSelect = document.getElementById('clonerModeSelect');
+        const clonerCountInput = document.getElementById('clonerCountInput');
+        const clonerCountVal = document.getElementById('clonerCountVal');
+        const clonerSepX = document.getElementById('clonerSepX');
+        const clonerSepY = document.getElementById('clonerSepY');
+        const clonerSepZ = document.getElementById('clonerSepZ');
+        const clonerRadiusInput = document.getElementById('clonerRadiusInput');
+        const clonerRadiusVal = document.getElementById('clonerRadiusVal');
+        const clonerRotCheck = document.getElementById('clonerRotCheck');
+        const clonerRotAxisSelect = document.getElementById('clonerRotAxisSelect');
+        const clonerLinearRow = document.getElementById('clonerLinearRow');
+        const clonerCircularRow = document.getElementById('clonerCircularRow');
+        const clonerGridRow = document.getElementById('clonerGridRow');
+        const clonerSplineRow = document.getElementById('clonerSplineRow');
+        const clonerSplineSelect = document.getElementById('clonerSplineSelect');
+        const clonerSplineAlignCheck = document.getElementById('clonerSplineAlignCheck');
+        const clonerObjectRow = document.getElementById('clonerObjectRow');
+        const clonerObjSelect = document.getElementById('clonerObjSelect');
+        const clonerObjDistSelect = document.getElementById('clonerObjDistSelect');
+        const clonerObjOffsetInput = document.getElementById('clonerObjOffsetInput');
+        const clonerObjOffsetVal = document.getElementById('clonerObjOffsetVal');
+        const clonerObjAlignCheck = document.getElementById('clonerObjAlignCheck');
+        const clonerGridXInput = document.getElementById('clonerGridXInput');
+        const clonerGridYInput = document.getElementById('clonerGridYInput');
+        const clonerGridZInput = document.getElementById('clonerGridZInput');
+        const clonerGridSepXInput = document.getElementById('clonerGridSepXInput');
+        const clonerGridSepYInput = document.getElementById('clonerGridSepYInput');
+        const clonerGridSepZInput = document.getElementById('clonerGridSepZInput');
+        const clonerGridRotInput = document.getElementById('clonerGridRotInput');
+        const clonerGridRotVal = document.getElementById('clonerGridRotVal');
+        const clonerGridRotAxisSelect = document.getElementById('clonerGridRotAxisSelect');
+
+        const modeNow = clonerEntry.clonerMode || 'linear';
+        if (clonerModeSelect) clonerModeSelect.value = modeNow;
+        const curCount = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
+        if (clonerCountInput) {
+          const baseMax = modeNow === 'object' ? 200 : 64;
+          clonerCountInput.max = String(Math.max(baseMax, curCount));
+          clonerCountInput.value = curCount;
+        }
+        if (clonerCountVal) clonerCountVal.textContent = curCount;
+        if (clonerSepX) clonerSepX.value = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
+        if (clonerSepY) clonerSepY.value = clonerEntry.sepY != null ? clonerEntry.sepY : 0;
+        if (clonerSepZ) clonerSepZ.value = clonerEntry.sepZ != null ? clonerEntry.sepZ : 0;
+        if (clonerRadiusInput) clonerRadiusInput.value = clonerEntry.radius != null ? clonerEntry.radius : 120;
+        if (clonerRadiusVal) clonerRadiusVal.textContent = clonerEntry.radius != null ? clonerEntry.radius : 120;
+        if (clonerRotCheck) clonerRotCheck.checked = clonerEntry.rotCopies !== false;
+        // Eje de giro de cada copia circular: independiente del eje del
+        // circulo (clonerAxis) -- si el diseño es viejo y todavia no tiene
+        // este campo guardado, se muestra el mismo eje del circulo (el
+        // comportamiento de siempre) en vez de forzar "Y".
+        if (clonerRotAxisSelect) clonerRotAxisSelect.value = clonerEntry.clonerRotAxis || clonerEntry.clonerAxis || 'y';
+        // Cuadricula: hasta ahora estos 6 campos (filas/cols/pisos y su
+        // separacion propia) solo se podian fijar UNA vez, en el modal de
+        // creacion -- quedaba anotado en "Pendiente" que no habia forma de
+        // tocarlos despues desde Atributos, a diferencia de Lineal/Circular.
+        // `updateClonerLive()` ya sabia leer `gridX/gridY/gridZ`/`sepX/sepY/sepZ`
+        // (los mismos 3 campos de separacion que usa Lineal) para reconstruir
+        // la grilla -- solo faltaba esta UI para poder cambiarlos en vivo.
+        if (clonerGridXInput) clonerGridXInput.value = clonerEntry.gridX != null ? clonerEntry.gridX : 3;
+        if (clonerGridYInput) clonerGridYInput.value = clonerEntry.gridY != null ? clonerEntry.gridY : 1;
+        if (clonerGridZInput) clonerGridZInput.value = clonerEntry.gridZ != null ? clonerEntry.gridZ : 3;
+        if (clonerGridSepXInput) clonerGridSepXInput.value = clonerEntry.gridSepX != null ? clonerEntry.gridSepX : (clonerEntry.sepX > 0 ? clonerEntry.sepX : 80);
+        if (clonerGridSepYInput) clonerGridSepYInput.value = clonerEntry.gridSepY != null ? clonerEntry.gridSepY : (clonerEntry.sepY > 0 ? clonerEntry.sepY : 80);
+        if (clonerGridSepZInput) clonerGridSepZInput.value = clonerEntry.gridSepZ != null ? clonerEntry.gridSepZ : (clonerEntry.sepZ > 0 ? clonerEntry.sepZ : 80);
+        if (clonerGridRotInput) clonerGridRotInput.value = clonerEntry.gridRotDeg || 0;
+        if (clonerGridRotVal) clonerGridRotVal.textContent = clonerEntry.gridRotDeg || 0;
+        if (clonerGridRotAxisSelect) clonerGridRotAxisSelect.value = clonerEntry.gridRotAxis || 'y';
+
+        // Efector Aleatorio: valores actuales del clonador seleccionado.
+        const clonerRandomPosInput = document.getElementById('clonerRandomPosInput');
+        const clonerRandomPosVal = document.getElementById('clonerRandomPosVal');
+        const clonerRandomRotInput = document.getElementById('clonerRandomRotInput');
+        const clonerRandomRotVal = document.getElementById('clonerRandomRotVal');
+        const clonerRandomScaleInput = document.getElementById('clonerRandomScaleInput');
+        const clonerRandomScaleVal = document.getElementById('clonerRandomScaleVal');
+        if (clonerRandomPosInput) clonerRandomPosInput.value = clonerEntry.randomPos || 0;
+        if (clonerRandomPosVal) clonerRandomPosVal.textContent = clonerEntry.randomPos || 0;
+        if (clonerRandomRotInput) clonerRandomRotInput.value = clonerEntry.randomRot || 0;
+        if (clonerRandomRotVal) clonerRandomRotVal.textContent = clonerEntry.randomRot || 0;
+        if (clonerRandomScaleInput) clonerRandomScaleInput.value = clonerEntry.randomScale || 0;
+        if (clonerRandomScaleVal) clonerRandomScaleVal.textContent = clonerEntry.randomScale || 0;
+
+        // Escala Progresiva: checkbox + "Invertir" (solo se ve con el
+        // checkbox prendido -- no tiene sentido invertir una rampa que no
+        // existe) y la etiqueta del slider de arriba cambia de nombre para
+        // dejar claro que, en este modo, ese numero es el RANGO de la rampa
+        // (grande<->chico) y no una fuerza de variacion al azar.
+        const clonerScaleProgressiveInput = document.getElementById('clonerScaleProgressiveInput');
+        const clonerScaleProgressiveInvertInput = document.getElementById('clonerScaleProgressiveInvertInput');
+        const clonerScaleInvertLabel = document.getElementById('clonerScaleInvertLabel');
+        const clonerScaleLabelText = document.getElementById('clonerScaleLabelText');
+        if (clonerScaleProgressiveInput) clonerScaleProgressiveInput.checked = !!clonerEntry.scaleProgressive;
+        if (clonerScaleProgressiveInvertInput) clonerScaleProgressiveInvertInput.checked = !!clonerEntry.scaleProgressiveInvert;
+        if (clonerScaleInvertLabel) clonerScaleInvertLabel.style.display = clonerEntry.scaleProgressive ? 'flex' : 'none';
+        if (clonerScaleLabelText) clonerScaleLabelText.textContent = clonerEntry.scaleProgressive ? 'Rango de Escala (Progresivo)' : 'Escala Aleatoria';
+
+        if (clonerSplineSelect) {
+          clonerSplineSelect.innerHTML = '<option value="">Elegir curva...</option>';
+          sceneObjects.forEach(cand => {
+            if (!cand.splinePoints || cand.splinePoints.length < 2) return;
+            const opt = document.createElement('option');
+            opt.value = String(cand.id);
+            opt.textContent = getOutlinerDisplayName(cand);
+            clonerSplineSelect.appendChild(opt);
+          });
+          clonerSplineSelect.value = clonerEntry.clonerSplineId != null ? String(clonerEntry.clonerSplineId) : '';
+        }
+        if (clonerSplineAlignCheck) clonerSplineAlignCheck.checked = clonerEntry.clonerSplineAlign !== false;
+
+        if (clonerObjSelect) {
+          clonerObjSelect.innerHTML = '<option value="">Elegir objeto destino...</option>';
+          const blockedIds = new Set(getSubtreeIds(clonerEntry.id));
+          sceneObjects.forEach(cand => {
+            if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+            const opt = document.createElement('option');
+            opt.value = String(cand.id);
+            opt.textContent = getOutlinerDisplayName(cand);
+            clonerObjSelect.appendChild(opt);
+          });
+          clonerObjSelect.value = clonerEntry.clonerObjId != null ? String(clonerEntry.clonerObjId) : '';
+        }
+        if (clonerObjDistSelect) clonerObjDistSelect.value = clonerEntry.clonerObjDist || 'vertices';
+        if (clonerObjOffsetInput) clonerObjOffsetInput.value = clonerEntry.clonerObjOffset || 0;
+        if (clonerObjOffsetVal) clonerObjOffsetVal.textContent = clonerEntry.clonerObjOffset || 0;
+        if (clonerObjAlignCheck) clonerObjAlignCheck.checked = clonerEntry.clonerObjAlign !== false;
+
+        if (clonerLinearRow) clonerLinearRow.style.display = modeNow === 'linear' ? 'flex' : 'none';
+        if (clonerCircularRow) clonerCircularRow.style.display = modeNow === 'circular' ? 'flex' : 'none';
+        if (clonerGridRow) clonerGridRow.style.display = modeNow === 'grid' ? 'flex' : 'none';
+        if (clonerSplineRow) clonerSplineRow.style.display = modeNow === 'spline' ? 'flex' : 'none';
+        if (clonerObjectRow) clonerObjectRow.style.display = modeNow === 'object' ? 'flex' : 'none';
+        renderCornerClonerRow(clonerEntry);
+      }
+    }
+
+    // Subdivision Surface, Booleano CSG y Loft
+    if (subdivApplyBtn) {
+      subdivApplyBtn.style.display = isSolidBooleanCandidate(entry) ? 'flex' : 'none';
+    }
+    if (boolPropsSection) {
+      const canBool = isSolidBooleanCandidate(entry);
+      boolPropsSection.style.display = canBool ? 'block' : 'none';
+      const liveBool = boolContext(entry);
+      document.getElementById('boolLiveRow').style.display = liveBool ? 'block' : 'none';
+      [[boolUnionBtn, 'union'], [boolSubBtn, 'subtract'], [boolIntBtn, 'intersect']].forEach(([b, op]) => {
+        if (b) b.style.outline = liveBool && liveBool.boolOp === op ? '2px solid #f5a623' : '';
+      });
+      if (canBool && boolTargetSelect) {
+        const prev = boolTargetSelect.value;
+        boolTargetSelect.innerHTML = `<option value="">${liveBool ? 'Agregar otra pieza...' : 'Elegir segundo objeto...'}</option>`;
+        sceneObjects.forEach(cand => {
+          if (cand.id === entry.id || !cand.visible || !isSolidBooleanCandidate(cand)) return;
+          if (liveBool && (cand === liveBool || isDescendantOf(cand.id, liveBool.id) || isDescendantOf(liveBool.id, cand.id))) return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          boolTargetSelect.appendChild(opt);
+        });
+        if (prev && Array.from(boolTargetSelect.options).some(o => o.value === prev)) boolTargetSelect.value = prev;
+      }
+    }
+    if (loftPropsRow) {
+      const isSpline = entry.kind === 'spline';
+      loftPropsRow.style.display = isSpline ? 'block' : 'none';
+      if (isSpline && loftTargetSelect) {
+        const prev = loftTargetSelect.value;
+        loftTargetSelect.innerHTML = '<option value="">Elegir otra curva...</option>';
+        sceneObjects.forEach(cand => {
+          if (cand.id === entry.id || cand.kind !== 'spline') return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          loftTargetSelect.appendChild(opt);
+        });
+        if (prev && Array.from(loftTargetSelect.options).some(o => o.value === prev)) loftTargetSelect.value = prev;
+      }
+    }
+
+    // Generador de Revolucion (Lathe): el boton para aplicarlo solo tiene
+    // sentido sobre una curva ('spline') todavia sin convertir; una vez
+    // aplicado, en su lugar aparece el control en vivo de "Segmentos" --
+    // mismo patron que Simetria/Clonador (parametros del generador
+    // siempre editables despues en Atributos, no solo al crearlo).
+    if (latheApplyBtn) latheApplyBtn.style.display = (entry.kind === 'spline') ? 'flex' : 'none';
+    const latheSegmentsRow = document.getElementById('latheSegmentsRow');
+    if (latheSegmentsRow) {
+      latheSegmentsRow.style.display = (entry.kind === 'lathe') ? 'block' : 'none';
+      if (entry.kind === 'lathe') {
+        const latheSegmentsInput = document.getElementById('latheSegmentsInput');
+        const latheSegmentsVal = document.getElementById('latheSegmentsVal');
+        const segs = entry.latheSegments || 32;
+        if (latheSegmentsInput) latheSegmentsInput.value = segs;
+        if (latheSegmentsVal) latheSegmentsVal.textContent = segs;
+        const latheCapsCheckEl = document.getElementById('latheCapsCheck');
+        if (latheCapsCheckEl) latheCapsCheckEl.checked = (entry.latheCaps !== false); // por defecto prendido (igual que Cinema4D)
+      }
+    }
+
+    // Generador de Tubo: mismo patron que Revolucion -- el boton para
+    // aplicarlo aparece sobre una curva sin convertir todavia, y una vez
+    // aplicado aparecen los 3 controles en vivo (grosor raiz/punta,
+    // segmentos radiales) en su lugar.
+    const tubeApplyBtnEl = document.getElementById('tubeApplyBtn');
+    if (tubeApplyBtnEl) tubeApplyBtnEl.style.display = (entry.kind === 'spline') ? 'flex' : 'none';
+    const tubeParamsRow = document.getElementById('tubeParamsRow');
+    if (tubeParamsRow) {
+      tubeParamsRow.style.display = (entry.kind === 'tube') ? 'block' : 'none';
+      if (entry.kind === 'tube') {
+        const tubeRootInput = document.getElementById('tubeRootRadiusInput');
+        const tubeRootVal = document.getElementById('tubeRootRadiusVal');
+        const tubeTipInput = document.getElementById('tubeTipRadiusInput');
+        const tubeTipVal = document.getElementById('tubeTipRadiusVal');
+        const tubeSegInput = document.getElementById('tubeRadialSegInput');
+        const tubeSegVal = document.getElementById('tubeRadialSegVal');
+        const root = entry.tubeRootRadius != null ? entry.tubeRootRadius : TUBE_DEFAULT_ROOT_RADIUS;
+        const tip = entry.tubeTipRadius != null ? entry.tubeTipRadius : TUBE_DEFAULT_TIP_RADIUS;
+        const segs = entry.tubeRadialSegments || TUBE_DEFAULT_RADIAL_SEGMENTS;
+        if (tubeRootInput) tubeRootInput.value = root;
+        if (tubeRootVal) tubeRootVal.textContent = root;
+        if (tubeTipInput) tubeTipInput.value = tip;
+        if (tubeTipVal) tubeTipVal.textContent = tip;
+        if (tubeSegInput) tubeSegInput.value = segs;
+        if (tubeSegVal) tubeSegVal.textContent = segs;
+      }
+    }
+
+    // Generador de Extrusión: mismo patron -- boton sobre una curva
+    // cerrada sin convertir, y una vez aplicado los controles en vivo de
+    // profundidad y bisel en su lugar.
+    const extrudeApplyBtnEl = document.getElementById('extrudeApplyBtn');
+    if (extrudeApplyBtnEl) extrudeApplyBtnEl.style.display = (entry.kind === 'spline') ? 'flex' : 'none';
+    const extrudeParamsRow = document.getElementById('extrudeParamsRow');
+    if (extrudeParamsRow) {
+      extrudeParamsRow.style.display = (entry.kind === 'extrude') ? 'block' : 'none';
+      if (entry.kind === 'extrude') {
+        const extrudeDepthInput = document.getElementById('extrudeDepthInput');
+        const extrudeDepthVal = document.getElementById('extrudeDepthVal');
+        const extrudeBevelCheck = document.getElementById('extrudeBevelCheck');
+        const extrudeBevelSizeInput = document.getElementById('extrudeBevelSizeInput');
+        const extrudeBevelSizeVal = document.getElementById('extrudeBevelSizeVal');
+        const depth = entry.extrudeDepth != null ? entry.extrudeDepth : EXTRUDE_DEFAULT_DEPTH;
+        const bsize = entry.extrudeBevelSize != null ? entry.extrudeBevelSize : EXTRUDE_DEFAULT_BEVEL_SIZE;
+        if (extrudeDepthInput) extrudeDepthInput.value = depth;
+        if (extrudeDepthVal) extrudeDepthVal.textContent = depth;
+        if (extrudeBevelCheck) extrudeBevelCheck.checked = !!entry.extrudeBevel;
+        if (extrudeBevelSizeInput) extrudeBevelSizeInput.value = bsize;
+        if (extrudeBevelSizeVal) extrudeBevelSizeVal.textContent = bsize;
+      }
+    }
+
+    // Texto 3D: contenido, tipografia, tamaño, profundidad y bisel, todo
+    // editable en vivo (misma regla de siempre: todo parametro del
+    // generador queda disponible despues en Atributos, no solo al crearlo).
+    if (textPropsSection) {
+      textPropsSection.style.display = (entry.kind === 'text') ? 'block' : 'none';
+      if (entry.kind === 'text') {
+        const textContentInput = document.getElementById('textContentInput');
+        const textFontSelect = document.getElementById('textFontSelect');
+        const textSizeInput = document.getElementById('textSizeInput');
+        const textSizeVal = document.getElementById('textSizeVal');
+        const textDepthInput = document.getElementById('textDepthInput');
+        const textDepthVal = document.getElementById('textDepthVal');
+        const textBevelCheck = document.getElementById('textBevelCheck');
+        const textBevelSizeInput = document.getElementById('textBevelSizeInput');
+        const textBevelSizeVal = document.getElementById('textBevelSizeVal');
+        if (textContentInput) textContentInput.value = entry.text != null ? entry.text : TEXT_DEFAULT_TEXT;
+        if (textFontSelect) textFontSelect.value = entry.fontKey || TEXT_DEFAULT_FONT;
+        const size = entry.textSize != null ? entry.textSize : TEXT_DEFAULT_SIZE;
+        const depth = entry.textDepth != null ? entry.textDepth : TEXT_DEFAULT_DEPTH;
+        const bsize = entry.textBevelSize != null ? entry.textBevelSize : TEXT_DEFAULT_BEVEL_SIZE;
+        if (textSizeInput) textSizeInput.value = size;
+        if (textSizeVal) textSizeVal.textContent = size;
+        if (textDepthInput) textDepthInput.value = depth;
+        if (textDepthVal) textDepthVal.textContent = depth;
+        if (textBevelCheck) textBevelCheck.checked = !!entry.textBevel;
+        if (textBevelSizeInput) textBevelSizeInput.value = bsize;
+        if (textBevelSizeVal) textBevelSizeVal.textContent = bsize;
+
+        // "Adaptar a Curva": el desplegable se llena de nuevo cada vez que
+        // se selecciona este Texto (la lista de Curvas/Revoluciones/Tubos/
+        // Extrusiones de la escena puede haber cambiado) -- se ofrece
+        // cualquier figura con puntos editables MENOS este mismo texto.
+        const textSplineTargetSelect = document.getElementById('textSplineTargetSelect');
+        const textSplineParamsRow = document.getElementById('textSplineParamsRow');
+        if (textSplineTargetSelect) {
+          textSplineTargetSelect.innerHTML = '<option value="">Ninguno (texto recto)</option>';
+          sceneObjects.forEach(cand => {
+            if (cand.id === entry.id || !canEditSplinePoints(cand)) return;
+            const opt = document.createElement('option');
+            opt.value = String(cand.id);
+            opt.textContent = cand.name || (KIND_LABEL[cand.kind] || cand.kind) + '_' + cand.id;
+            textSplineTargetSelect.appendChild(opt);
+          });
+          textSplineTargetSelect.value = entry.textSplineTargetId != null ? String(entry.textSplineTargetId) : '';
+        }
+        const attached = entry.textSplineTargetId != null;
+        if (textSplineParamsRow) textSplineParamsRow.style.display = attached ? 'block' : 'none';
+        if (attached) {
+          const letterCountEl = document.getElementById('textLetterCountInput');
+          const letterCountVal = document.getElementById('textLetterCountVal');
+          const startPercentEl = document.getElementById('textStartPercentInput');
+          const startPercentVal = document.getElementById('textStartPercentVal');
+          const coveragePercentEl = document.getElementById('textCoveragePercentInput');
+          const coveragePercentVal = document.getElementById('textCoveragePercentVal');
+          const alignEl = document.getElementById('textAlignToTangentCheck');
+          const flipEl = document.getElementById('textFlipUpCheck');
+          const reverseEl = document.getElementById('textReverseDirectionCheck');
+          const tiltEl = document.getElementById('textTiltDegInput');
+          const tiltVal = document.getElementById('textTiltDegVal');
+          const letterCount = entry.textLetterCount != null ? entry.textLetterCount : [...(entry.text || '')].length;
+          const startPercent = entry.textStartPercent != null ? entry.textStartPercent : 0;
+          const coveragePercent = entry.textCoveragePercent != null ? entry.textCoveragePercent : 100;
+          const tiltDeg = entry.textTiltDeg != null ? entry.textTiltDeg : 0;
+          if (letterCountEl) letterCountEl.value = letterCount;
+          if (letterCountVal) letterCountVal.textContent = letterCount;
+          if (startPercentEl) startPercentEl.value = startPercent;
+          if (startPercentVal) startPercentVal.textContent = startPercent;
+          if (coveragePercentEl) coveragePercentEl.value = coveragePercent;
+          if (coveragePercentVal) coveragePercentVal.textContent = coveragePercent;
+          if (alignEl) alignEl.checked = entry.textAlignToTangent !== false;
+          if (flipEl) flipEl.checked = !!entry.textFlipUp;
+          if (reverseEl) reverseEl.checked = !!entry.textReverseDirection;
+          if (tiltEl) tiltEl.value = tiltDeg;
+          if (tiltVal) tiltVal.textContent = tiltDeg;
+        }
+      }
+    }
+
+    // Si estamos en modo Curva, mostrar/ocultar las bolitas de edicion de
+    // puntos segun si lo seleccionado tiene puntos editables -- una Curva
+    // sin convertir, o una ya convertida en Revolucion/Tubo/Extrusion (se
+    // puede volver a entrar a ajustarla en cualquier momento).
+    if (toolMode === 'spline') {
+      if (canEditSplinePoints(entry)) startSplinePointEdit(id);
+      else stopSplinePointEdit();
+    }
+
+  } else {
+    transform.detach();
+    propsPanel.style.display = 'none';
+    if (noSelectionMsg) noSelectionMsg.style.display = 'block';
+    if (toolMode === 'spline') stopSplinePointEdit();
+  }
+  updateHandles(id);
+  renderLayerList();
+}
+
+function focusCameraOnSelection() {
+  if (selectedId == null) return;
+  const box = new THREE.Box3();
+  selectionIds().forEach(id => {
+    const e = sceneObjects.get(id);
+    const b = entryWorldBox(e);
+    if (b.isEmpty()) b.expandByPoint(e.mesh.getWorldPosition(new THREE.Vector3()));
+    box.union(b);
+  });
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const radius = Math.max(sphere.radius, 40) * 1.15;
+  const aspect = Math.min(1, wrap.clientWidth / wrap.clientHeight);
+
+  const offset = activeCamera.position.clone().sub(orbit.target);
+  if (offset.lengthSq() < 1) offset.set(120, 100, 160);
+  offset.normalize();
+  if (activeCamera.isPerspectiveCamera) {
+    const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) * aspect);
+    offset.multiplyScalar(radius / Math.sin(half));
+  } else {
+    offset.multiplyScalar(radius + 5000); // lejos, para que un mueble alto no salga cortado
+    activeCamera.zoom = (ORTHO_HALF_HEIGHT * aspect) / radius;
+    activeCamera.updateProjectionMatrix();
+  }
+  orbit.target.copy(sphere.center);
+  activeCamera.position.copy(sphere.center).add(offset);
+  orbit.update();
+}
+
+const propsRoughnessVal = document.getElementById('propsRoughnessVal');
+const propsMetalnessVal = document.getElementById('propsMetalnessVal');
+const propsOpacityVal = document.getElementById('propsOpacityVal');
+const matPresetSelect = document.getElementById('matPresetSelect');
+const matClearcoatInput = document.getElementById('matClearcoatInput');
+const matClearcoatVal = document.getElementById('matClearcoatVal');
+const matTransmissionInput = document.getElementById('matTransmissionInput');
+const matTransmissionVal = document.getElementById('matTransmissionVal');
+const matIorRow = document.getElementById('matIorRow');
+const matIorInput = document.getElementById('matIorInput');
+const matIorVal = document.getElementById('matIorVal');
+const matGlowInput = document.getElementById('matGlowInput');
+const matGlowVal = document.getElementById('matGlowVal');
+const matGlowColorRow = document.getElementById('matGlowColorRow');
+const matGlowColorInput = document.getElementById('matGlowColorInput');
+const matGradCheck = document.getElementById('matGradCheck');
+const matGradRows = document.getElementById('matGradRows');
+const matGradAInput = document.getElementById('matGradAInput');
+const matGradBInput = document.getElementById('matGradBInput');
+const matGradAngInput = document.getElementById('matGradAngInput');
+const matGradAngVal = document.getElementById('matGradAngVal');
+const matGradAmtInput = document.getElementById('matGradAmtInput');
+const matGradAmtVal = document.getElementById('matGradAmtVal');
+const matTexLibSelect = document.getElementById('matTexLibSelect');
+const matTexLibOpts = document.getElementById('matTexLibOpts');
+const matTexInkRow = document.getElementById('matTexInkRow');
+const matTexInkInput = document.getElementById('matTexInkInput');
+const matTexTilesInput = document.getElementById('matTexTilesInput');
+const matTexTilesVal = document.getElementById('matTexTilesVal');
+const matTexBumpInput = document.getElementById('matTexBumpInput');
+const matTexBumpVal = document.getElementById('matTexBumpVal');
+
+if (matTexLibSelect) {
+  matTexLibSelect.innerHTML = '';
+  PROCEDURAL_TEXTURES.forEach(([val, label]) => {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = label;
+    matTexLibSelect.appendChild(o);
+  });
+}
+
+function syncMaterialFXUI(entry) {
+  if (!entry || !entry.mesh || !entry.mesh.material) return;
+  const fm = getFrontMaterial(entry);
+  if (propsRoughnessVal) propsRoughnessVal.textContent = (fm.roughness != null ? fm.roughness : 0.5).toFixed(2).replace(/\.?0+$/, '') || '0';
+  if (propsMetalnessVal) propsMetalnessVal.textContent = (fm.metalness != null ? fm.metalness : 0.05).toFixed(2).replace(/\.?0+$/, '') || '0';
+  if (propsOpacityVal) propsOpacityVal.textContent = (fm.opacity != null ? fm.opacity : 1).toFixed(2).replace(/\.?0+$/, '') || '1';
+  if (matPresetSelect) matPresetSelect.value = entry.matPreset || 'custom';
+  const cc = Math.round((entry.matClearcoat || 0) * 100);
+  if (matClearcoatInput) matClearcoatInput.value = cc;
+  if (matClearcoatVal) matClearcoatVal.textContent = cc;
+  const tr = Math.round((entry.matTransmission || 0) * 100);
+  if (matTransmissionInput) matTransmissionInput.value = tr;
+  if (matTransmissionVal) matTransmissionVal.textContent = tr;
+  if (matIorRow) matIorRow.style.display = tr > 0 ? 'flex' : 'none';
+  const ior = entry.matIor != null ? entry.matIor : 1.5;
+  if (matIorInput) matIorInput.value = ior;
+  if (matIorVal) matIorVal.textContent = ior;
+  const gw = Math.round((entry.matGlow || 0) * 100);
+  if (matGlowInput) matGlowInput.value = gw;
+  if (matGlowVal) matGlowVal.textContent = gw;
+  if (matGlowColorRow) matGlowColorRow.style.display = gw > 0 ? 'flex' : 'none';
+  if (matGlowColorInput) matGlowColorInput.value = entry.matGlowColor || ('#' + fm.color.getHexString());
+
+  const gradOn = !!entry.gradEnabled;
+  if (matGradCheck) matGradCheck.checked = gradOn;
+  if (matGradRows) matGradRows.style.display = gradOn ? 'flex' : 'none';
+  if (matGradAInput) matGradAInput.value = entry.gradA || '#ff4fd8';
+  if (matGradBInput) matGradBInput.value = entry.gradB || '#ffd34f';
+  const gAng = entry.gradAng != null ? entry.gradAng : 90;
+  if (matGradAngInput) matGradAngInput.value = gAng;
+  if (matGradAngVal) matGradAngVal.textContent = gAng;
+  const gAmt = Math.round((entry.gradAmt != null ? entry.gradAmt : 1) * 100);
+  if (matGradAmtInput) matGradAmtInput.value = gAmt;
+  if (matGradAmtVal) matGradAmtVal.textContent = gAmt;
+
+  const tl = entry.texLib || '';
+  if (matTexLibSelect) matTexLibSelect.value = tl;
+  if (matTexLibOpts) matTexLibOpts.style.display = tl ? 'flex' : 'none';
+  if (matTexInkRow) matTexInkRow.style.display = (tl && tl.indexOf('p_') === 0) ? 'flex' : 'none';
+  if (matTexInkInput) matTexInkInput.value = entry.texInk || '#281810';
+  const tiles = entry.texTiles || 2;
+  if (matTexTilesInput) matTexTilesInput.value = tiles;
+  if (matTexTilesVal) matTexTilesVal.textContent = tiles;
+  const bump = Math.round((entry.texBump != null ? entry.texBump : 0.35) * 100);
+  if (matTexBumpInput) matTexBumpInput.value = bump;
+  if (matTexBumpVal) matTexBumpVal.textContent = bump;
+}
+
+if (matPresetSelect) {
+  matPresetSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    const key = matPresetSelect.value;
+    entry.matPreset = key;
+    const p = MATERIAL_PRESETS[key];
+    if (p && key !== 'custom') {
+      const fm = getFrontMaterial(entry);
+      if (p.color) { fm.color.set(p.color); propsColor.value = p.color; }
+      fm.roughness = p.roughness; propsRoughness.value = p.roughness;
+      fm.metalness = p.metalness; propsMetalness.value = p.metalness;
+      fm.wireframe = !!p.wireframe; propsWireframe.checked = !!p.wireframe;
+      entry.matClearcoat = p.clearcoat || 0;
+      entry.matTransmission = p.transmission || 0;
+      entry.matIor = p.ior || 1.5;
+      entry.matGlow = p.glow || 0;
+      entry.matGlowColor = p.glowColor || p.color || ('#' + fm.color.getHexString());
+      syncEntryMaterialFX(entry, getFrontMaterial);
+      syncMaterialFXUI(entry);
+      pushHistory();
+    }
+  });
+}
+
+propsColor.addEventListener('input', () => {
+  if (selectedId == null) return;
+  setColor(selectedId, propsColor.value);
+  const entry = sceneObjects.get(selectedId);
+  if (entry) {
+    entry.matPreset = 'custom';
+    if (entry.texLib) syncEntryMaterialFX(entry, getFrontMaterial);
+    if (matPresetSelect) matPresetSelect.value = 'custom';
+  }
+});
+propsColor.addEventListener('change', () => { pushHistory(); });
+
+propsRoughness.addEventListener('input', () => {
+  if (selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    if (entry && entry.mesh.material) {
+      const v = parseFloat(propsRoughness.value);
+      forEachMaterial(entry, m => { m.roughness = v; });
+      if (propsRoughnessVal) propsRoughnessVal.textContent = v;
+      entry.matPreset = 'custom';
+      if (matPresetSelect) matPresetSelect.value = 'custom';
+    }
+  }
+});
+propsRoughness.addEventListener('change', () => { pushHistory(); });
+
+propsMetalness.addEventListener('input', () => {
+  if (selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    if (entry && entry.mesh.material) {
+      const v = parseFloat(propsMetalness.value);
+      forEachMaterial(entry, m => { m.metalness = v; });
+      if (propsMetalnessVal) propsMetalnessVal.textContent = v;
+      entry.matPreset = 'custom';
+      if (matPresetSelect) matPresetSelect.value = 'custom';
+    }
+  }
+});
+propsMetalness.addEventListener('change', () => { pushHistory(); });
+
+propsOpacity.addEventListener('input', () => {
+  if (selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    if (entry && entry.mesh) {
+      const val = parseFloat(propsOpacity.value);
+      if (propsOpacityVal) propsOpacityVal.textContent = val;
+      entry.mesh.traverse(child => {
+        if (!child.material) return;
+        (Array.isArray(child.material) ? child.material : [child.material]).forEach(mat => {
+          mat.opacity = val;
+          mat.transparent = !!mat.map || val < 1.0 || (mat.transmission || 0) > 0;
+          mat.depthWrite = true;
+          mat.needsUpdate = true;
+        });
+      });
+    }
+  }
+});
+propsOpacity.addEventListener('change', () => { pushHistory(); });
+
+propsWireframe.addEventListener('change', () => {
+  if (selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    if (entry && entry.mesh.material) {
+      forEachMaterial(entry, m => { m.wireframe = propsWireframe.checked; });
+      pushHistory();
+    }
+  }
+});
+
+// Clearcoat, Transmission, IOR, Glow, Gradient & Procedural Textures listeners
+[
+  [matClearcoatInput, (e, v) => { e.matClearcoat = v / 100; if (matClearcoatVal) matClearcoatVal.textContent = v; }],
+  [matTransmissionInput, (e, v) => { e.matTransmission = v / 100; if (matTransmissionVal) matTransmissionVal.textContent = v; if (matIorRow) matIorRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matIorInput, (e, v) => { e.matIor = v; if (matIorVal) matIorVal.textContent = v; }],
+  [matGlowInput, (e, v) => { e.matGlow = v / 100; if (matGlowVal) matGlowVal.textContent = v; if (matGlowColorRow) matGlowColorRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matGradAngInput, (e, v) => { e.gradAng = v; if (matGradAngVal) matGradAngVal.textContent = v; }],
+  [matGradAmtInput, (e, v) => { e.gradAmt = v / 100; if (matGradAmtVal) matGradAmtVal.textContent = v; }],
+  [matTexTilesInput, (e, v) => { e.texTiles = v; if (matTexTilesVal) matTexTilesVal.textContent = v; }],
+  [matTexBumpInput, (e, v) => { e.texBump = v / 100; if (matTexBumpVal) matTexBumpVal.textContent = v; }]
+].forEach(([inp, setter]) => {
+  if (!inp) return;
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    setter(entry, parseFloat(inp.value) || 0);
+    entry.matPreset = 'custom';
+    if (matPresetSelect) matPresetSelect.value = 'custom';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+[
+  [matGlowColorInput, 'matGlowColor'],
+  [matGradAInput, 'gradA'],
+  [matGradBInput, 'gradB'],
+  [matTexInkInput, 'texInk']
+].forEach(([inp, key]) => {
+  if (!inp) return;
+  inp.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry[key] = inp.value;
+    syncEntryMaterialFX(entry, getFrontMaterial);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+if (matGradCheck) {
+  matGradCheck.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry.gradEnabled = matGradCheck.checked;
+    if (matGradRows) matGradRows.style.display = entry.gradEnabled ? 'flex' : 'none';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+    pushHistory();
+  });
+}
+
+if (matTexLibSelect) {
+  matTexLibSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    entry.texLib = matTexLibSelect.value || '';
+    if (entry.texLib) entry.textureDataUrl = null;
+    if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
+    if (matTexLibOpts) matTexLibOpts.style.display = entry.texLib ? 'flex' : 'none';
+    if (matTexInkRow) matTexInkRow.style.display = (entry.texLib && entry.texLib.indexOf('p_') === 0) ? 'flex' : 'none';
+    syncEntryMaterialFX(entry, getFrontMaterial);
+    pushHistory();
+  });
+}
+
+// --- Textura de imagen (PNG) sobre el material de la figura seleccionada ---
+if (materialTextureInput) {
+  materialTextureInput.addEventListener('change', async () => {
+    const file = materialTextureInput.files && materialTextureInput.files[0];
+    materialTextureInput.value = ''; // permite volver a elegir el MISMO archivo despues
+    if (!file || selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || !entry.mesh.material) return;
+    try {
+      await applyTextureToEntry(entry, file);
+      propsColor.value = '#ffffff'; // refleja el "sin tinte" que aplica applyTextureToMaterial
+      if (materialTextureInfoRow) materialTextureInfoRow.style.display = 'block';
+      pushHistory();
+    } catch (err) {
+      console.error('No se pudo cargar la textura:', err);
+      showToast('No se pudo cargar esa imagen como textura. ¿Es un PNG válido?', 'error');
+    }
+  });
+}
+if (materialTextureClearBtn) {
+  materialTextureClearBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry) return;
+    clearEntryTexture(entry);
+    if (materialTextureInfoRow) materialTextureInfoRow.style.display = 'none';
+    pushHistory();
+  });
+}
+
+// --- Extrusion de Calcomania (ver applyDecalExtrusion mas arriba) ---
+if (propsDecalExtrusion) {
+  propsDecalExtrusion.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.kind !== 'decal') return;
+    const depth = Math.max(0, parseFloat(propsDecalExtrusion.value) || 0);
+    applyDecalExtrusion(entry, depth);
+    if (propsDecalSideColorRow) propsDecalSideColorRow.style.display = depth ? 'block' : 'none';
+    updateHandles(entry.id);
+  });
+  propsDecalExtrusion.addEventListener('change', () => { pushHistory(); });
+}
+if (propsDecalSideColor) {
+  propsDecalSideColor.addEventListener('input', () => {
+    if (selectedId != null) setDecalSideColor(selectedId, propsDecalSideColor.value);
+  });
+  propsDecalSideColor.addEventListener('change', () => { pushHistory(); });
+}
+
+// --- Propiedades de Luz (Puntual/Foco) en vivo ---
+function getSelectedLight() {
+  if (selectedId == null) return null;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || !isLightKind(entry.kind)) return null;
+  return { entry, light: entry.mesh.userData.light };
+}
+
+lightColorInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel) return;
+  const hex = parseInt(lightColorInput.value.replace('#', ''), 16);
+  sel.entry.lightColor = hex;
+  sel.light.color.set(hex);
+  if (sel.entry.mesh.userData.icon) sel.entry.mesh.userData.icon.material.color.set(hex);
+});
+lightColorInput.addEventListener('change', () => { pushHistory(); });
+
+lightIntensityInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel) return;
+  const val = parseFloat(lightIntensityInput.value);
+  sel.entry.lightIntensity = val; // se guarda el numero "comodo" del slider...
+  sel.light.intensity = val * LIGHT_INTENSITY_SCALE; // ...y a la luz real se le pasa ya convertido (ver LIGHT_INTENSITY_SCALE)
+  lightIntensityVal.textContent = val;
+});
+lightIntensityInput.addEventListener('change', () => { pushHistory(); });
+
+lightDistanceInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel) return;
+  const val = parseFloat(lightDistanceInput.value);
+  sel.entry.lightDistance = val;
+  sel.light.distance = val;
+  lightDistanceVal.textContent = val;
+});
+lightDistanceInput.addEventListener('change', () => { pushHistory(); });
+
+lightDecayInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel) return;
+  const val = parseFloat(lightDecayInput.value);
+  sel.entry.lightDecay = val;
+  sel.light.decay = val;
+  lightDecayVal.textContent = val;
+});
+lightDecayInput.addEventListener('change', () => { pushHistory(); });
+
+lightAngleInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel || sel.entry.kind !== 'light-spot') return;
+  const val = parseFloat(lightAngleInput.value);
+  sel.entry.lightAngle = val;
+  sel.light.angle = THREE.MathUtils.degToRad(val);
+  lightAngleVal.textContent = val;
+});
+lightAngleInput.addEventListener('change', () => { pushHistory(); });
+
+lightPenumbraInput.addEventListener('input', () => {
+  const sel = getSelectedLight();
+  if (!sel || sel.entry.kind !== 'light-spot') return;
+  const val = parseFloat(lightPenumbraInput.value);
+  sel.entry.lightPenumbra = val;
+  sel.light.penumbra = val;
+  lightPenumbraVal.textContent = val;
+});
+lightPenumbraInput.addEventListener('change', () => { pushHistory(); });
+
+lightShadowCheck.addEventListener('change', () => {
+  const sel = getSelectedLight();
+  if (!sel) return;
+  sel.entry.lightCastShadow = lightShadowCheck.checked;
+  sel.light.castShadow = lightShadowCheck.checked;
+  if (lightShadowCheck.checked) {
+    sel.light.shadow.mapSize.width = 512;
+    sel.light.shadow.mapSize.height = 512;
+    sel.light.shadow.bias = -0.001;
+    sel.light.shadow.map?.dispose();
+    sel.light.shadow.map = null; // fuerza a three.js a rearmar el mapa de sombra con el tamano de arriba
+  }
+  pushHistory();
+});
+
+alignOriginBtn.addEventListener('click', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || isLocked(entry)) return;
+  entry.mesh.position.x = 0;
+  entry.mesh.position.z = 0;
+  updateHandles(selectedId); // los tiradores de Escalar quedan pegados a las caras -- si no se refrescan, se quedan flotando en el lugar viejo
+  refreshSplinePointHandles(); // las bolitas de editar puntos de una Curva/Revolucion/Tubo/Extrusion tambien quedan pegadas al lugar viejo si no se refrescan (mismo motivo que los tiradores de Escalar)
+  pushHistory();
+});
+
+alignGroundBtn.addEventListener('click', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || isLocked(entry)) return;
+  const box = entryWorldBox(entry);
+  if (box.isEmpty()) return;
+  moveEntryWorld(entry, 0, -box.min.y, 0);
+  updateTransformInputs();
+  updateHandles(selectedId);
+  refreshSplinePointHandles();
+  pushHistory();
+});
+
+focusCamBtn.addEventListener('click', focusCameraOnSelection);
+
+// --- Ajuste de Pivote / Eje (Base, Centro, Tope, Izquierda, Derecha, Frente) ---
+function setPivot(id, alignX, alignY, alignZ) {
+  if (id == null) return;
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return; }
+  if (entry.symmetrySourceId != null) {
+    showToast('El eje de una Simetría es su plano de espejo: usá "Separación Centro".', 'info');
+    return;
+  }
+
+  if (entry.kind === 'null') {
+    // Para Nulo / Grupo / Clonador / Simetría
+    const children = Array.from(sceneObjects.values()).filter(e => e.parentId === id);
+    if (children.length === 0) return;
+
+    const groupBBox = new THREE.Box3();
+    children.forEach(c => groupBBox.union(entryWorldBox(c)));
+
+    const targetW = entry.mesh.getWorldPosition(new THREE.Vector3());
+    targetW.x = alignX === 'min' ? groupBBox.min.x : (alignX === 'max' ? groupBBox.max.x : (alignX === 'center' ? (groupBBox.min.x + groupBBox.max.x) / 2 : targetW.x));
+    targetW.y = alignY === 'min' ? groupBBox.min.y : (alignY === 'max' ? groupBBox.max.y : (alignY === 'center' ? (groupBBox.min.y + groupBBox.max.y) / 2 : targetW.y));
+    targetW.z = alignZ === 'min' ? groupBBox.min.z : (alignZ === 'max' ? groupBBox.max.z : (alignZ === 'center' ? (groupBBox.min.z + groupBBox.max.z) / 2 : targetW.z));
+
+    // Desacoplar temporalmente los hijos conservando su posición en el mundo
+    const src = entry.clonerMode != null ? sceneObjects.get(entry.clonerSourceId) : null;
+    const before = src ? src.mesh.position.clone() : null;
+    children.forEach(c => scene.attach(c.mesh));
+    entry.mesh.position.copy(entry.mesh.parent.worldToLocal(targetW));
+    entry.mesh.updateWorldMatrix(true, false);
+    // Re-acoplar los hijos bajo el nuevo centro del Nulo
+    children.forEach(c => {
+      entry.mesh.attach(c.mesh);
+      c.parentId = id;
+    });
+    if (src && entry.clonerOriginLocal) {
+      const o = entry.clonerOriginLocal, now = src.mesh.position;
+      entry.clonerOriginLocal = { x: o.x + now.x - before.x, y: o.y + now.y - before.y, z: o.z + now.z - before.z };
+      entry._lastSrcPos = null; // el original no se movio: que las copias no "sigan" este cambio
+    }
+
+  } else if (entry.mesh.geometry) {
+    const geo = entry.mesh.geometry;
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const bb = geo.boundingBox;
+
+    // Punto de pivote objetivo en espacio local
+    const targetOffset = new THREE.Vector3(
+      alignX === 'min' ? bb.min.x : (alignX === 'max' ? bb.max.x : (alignX === 'center' ? (bb.min.x + bb.max.x) / 2 : 0)),
+      alignY === 'min' ? bb.min.y : (alignY === 'max' ? bb.max.y : (alignY === 'center' ? (bb.min.y + bb.max.y) / 2 : 0)),
+      alignZ === 'min' ? bb.min.z : (alignZ === 'max' ? bb.max.z : (alignZ === 'center' ? (bb.min.z + bb.max.z) / 2 : 0))
+    );
+
+    if (targetOffset.lengthSq() > 0.00001) {
+      geo.translate(-targetOffset.x, -targetOffset.y, -targetOffset.z);
+      if (geo.attributes.position) geo.attributes.position.needsUpdate = true;
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+      geo.computeVertexNormals();
+      entry.sculpted = true; // Guarda los vértices modificados en el snapshot
+
+      // Si es una Curva/Revolucion/Tubo/Extrusion, sus puntos de control
+      // (entry.splinePoints) tambien estan en espacio LOCAL -- si no se
+      // corren junto con la geometria, quedan desalineados del nuevo
+      // origen y la proxima vez que se arrastre/agregue/saque un punto
+      // (regenerateEntryFromPoints) el solido se reconstruye desde el
+      // origen VIEJO, haciendo que la figura "salte" de lugar.
+      if (entry.splinePoints) {
+        entry.splinePoints.forEach(p => p.sub(targetOffset));
+      }
+
+      // Compensar la posición del objeto para que visualmente permanezca en su lugar exacto
+      const deltaWorld = targetOffset.clone().multiply(entry.mesh.scale).applyQuaternion(entry.mesh.quaternion);
+      entry.mesh.position.add(deltaWorld);
+    }
+  }
+
+  syncTransformGizmo(entry);
+  updateHandles(selectedId); // cambiar el pivote tambien mueve la figura -- refrescar los tiradores igual que en Centrar/Al suelo
+  refreshSplinePointHandles(); // idem para las bolitas de editar puntos de una Curva/Revolucion/Tubo/Extrusion
+  updateTransformInputs();
+  pushHistory();
+}
+
+const pivotBaseBtn = document.getElementById('pivotBaseBtn');
+const pivotCenterBtn = document.getElementById('pivotCenterBtn');
+const pivotTopBtn = document.getElementById('pivotTopBtn');
+const pivotLeftBtn = document.getElementById('pivotLeftBtn');
+const pivotRightBtn = document.getElementById('pivotRightBtn');
+const pivotFrontBtn = document.getElementById('pivotFrontBtn');
+
+if (pivotBaseBtn) pivotBaseBtn.addEventListener('click', () => setPivot(selectedId, null, 'min', null));
+if (pivotCenterBtn) pivotCenterBtn.addEventListener('click', () => setPivot(selectedId, 'center', 'center', 'center'));
+if (pivotTopBtn) pivotTopBtn.addEventListener('click', () => setPivot(selectedId, null, 'max', null));
+if (pivotLeftBtn) pivotLeftBtn.addEventListener('click', () => setPivot(selectedId, 'min', null, null));
+if (pivotRightBtn) pivotRightBtn.addEventListener('click', () => setPivot(selectedId, 'max', null, null));
+if (pivotFrontBtn) pivotFrontBtn.addEventListener('click', () => setPivot(selectedId, null, null, 'max'));
+
+// // =====================================================================
+// 3D REAL-TIME DIMENSION & DISTANCE HUD + INTERACTIVE TIRADORES (HANDLES)
+// =====================================================================
+const dimensionHud = document.getElementById('dimensionHud');
+
+// Línea punteada 3D para medir distancias y holguras
+const dashedLinePositions = new Float32Array(6);
+const dashedLineGeo = new THREE.BufferGeometry();
+dashedLineGeo.setAttribute('position', new THREE.BufferAttribute(dashedLinePositions, 3));
+const dashedLineMat = new THREE.LineDashedMaterial({
+  color: 0x00e5ff,
+  dashSize: 6,
+  gapSize: 4,
+  depthTest: false,
+  transparent: true,
+  opacity: 0.95
+});
+const dashedGuideLine = new THREE.Line(dashedLineGeo, dashedLineMat);
+dashedGuideLine.visible = false;
+dashedGuideLine.renderOrder = 999;
+scene.add(dashedGuideLine);
+
+function setDashedLine(p1, p2) {
+  dashedLinePositions[0] = p1.x;
+  dashedLinePositions[1] = p1.y;
+  dashedLinePositions[2] = p1.z;
+  dashedLinePositions[3] = p2.x;
+  dashedLinePositions[4] = p2.y;
+  dashedLinePositions[5] = p2.z;
+  dashedLineGeo.attributes.position.needsUpdate = true;
+  dashedGuideLine.computeLineDistances();
+  dashedGuideLine.visible = true;
+}
+
+function hideDashedLine() {
+  if (dashedGuideLine) dashedGuideLine.visible = false;
+}
+
+// Proyección de 3D a coordenadas 2D del Canvas
+function project3DToScreen(worldPos) {
+  if (!worldPos) return { x: -9999, y: -9999, visible: false };
+  const p = worldPos.clone().project(activeCamera);
+  const full = wrap.getBoundingClientRect();
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : full; // en 4 vistas, el cuadrante en uso
+  const x = rect.left - full.left + (p.x * 0.5 + 0.5) * rect.width;
+  const y = rect.top - full.top + (-(p.y * 0.5) + 0.5) * rect.height;
+  return { x, y, visible: p.z < 1 };
+}
+
+let activeHudBadges = [];
+
+function clearDimensionHUD() {
+  if (dimensionHud) dimensionHud.innerHTML = '';
+  activeHudBadges = [];
+  hideDashedLine();
+  hideSnapGuides();
+  centerLines.clear();
+}
+
+function showHudBadge(id, text, worldPos, type = 'size', isTope = false) {
+  if (!dimensionHud) return;
+  let badge = document.getElementById(`hud_badge_${id}`);
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.id = `hud_badge_${id}`;
+    badge.className = `hud-badge hud-badge-${type}`;
+    dimensionHud.appendChild(badge);
+  }
+  badge.className = `hud-badge hud-badge-${type}` + (isTope ? ' tope' : '') + (type === 'size' ? ' active-orange' : '');
+  badge.innerHTML = text;
+  delete badge.dataset.off;
+  badge.dataset.worldX = worldPos.x;
+  badge.dataset.worldY = worldPos.y;
+  badge.dataset.worldZ = worldPos.z;
+
+  const screen = project3DToScreen(worldPos);
+  if (screen.visible) {
+    badge.style.display = 'flex';
+    badge.style.left = `${screen.x}px`;
+    badge.style.top = `${screen.y}px`;
+  } else {
+    badge.style.display = 'none';
+  }
+
+  if (!activeHudBadges.includes(badge)) activeHudBadges.push(badge);
+}
+
+function updateHUDPositions() {
+  if (activeHudBadges.length === 0) return;
+  activeHudBadges.forEach(badge => {
+    if (badge.dataset.off) return;
+    const wx = parseFloat(badge.dataset.worldX);
+    const wy = parseFloat(badge.dataset.worldY);
+    const wz = parseFloat(badge.dataset.worldZ);
+    if (!isNaN(wx)) {
+      const screen = project3DToScreen(new THREE.Vector3(wx, wy, wz));
+      if (screen.visible) {
+        badge.style.display = 'flex';
+        badge.style.left = `${screen.x}px`;
+        badge.style.top = `${screen.y}px`;
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+  });
+}
+
+// --- Guías Visuales de Contacto Magnético (Imán Celeste #00e5ff) ---
+const snapGuideGeo = new THREE.BoxGeometry(1, 1, 1);
+const snapGuideMat = new THREE.MeshBasicMaterial({
+  color: 0x00e5ff,
+  wireframe: true,
+  transparent: true,
+  opacity: 0.95,
+  depthTest: false
+});
+const snapGuideMesh = new THREE.Mesh(snapGuideGeo, snapGuideMat);
+snapGuideMesh.visible = false;
+snapGuideMesh.renderOrder = 999;
+scene.add(snapGuideMesh);
+
+const snapPlaneGeo = new THREE.PlaneGeometry(1, 1);
+const snapPlaneMat = new THREE.MeshBasicMaterial({
+  color: 0x00e5ff,
+  transparent: true,
+  opacity: 0.45,
+  side: THREE.DoubleSide,
+  depthTest: false
+});
+const snapPlaneMesh = new THREE.Mesh(snapPlaneGeo, snapPlaneMat);
+snapPlaneMesh.visible = false;
+snapPlaneMesh.renderOrder = 998;
+scene.add(snapPlaneMesh);
+
+function showSnapGuide(contactBox) {
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  contactBox.getCenter(center);
+  contactBox.getSize(size);
+
+  snapGuideMesh.position.copy(center);
+  snapGuideMesh.scale.set(Math.max(1, size.x), Math.max(1, size.y), Math.max(1, size.z));
+  snapGuideMesh.visible = true;
+
+  snapPlaneMesh.position.copy(center);
+  snapPlaneMesh.scale.set(Math.max(1, size.x || size.z), Math.max(1, size.y || size.z));
+  snapPlaneMesh.visible = true;
+}
+
+function hideSnapGuides() {
+  if (snapGuideMesh) snapGuideMesh.visible = false;
+  if (snapPlaneMesh) snapPlaneMesh.visible = false;
+}
+
+// =====================================================================
+// INTERACTIVE FACE/EDGE HANDLES (TIRADORES 3D DIRECTOS)
+// =====================================================================
+const handleGroup = new THREE.Group();
+handleGroup.renderOrder = 997;
+scene.add(handleGroup);
+
+const handleDefinitions = [
+  { id: 'handle_right',  axis: 'x', dir: 1,  name: 'Der',   color: 0xeb5757 },
+  { id: 'handle_left',   axis: 'x', dir: -1, name: 'Izq',   color: 0xeb5757 },
+  { id: 'handle_top',    axis: 'y', dir: 1,  name: 'Arriba',color: 0x27ae60 },
+  { id: 'handle_bottom', axis: 'y', dir: -1, name: 'Abajo', color: 0x27ae60 },
+  { id: 'handle_front',  axis: 'z', dir: 1,  name: 'Frente',color: 0x2d9cdb },
+  { id: 'handle_back',   axis: 'z', dir: -1, name: 'Atrás', color: 0x2d9cdb }
+];
+
+const handleMeshes = [];
+const handleGeo = new THREE.BoxGeometry(6, 6, 6);
+
+handleDefinitions.forEach(def => {
+  const mat = new THREE.MeshBasicMaterial({
+    color: def.color,
+    depthTest: false,
+    transparent: true,
+    opacity: 0.95
+  });
+  const mesh = new THREE.Mesh(handleGeo, mat);
+  mesh.userData = { isHandle: true, def };
+  
+  const wireGeo = new THREE.EdgesGeometry(handleGeo);
+  const wireMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false });
+  const wire = new THREE.LineSegments(wireGeo, wireMat);
+  mesh.renderOrder = 1000; // siempre por encima del piso y de las figuras
+  wire.renderOrder = 1001;
+  mesh.add(wire);
+
+  handleGroup.add(mesh);
+  handleMeshes.push(mesh);
+});
+
+function updateHandles(id) {
+  if (id == null) {
+    handleGroup.visible = false;
+    return;
+  }
+  // Tiradores SOLO en modo Escalar
+  if (toolMode !== 'scale' || stickerMoveId != null) {
+    handleGroup.visible = false;
+    return;
+  }
+  const entry = sceneObjects.get(id);
+  if (!entry || entry.kind === 'null' || !entry.mesh.geometry || isLocked(entry)) {
+    handleGroup.visible = false;
+    return;
+  }
+
+  const geo = entry.mesh.geometry;
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  const bb = geo.boundingBox;
+
+  const lCenter = new THREE.Vector3(
+    (bb.min.x + bb.max.x) / 2,
+    (bb.min.y + bb.max.y) / 2,
+    (bb.min.z + bb.max.z) / 2
+  );
+
+  entry.mesh.updateMatrixWorld(true);
+
+  handleMeshes.forEach(mesh => {
+    const def = mesh.userData.def;
+    const lPos = lCenter.clone();
+    if (def.axis === 'x') lPos.x = (def.dir === 1 ? bb.max.x : bb.min.x);
+    else if (def.axis === 'y') lPos.y = (def.dir === 1 ? bb.max.y : bb.min.y);
+    else if (def.axis === 'z') lPos.z = (def.dir === 1 ? bb.max.z : bb.min.z);
+
+    const wPos = lPos.clone().applyMatrix4(entry.mesh.matrixWorld);
+    entry.mesh.getWorldQuaternion(mesh.quaternion);
+    mesh.userData.face = wPos;
+    mesh.userData.out = new THREE.Vector3();
+    mesh.userData.out[def.axis] = def.dir;
+    mesh.userData.out.applyQuaternion(mesh.quaternion);
+  });
+
+  handleGroup.visible = true;
+  layoutHandles();
+}
+
+// Los tiradores miden siempre lo mismo EN PANTALLA y van un poco separados
+// de la cara. Antes eran cubos de 6 mm: en un mueble grande no se podian
+// agarrar, y en una tabla fina los de arriba y abajo quedaban encimados.
+const COARSE_POINTER = window.matchMedia('(any-pointer: coarse)').matches;
+function layoutHandles() {
+  if (!handleGroup.visible) return;
+  const size = COARSE_POINTER ? 20 : 13;
+  const h = (fourViewMode ? quadrantRectDOM(activeQuadrant).height : wrap.clientHeight) || 1;
+  handleMeshes.forEach(mesh => {
+    const { face, out } = mesh.userData;
+    if (!face) return;
+    const mmPerPx = activeCamera.isPerspectiveCamera
+      ? 2 * activeCamera.position.distanceTo(face) * Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) / (activeCamera.zoom * h)
+      : (activeCamera.top - activeCamera.bottom) / (activeCamera.zoom * h);
+    mesh.scale.setScalar(size * mmPerPx / 6);
+    mesh.position.copy(face).addScaledVector(out, size * 1.1 * mmPerPx);
+  });
+}
+
+// Estado de Arrastre de Tiradores
+let isDraggingHandle = false;
+let handlePointerId = null;
+let handleMoved = false;
+let activeDragHandle = null;
+let dragStartPointer = { clientX: 0, clientY: 0 };
+let dragStartPos = new THREE.Vector3();
+let dragStartScale = new THREE.Vector3();
+let dragStartSize = 100;
+let dragBaseDimensions = { w: 100, h: 100, d: 100 };
+let dragScreenDir = new THREE.Vector2();
+let dragMmPerPixel = 1;
+// Cara OPUESTA a la que se esta arrastrando (ver comentario en
+// startHandleDrag): es la que se mantiene fija en su lugar mientras se
+// redimensiona, sin importar donde este puesto el pivot en ese momento.
+let dragAnchorLocal = 0;
+const dragAxisLocal = new THREE.Vector3(); // eje que se estira, en el espacio del padre
+let dragWorldAxis = null; // eje del mundo al que apunta el tirador (null si la pieza esta en diagonal)
+let dragWorldSign = 1;
+let dragParentScale = 1;
+
+function startHandleDrag(handleMesh, clientX, clientY) {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || !entry.mesh.geometry) return;
+
+  isDraggingHandle = true;
+  activeDragHandle = handleMesh.userData.def;
+  orbit.enabled = false;
+  transform.detach();
+
+  // Ocultar los otros tiradores durante el arrastre para no saturar la vista
+  handleMeshes.forEach(m => {
+    m.visible = (m === handleMesh);
+  });
+
+  dragStartPointer = { clientX, clientY };
+  dragStartPos.copy(entry.mesh.position);
+  dragStartScale.copy(entry.mesh.scale);
+
+  const bb = entry.mesh.geometry.boundingBox || new THREE.Box3().setFromBufferAttribute(entry.mesh.geometry.attributes.position);
+  dragBaseDimensions = {
+    w: Math.max(0.1, bb.max.x - bb.min.x),
+    h: Math.max(0.1, bb.max.y - bb.min.y),
+    d: Math.max(0.1, bb.max.z - bb.min.z)
+  };
+
+  const axis = activeDragHandle.axis;
+  const baseSize = axis === 'x' ? dragBaseDimensions.w : (axis === 'y' ? dragBaseDimensions.h : dragBaseDimensions.d);
+  dragStartSize = baseSize * Math.abs(dragStartScale[axis]);
+
+  // Cada bolita tiene que redimensionar HACIA SU LADO, dejando fija la cara
+  // OPUESTA -- sin importar donde este puesto el pivot actual (Base/Centro/
+  // Izq/Der/etc. en "Mover Eje/Pivote"). Antes se dejaba fijo el PIVOT en
+  // vez de la cara opuesta: con pivot Centro eso hacia que arrastrar
+  // cualquier bolita estirara la figura de los DOS lados a la vez (ya que
+  // ambas caras estan a la misma distancia del centro); con el pivot en un
+  // costado, la bolita de ESE costado no hacia nada notorio (esa cara
+  // coincide con el pivot, que nunca se mueve) y la bolita del otro
+  // extremo estiraba raro. Fijar la cara opuesta a la que se arrastra
+  // (en vez de fijar el pivot) es lo que se espera de un tirador de
+  // redimensionar en cualquier programa de diseño, y funciona igual sin
+  // importar el pivot elegido.
+  const dir = activeDragHandle.dir;
+  dragAnchorLocal = (dir === 1) ? bb.min[axis] : bb.max[axis];
+  dragAxisLocal.set(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0).applyQuaternion(entry.mesh.quaternion);
+
+  // Vector unitario 3D del tirador en coordenadas del mundo
+  const handleDirWorld = new THREE.Vector3();
+  if (axis === 'x') handleDirWorld.set(activeDragHandle.dir, 0, 0);
+  else if (axis === 'y') handleDirWorld.set(0, activeDragHandle.dir, 0);
+  else handleDirWorld.set(0, 0, activeDragHandle.dir);
+  handleDirWorld.applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion())).normalize();
+  dragWorldAxis = ['x', 'y', 'z'].find(a => Math.abs(handleDirWorld[a]) > 0.9999) || null;
+  dragWorldSign = dragWorldAxis ? Math.sign(handleDirWorld[dragWorldAxis]) : 1;
+  dragParentScale = entry.mesh.getWorldScale(new THREE.Vector3())[axis] / Math.max(1e-6, Math.abs(dragStartScale[axis]));
+
+  // Proyectar este vector a la pantalla para mapear el movimiento del cursor 1:1 en mm
+  const p0 = project3DToScreen(handleMesh.position);
+  const p1 = project3DToScreen(handleMesh.position.clone().add(handleDirWorld.clone().multiplyScalar(50)));
+  const screenVec = new THREE.Vector2(p1.x - p0.x, p1.y - p0.y);
+  const screenLen = screenVec.length();
+  if (screenLen > 0.001) {
+    dragScreenDir.copy(screenVec).normalize();
+    dragMmPerPixel = 50 / screenLen;
+  } else {
+    dragScreenDir.set(1, 0);
+    dragMmPerPixel = 1;
+  }
+}
+
+function onHandleDrag(clientX, clientY) {
+  if (!isDraggingHandle || !activeDragHandle || selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry) return;
+
+  const def = activeDragHandle;
+  const axis = def.axis;
+  const dir  = def.dir;
+
+  // Delta del mouse proyectado sobre la dirección del eje en pantalla
+  const mouseDelta = new THREE.Vector2(
+    clientX - dragStartPointer.clientX,
+    clientY - dragStartPointer.clientY
+  );
+  const deltaPixels = mouseDelta.dot(dragScreenDir);
+  let deltaMM = deltaPixels * dragMmPerPixel / dragParentScale;
+
+  // Nuevo tamaño crudo
+  let newSize = Math.max(1, dragStartSize + deltaMM);
+  if (snapEnabled) {
+    newSize = Math.max(snapGridStep, Math.round(newSize / snapGridStep) * snapGridStep);
+  }
+
+  const baseSize = axis === 'x' ? dragBaseDimensions.w
+                 : axis === 'y' ? dragBaseDimensions.h
+                 : dragBaseDimensions.d;
+
+  // La cara OPUESTA a la que se arrastra queda fija, este donde este el
+  // pivote y aunque la pieza este girada (se corre sobre su propio eje).
+  const applySize = (size) => {
+    newSize = size;
+    const newScale = size / baseSize;
+    entry.mesh.scale[axis] = newScale;
+    entry.mesh.position.copy(dragStartPos)
+      .addScaledVector(dragAxisLocal, dragAnchorLocal * (dragStartScale[axis] - newScale));
+    entry.mesh.updateMatrixWorld(true);
+  };
+  applySize(newSize);
+
+  // Borde activo en el mundo (para HUD y snap): solo tiene sentido si el
+  // tirador apunta derecho a un eje del mundo.
+  const wa = dragWorldAxis;
+  const edgeOf = (box) => dragWorldSign === 1 ? box.max[wa] : box.min[wa];
+  const currentEdgePos = wa ? edgeOf(entryWorldBox(entry)) : 0;
+
+  // ── Snap a borde vecino y suelo (siempre usa radio magnético real >= 16 mm con Imán ON) ──
+  const snapDist = snapEnabled ? (snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18) : 6;
+  let nearestTargetEdge = null;
+  let minRemDist = Infinity;
+
+  // El suelo (Y = 0) siempre es un tope válido incluso si no hay otros objetos
+  if (wa === 'y') {
+    const floorRem = Math.abs(0 - currentEdgePos);
+    if (floorRem < minRemDist) { minRemDist = floorRem; nearestTargetEdge = 0; }
+  }
+
+  if (wa) sceneObjects.forEach((other, otherId) => {
+    if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
+    if (isOwnCopy(otherId, selectedId)) return;
+    other.mesh.updateMatrixWorld(true);
+    const boxB = entryWorldBox(other);
+    [boxB.min[wa], boxB.max[wa]].forEach(targetVal => {
+      const rem = Math.abs(targetVal - currentEdgePos);
+      if (rem < minRemDist) { minRemDist = rem; nearestTargetEdge = targetVal; }
+    });
+  });
+
+  let isTope = false;
+  if (nearestTargetEdge !== null && minRemDist <= snapDist) {
+    isTope = true;
+    const snapped = newSize + (nearestTargetEdge - currentEdgePos) * dragWorldSign / dragParentScale;
+    if (snapped > 0.1) applySize(snapped);
+    minRemDist = 0;
+  }
+
+  // ── HUD badges ───────────────────────────────────────────────────────────
+  entry.mesh.updateMatrixWorld(true);
+  const bb = entry.mesh.geometry.boundingBox;
+  const handlePos = bb.getCenter(new THREE.Vector3());
+  handlePos[axis] = dir === 1 ? bb.max[axis] : bb.min[axis];
+  handlePos.applyMatrix4(entry.mesh.matrixWorld);
+
+  showHudBadge('size', `${Math.round(newSize)} <span class="hud-icon">✎</span>`, handlePos, 'size');
+
+  if (nearestTargetEdge !== null) {
+    const p1 = handlePos.clone();
+    const p2 = handlePos.clone();
+    p2[wa] = nearestTargetEdge;
+    setDashedLine(p1, p2);
+    const midPos = p1.clone().add(p2).multiplyScalar(0.5);
+    showHudBadge('rem', isTope ? `0 TOPE` : `${Math.round(minRemDist)} mm`, midPos, 'rem', isTope);
+  } else {
+    hideDashedLine();
+    hideHudBadge('rem');
+  }
+
+  updateHandles(selectedId);
+  updateTransformInputs();
+}
+
+function stopHandleDrag() {
+  if (!isDraggingHandle) return;
+  isDraggingHandle = false;
+  activeDragHandle = null;
+  orbit.enabled = true;
+  handleMeshes.forEach(m => { m.visible = true; });
+  clearDimensionHUD();
+  if (selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    syncTransformGizmo(entry);
+    updateHandles(selectedId);
+  }
+  pushHistory();
+}
+
+// Copia (o espejo) de esta misma pieza: se mueve con ella, asi que no puede
+// servirle de tope al iman.
+function isOwnCopy(otherId, id) {
+  const gen = generatorOfCopy(otherId);
+  return gen != null && isDescendantOf(id, gen);
+}
+
+let snapPaused = false;
+function applyLiveFurnitureSnap(id) {
+  const entry = sceneObjects.get(id);
+  // Solo al mover: girando, el iman corria la pieza de su lugar.
+  const boxA = entry && !snapPaused && toolMode === 'translate' ? entryWorldBox(entry) : null; // en un grupo, la caja de todo el mueble
+  if (!boxA || boxA.isEmpty()) {
+    hideSnapGuides();
+    return;
+  }
+
+  // Radio magnético estilo Moblo 3D:
+  // - `magnetDist`: distancia a la que "jala" y pega la cara/borde/centro (~18 mm).
+  // - `nearDist`: área de detección en los otros ejes para no exigir que ya estén alineados.
+  const magnetDist = snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18;
+  const nearDist = 120;
+  const centerA = boxA.getCenter(new THREE.Vector3());
+
+  // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara, bordes a ras y centros).
+  let bestX = null; // { absDiff, diff, box }
+  let bestY = null;
+  let bestZ = null;
+
+  const trySnap = (axis, diff, contactBox, maxDist = magnetDist) => {
+    const absDiff = Math.abs(diff);
+    if (absDiff > maxDist) return;
+    if (axis === 'x') {
+      if (!bestX || absDiff < bestX.absDiff) bestX = { absDiff, diff, box: contactBox };
+    } else if (axis === 'y') {
+      if (!bestY || absDiff < bestY.absDiff) bestY = { absDiff, diff, box: contactBox };
+    } else {
+      if (!bestZ || absDiff < bestZ.absDiff) bestZ = { absDiff, diff, box: contactBox };
+    }
+  };
+
+  // 1. Snap al suelo (Y = 0)
+  trySnap('y', boxA.min.y, new THREE.Box3(
+    new THREE.Vector3(boxA.min.x, -0.5, boxA.min.z),
+    new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
+  ));
+
+  // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
+  sceneObjects.forEach((other, otherId) => {
+    if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return; // se mueven juntas
+    if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
+    if (isOwnCopy(otherId, id)) return;
+    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
+
+    other.mesh.updateMatrixWorld(true);
+    const boxB = entryWorldBox(other);
+    const centerB = boxB.getCenter(new THREE.Vector3());
+
+    const nearX = (boxA.min.x <= boxB.max.x + nearDist) && (boxA.max.x >= boxB.min.x - nearDist);
+    const nearY = (boxA.min.y <= boxB.max.y + nearDist) && (boxA.max.y >= boxB.min.y - nearDist);
+    const nearZ = (boxA.min.z <= boxB.max.z + nearDist) && (boxA.max.z >= boxB.min.z - nearDist);
+
+    // Eje X: contacto cara-a-cara, bordes a ras y centro
+    if (nearY && nearZ) {
+      const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
+      const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
+      const mkX = (x) => new THREE.Box3(new THREE.Vector3(x - 0.5, y0, z0), new THREE.Vector3(x + 0.5, y1, z1));
+      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x));
+      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x));
+      trySnap('x', boxA.min.x - boxB.min.x, mkX(boxB.min.x));
+      trySnap('x', boxA.max.x - boxB.max.x, mkX(boxB.max.x));
+      trySnap('x', centerA.x - centerB.x, mkX(centerB.x), 10);
+    }
+
+    // Eje Y: apilado (min↔max) y alineación superior/inferior a ras (tapa con lateral!)
+    if (nearX && nearZ) {
+      const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
+      const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
+      const mkY = (y) => new THREE.Box3(new THREE.Vector3(x0, y - 0.5, z0), new THREE.Vector3(x1, y + 0.5, z1));
+      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y));
+      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y));
+      trySnap('y', boxA.max.y - boxB.max.y, mkY(boxB.max.y));
+      trySnap('y', boxA.min.y - boxB.min.y, mkY(boxB.min.y));
+      trySnap('y', centerA.y - centerB.y, mkY(centerB.y), 10);
+    }
+
+    // Eje Z: contacto frente/fondo, bordes a ras y centro
+    if (nearX && nearY) {
+      const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
+      const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
+      const mkZ = (z) => new THREE.Box3(new THREE.Vector3(x0, y0, z - 0.5), new THREE.Vector3(x1, y1, z + 0.5));
+      trySnap('z', boxA.max.z - boxB.min.z, mkZ(boxB.min.z));
+      trySnap('z', boxA.min.z - boxB.max.z, mkZ(boxB.max.z));
+      trySnap('z', boxA.min.z - boxB.min.z, mkZ(boxB.min.z));
+      trySnap('z', boxA.max.z - boxB.max.z, mkZ(boxB.max.z));
+      trySnap('z', centerA.z - centerB.z, mkZ(centerB.z), 10);
+    }
+  });
+
+  let guideBox = null;
+  // Con una flecha del gizmo solo se ajusta ese eje; los otros no se tocan.
+  const free = (a) => !transform.axis || transform.axis.includes(a);
+  if (bestX && free('X')) { moveEntryWorld(entry, -bestX.diff, 0, 0); guideBox = bestX.box; }
+  if (bestY && free('Y')) { moveEntryWorld(entry, 0, -bestY.diff, 0); guideBox = bestY.box; }
+  if (bestZ && free('Z')) { moveEntryWorld(entry, 0, 0, -bestZ.diff); guideBox = bestZ.box; }
+
+  if (guideBox) {
+    showSnapGuide(guideBox);
+  } else {
+    hideSnapGuides();
+  }
+}
+
+// --- Modo Imán (Snapping) ---
+let snapEnabled = false;
+let snapGridStep = 1;
+const snapToggleBtn = document.getElementById('snapToggleBtn');
+const snapGridSelect = document.getElementById('snapGridSelect');
+
+function updateSnapping() {
+  if (snapEnabled) {
+    // 0 = movimiento completamente suave (solo imán entre caras/bordes)
+    transform.setTranslationSnap(snapGridStep > 0 ? snapGridStep : null);
+    transform.setRotationSnap(THREE.MathUtils.degToRad(15));
+  } else {
+    transform.setTranslationSnap(null);
+    transform.setRotationSnap(null);
+    hideSnapGuides();
+  }
+}
+
+if (snapToggleBtn) {
+  snapToggleBtn.addEventListener('click', () => {
+    snapEnabled = !snapEnabled;
+    snapToggleBtn.querySelector('span').textContent = snapEnabled ? 'Imán: ON' : 'Imán: OFF';
+    snapToggleBtn.classList.toggle('active-cyan', snapEnabled);
+    updateSnapping();
+  });
+}
+
+if (snapGridSelect) {
+  snapGridSelect.addEventListener('change', () => {
+    const v = parseFloat(snapGridSelect.value);
+    snapGridStep = Number.isFinite(v) ? v : 1;
+    updateSnapping();
+  });
+}
+
+let rulerDragStartPos = null;
+
+// Mover/rotar varias a la vez: el gizmo mueve la activa y el resto recibe el
+// mismo cambio, en el mundo.
+let multiDrag = null;
+function startMultiDrag() {
+  multiDrag = null;
+  if (multiSelectedIds.size < 2 || selectedId == null) return;
+  if (toolMode !== 'translate' && toolMode !== 'rotate') return;
+  const active = sceneObjects.get(selectedId);
+  active.mesh.updateWorldMatrix(true, false);
+  multiDrag = {
+    inv: active.mesh.matrixWorld.clone().invert(),
+    others: dropNested(selectionIds())
+      .filter(id => id !== selectedId && !isDescendantOf(selectedId, id) && !isLocked(sceneObjects.get(id)))
+      .map(id => {
+        const mesh = sceneObjects.get(id).mesh;
+        mesh.updateWorldMatrix(true, false);
+        return { mesh, world: mesh.matrixWorld.clone() };
+      })
+  };
+}
+function applyMultiDrag() {
+  if (!multiDrag || selectedId == null) return;
+  const active = sceneObjects.get(selectedId).mesh;
+  active.updateWorldMatrix(true, false);
+  const delta = active.matrixWorld.clone().multiply(multiDrag.inv);
+  multiDrag.others.forEach(({ mesh, world }) => {
+    mesh.parent.updateWorldMatrix(true, false);
+    mesh.parent.matrixWorld.clone().invert().multiply(delta).multiply(world)
+      .decompose(mesh.position, mesh.quaternion, mesh.scale);
+  });
+}
+
+function fmtRulerVal(mmVal) {
+  const r = Math.round(mmVal);
+  const cm = Math.round(r / 10 * 10) / 10;
+  return `${r} mm (${cm % 1 === 0 ? cm : cm.toFixed(1)} cm)`;
+}
+
+function hideHudBadge(key) {
+  const b = document.getElementById('hud_badge_' + key);
+  if (b) { b.style.display = 'none'; b.dataset.off = '1'; } // sin esto volvia a aparecer en el cuadro siguiente
+}
+
+transform.addEventListener('dragging-changed', (e) => {
+  if (toolMode === 'rig') return; // el gizmo esta girando un hueso, no la figura
+  orbit.enabled = !e.value;
+  if (e.value) {
+    if (altKeyHeld && selectedId != null && toolMode === 'translate') {
+      // Alt + arrastrar: la copia queda en el lugar y se mueve la elegida
+      dropNested(selectionIds()).forEach(cloneInPlace);
+      renderLayerList();
+    }
+    startMultiDrag();
+    if (selectedId != null) {
+      const entry = sceneObjects.get(selectedId);
+      if (entry && entry.mesh) rulerDragStartPos = entry.mesh.position.clone();
+    }
+  } else {
+    rulerDragStartPos = null;
+    if (snapEnabled && selectedId != null) {
+      applyLiveFurnitureSnap(selectedId);
+    }
+    if (selectedId != null) applyCenterGuides(selectedId);
+    applyMultiDrag();
+    multiDrag = null;
+    if (selectedId != null) refreshDependentCloners(selectedId);
+    clearDimensionHUD();
+    pushHistory();
+  }
+});
+
+// Medición de separación en vivo durante el desplazamiento (Regla estilo Moblo 3D)
+transform.addEventListener('objectChange', () => {
+  if (selectedId == null || toolMode === 'rig') return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry) return;
+
+  if (snapEnabled) {
+    applyLiveFurnitureSnap(selectedId);
+  }
+  applyCenterGuides(selectedId);
+  applyMultiDrag();
+  if (entry.kind === 'null') return;
+  updateTransformInputs();
+  updateHandles(selectedId);
+
+  if (toolMode === 'translate') {
+    const boxA = entryWorldBox(entry);
+    const centerA = boxA.getCenter(new THREE.Vector3());
+
+    // 1. Regla Δ: cuánto se movió exactamente desde donde empezaste a arrastrar (X, Y o Z)
+    if (rulerDragStartPos) {
+      const dx = entry.mesh.position.x - rulerDragStartPos.x;
+      const dy = entry.mesh.position.y - rulerDragStartPos.y;
+      const dz = entry.mesh.position.z - rulerDragStartPos.z;
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      if (ax > 0.5 || ay > 0.5 || az > 0.5) {
+        let arrow = '↕', val = dy;
+        if (ax >= ay && ax >= az) { arrow = dx >= 0 ? '→' : '←'; val = dx; }
+        else if (az >= ax && az >= ay) { arrow = dz >= 0 ? '↙' : '↗'; val = dz; }
+        else { arrow = dy >= 0 ? '↑' : '↓'; val = dy; }
+        const sign = val >= 0 ? '+' : '';
+        const deltaPos = centerA.clone().add(new THREE.Vector3(0, (boxA.max.y - centerA.y) + 28, 0));
+        showHudBadge('delta', `${arrow} ${sign}${fmtRulerVal(val)}`, deltaPos, 'dist');
+      } else {
+        hideHudBadge('delta');
+      }
+    } else {
+      hideHudBadge('delta');
+    }
+
+    let closestDown = Infinity;
+    let pointDownStart = null;
+    let pointDownEnd = null;
+    let closestUp = Infinity;
+    let pointUpPos = null;
+    let closestSide = Infinity;
+    let sideLabel = '';
+    let sidePos = null;
+
+    sceneObjects.forEach((other, otherId) => {
+      if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
+      if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId) || isBoolOperand(other)) return;
+
+      const boxB = entryWorldBox(other);
+      const overlapXZ = (boxA.min.x < boxB.max.x) && (boxA.max.x > boxB.min.x) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
+      const overlapYZ = (boxA.min.y < boxB.max.y) && (boxA.max.y > boxB.min.y) && (boxA.min.z < boxB.max.z) && (boxA.max.z > boxB.min.z);
+      const touchOrNearX = (boxA.min.x <= boxB.max.x + 25) && (boxA.max.x >= boxB.min.x - 25);
+
+      // Distancia vertical hacia abajo (tabla inferior o suelo)
+      if (overlapXZ && boxA.min.y >= boxB.max.y) {
+        const gap = boxA.min.y - boxB.max.y;
+        if (gap < closestDown) {
+          closestDown = gap;
+          pointDownStart = new THREE.Vector3(centerA.x, boxB.max.y, centerA.z);
+          pointDownEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
+        }
+      }
+
+      // Distancia vertical hacia arriba (debajo de tabla superior o al ras del borde superior de un lateral)
+      if (overlapXZ && boxB.min.y >= boxA.max.y) {
+        const gap = boxB.min.y - boxA.max.y;
+        if (gap < closestUp) {
+          closestUp = gap;
+          pointUpPos = new THREE.Vector3(centerA.x, (boxA.max.y + boxB.min.y) * 0.5, centerA.z);
+        }
+      } else if (touchOrNearX && boxB.max.y > boxA.max.y && boxB.min.y < boxA.max.y) {
+        const gapTop = boxB.max.y - boxA.max.y;
+        if (gapTop > 1 && gapTop < closestUp) {
+          closestUp = gapTop;
+          pointUpPos = new THREE.Vector3(centerA.x, (boxA.max.y + boxB.max.y) * 0.5, boxA.max.z);
+        }
+      }
+
+      // Distancia lateral (izquierda / derecha) entre tablas verticales
+      if (overlapYZ) {
+        if (boxA.min.x >= boxB.max.x) {
+          const gap = boxA.min.x - boxB.max.x;
+          if (gap > 1 && gap < closestSide) {
+            closestSide = gap;
+            sideLabel = `← ${fmtRulerVal(gap)}`;
+            sidePos = new THREE.Vector3((boxB.max.x + boxA.min.x) * 0.5, centerA.y, centerA.z);
+          }
+        } else if (boxB.min.x >= boxA.max.x) {
+          const gap = boxB.min.x - boxA.max.x;
+          if (gap > 1 && gap < closestSide) {
+            closestSide = gap;
+            sideLabel = `→ ${fmtRulerVal(gap)}`;
+            sidePos = new THREE.Vector3((boxA.max.x + boxB.min.x) * 0.5, centerA.y, centerA.z);
+          }
+        }
+      }
+    });
+
+    if (!pointDownStart && boxA.min.y > 0) {
+      closestDown = boxA.min.y;
+      pointDownStart = new THREE.Vector3(centerA.x, 0, centerA.z);
+      pointDownEnd = new THREE.Vector3(centerA.x, boxA.min.y, centerA.z);
+    }
+
+    if (pointDownStart && pointDownEnd && closestDown > 0.5) {
+      setDashedLine(pointDownStart, pointDownEnd);
+      const midPos = pointDownStart.clone().add(pointDownEnd).multiplyScalar(0.5);
+      showHudBadge('dist', `↓ ${fmtRulerVal(closestDown)}`, midPos, 'dist');
+    } else {
+      hideDashedLine();
+      hideHudBadge('dist');
+    }
+
+    if (pointUpPos && closestUp > 0.5 && closestUp < 3000) {
+      showHudBadge('dist_top', `↑ ${fmtRulerVal(closestUp)}`, pointUpPos, 'dist');
+    } else {
+      hideHudBadge('dist_top');
+    }
+
+    if (sidePos && closestSide > 0.5 && closestSide < 3000) {
+      showHudBadge('dist_side', sideLabel, sidePos, 'dist');
+    } else {
+      hideHudBadge('dist_side');
+    }
+  }
+});
+
+// --- Modificador Simetría en Vivo ---
+const symAxisSelect = document.getElementById('symAxisSelect');
+const symOffsetInput = document.getElementById('symOffsetInput');
+const symBakeBtn = document.getElementById('symBakeBtn');
+
+// Convierte 'x'/'y'/'z' al indice 0/1/2 que usan .getX/.getY/.getZ, etc.
+function symAxisIndex(axis) {
+  return axis === 'y' ? 1 : (axis === 'z' ? 2 : 0);
+}
+
+// Vuelve a armar la geometria del espejo, invertida sobre el eje elegido en
+// symEntry.symAxis, a partir de la geometria ACTUAL de la figura original
+// (asi conserva cualquier esculpido que tenga el original, igual que al
+// crear la simetria por primera vez). Antes, "Eje de Espejo" solo guardaba
+// el valor elegido pero nunca volvia a armar el espejo -- por eso cambiar
+// de X a Y o Z no cambiaba nada en pantalla.
+// Clona una geometria y la espeja sobre el eje indicado (0=X,1=Y,2=Z),
+// invirtiendo tambien el orden de vertices (winding) para que las normales
+// sigan apuntando hacia afuera -- espejar sobre CUALQUIER eje invierte la
+// orientacion del mismo modo, asi que el arreglo es igual sin importar el
+// eje. Compartida por rebuildMirror() (cambio de eje desde Atributos) y
+// por syncSymmetryMirrorsFor() (sincronizacion en vivo, cuando la fuente
+// cambio de TOPOLOGIA -- por ejemplo por la Subdivision Dinamica del
+// Esculpir, ver dyntopoSubdivideNearBrush mas abajo -- y ya no alcanza con
+// copiar posiciones por indice porque la cantidad de vertices no coincide).
+function buildMirroredGeometry(srcGeo, ax) {
+  const geo = srcGeo.clone();
+  const posAttr = geo.attributes.position;
+  for (let i = 0; i < posAttr.count; i++) {
+    if (ax === 0) posAttr.setX(i, -posAttr.getX(i));
+    else if (ax === 1) posAttr.setY(i, -posAttr.getY(i));
+    else posAttr.setZ(i, -posAttr.getZ(i));
+  }
+  if (geo.index) {
+    const idxArr = geo.index.array;
+    for (let i = 0; i < idxArr.length; i += 3) {
+      const tmp = idxArr[i + 1];
+      idxArr[i + 1] = idxArr[i + 2];
+      idxArr[i + 2] = tmp;
+    }
+    geo.index.needsUpdate = true;
+  }
+  posAttr.needsUpdate = true;
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+if (symAxisSelect) {
+  symAxisSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    const symEntry = (entry && entry.symmetrySourceId != null) ? entry : (entry?.parentId ? sceneObjects.get(entry.parentId) : null);
+    if (symEntry && symEntry.symmetrySourceId != null) {
+      symEntry.symAxis = symAxisSelect.value;
+      // Cambiar el eje no solo tiene que afectar hacia donde se mueve el
+      // espejo en vivo (eso ya lo lee animate() de symEntry.symAxis) -- la
+      // FORMA del espejo tambien esta invertida sobre un eje especifico
+      // (se armo mirando el eje que estaba elegido en ese momento), asi que
+      // hay que rehacer esa geometria mirada desde el eje nuevo.
+      rebuildMirror(symEntry);
+      renderLayerList();
+      pushHistory();
+    }
+  });
+}
+
+if (symOffsetInput) {
+  symOffsetInput.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    const symEntry = (entry && entry.symmetrySourceId != null) ? entry : (entry?.parentId ? sceneObjects.get(entry.parentId) : null);
+    if (symEntry && symEntry.symmetrySourceId != null) {
+      symEntry.symOffset = parseFloat(symOffsetInput.value) || 0;
+    }
+  });
+  symOffsetInput.addEventListener('change', () => pushHistory());
+}
+
+if (symBakeBtn) {
+  symBakeBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    const symEntry = (entry && entry.symmetrySourceId != null) ? entry : (entry?.parentId ? sceneObjects.get(entry.parentId) : null);
+    if (symEntry && symEntry.symmetrySourceId != null) {
+      convertGeneratorToPieces(symEntry);
+    }
+  });
+}
+
+// --- Modificador Clonador en Vivo ---
+// Calcula, para el modo Circular del Clonador, la posicion en el MUNDO que
+// le toca al item numero `i` (0 = el original, 1..count = las copias) sobre
+// el circulo de radio `radius` centrado en `center` (world), en el eje
+// dado ('x'/'y'/'z' = alrededor de QUE eje gira el circulo, igual
+// convencion que el selector "Eje" del modal de creacion).
+function circularSlotPosition(center, axis, radius, angle) {
+  const pos = center.clone();
+  if (axis === 'x') { pos.y = center.y + Math.cos(angle) * radius; pos.z = center.z + Math.sin(angle) * radius; }
+  else if (axis === 'z') { pos.x = center.x + Math.cos(angle) * radius; pos.y = center.y + Math.sin(angle) * radius; }
+  else { pos.x = center.x + Math.cos(angle) * radius; pos.z = center.z + Math.sin(angle) * radius; } // 'y' (default)
+  return pos;
+}
+
+// --- Efector Aleatorio del Clonador ---
+// Pedido de Andres despues de ver el "Random Effector" del proyecto de
+// referencia Cinema 4D Web: variacion aleatoria de posicion/rotacion/
+// escala por copia, pero DETERMINISTA -- la misma semilla (randomSeed,
+// generada una sola vez por clonador) siempre da el mismo numero para la
+// misma copia (mismo indice + mismo canal), sin importar cuantas veces se
+// recalculen las copias. Por eso cambiar la cantidad de copias en
+// Atributos no "revuelve" el desorden ya asignado a las que ya existian:
+// cada indice de copia mantiene siempre su propio numero aleatorio, solo
+// se agregan o sacan copias del final. channel: 0/1/2 = offset de posicion
+// X/Y/Z, 3/4/5 = offset de rotacion X/Y/Z, 6 = factor de escala.
+function clonerRandomJitter(seed, index, channel) {
+  let h = (seed ^ Math.imul(index + 1, 0x9E3779B1) ^ Math.imul(channel + 1, 0x85EBCA6B)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x45D9F3B);
+  h = Math.imul(h ^ (h >>> 16), 0x45D9F3B);
+  h = h ^ (h >>> 16);
+  return (((h >>> 0) / 4294967296) * 2) - 1; // [-1, 1)
+}
+
+// Factor de escala aleatoria (o progresiva) de una copia ya creada. Se
+// RECALCULA (no se guarda en la copia) porque syncClonerChildrenLive() corre
+// 60x por segundo y copia la escala del original tal cual sobre cada copia --
+// si el factor viviera solo en memoria de la copia, un deshacer/rehacer o
+// abrir un proyecto guardado lo perderia hasta el proximo recalculo del
+// clonador. Reconstruirlo siempre desde datos guardados (randomSeed,
+// randomScale, clonerCloneIndex/clonerCloneTotal) evita ese hueco.
+//
+// Andres pidio ademas una variante NO aleatoria: una rampa pareja de grande a
+// chico (o al reves, con "Invertir") a lo largo de las copias -- como el
+// efector "Step"/"Plain" con Scale de Cinema4D/Blender, en vez del "Random".
+// Reusa el mismo deslizador "Escala Aleatoria" como el RANGO de la rampa
+// (por ejemplo, 40% da copias que van de 1.4x a 0.6x) para no agregar un
+// control nuevo -- el checkbox "Progresivo" solo cambia CÓMO se reparte ese
+// rango entre las copias (parejo por indice en vez de al azar por hash).
+function clonerChildScaleFactor(clonerEntry, child) {
+  const amt = (clonerEntry.randomScale || 0) / 100;
+  if (!amt || child.clonerCloneIndex == null) return 1;
+  if (clonerEntry.scaleProgressive) {
+    const total = child.clonerCloneTotal || 1;
+    // t va de 0 (primera copia) a 1 (ultima copia); con una sola copia
+    // (total 1) no hay "rampa" posible, se deja en el extremo grande.
+    const t = total > 1 ? child.clonerCloneIndex / (total - 1) : 0;
+    // La rampa SIEMPRE ancla un extremo en 1 (el tamaño del original, que
+    // nunca se toca) en vez de ir de 1+amt a 1-amt -- si la primera copia
+    // pudiera superar al original, esa copia "grande" queda MAS grande que
+    // el original mismo; como la separacion entre copias es fija (no escala
+    // con el tamaño de cada una), esa copia se solapa hacia atras sobre el
+    // original y las dos se ven fundidas en un solo bloque "atascado" en la
+    // punta de la fila -- el bug que reporto Andres ("queda uno al medio").
+    // Anclando en 1, ninguna copia supera nunca al original: el rango pedido
+    // se aplica entero del lado de achicar.
+    const shrunk = Math.max(0.05, 1 - 2 * amt);
+    const start = clonerEntry.scaleProgressiveInvert ? shrunk : 1;
+    const end = clonerEntry.scaleProgressiveInvert ? 1 : shrunk;
+    return start + (end - start) * t;
+  }
+  if (clonerEntry.randomSeed == null) return 1;
+  return 1 + clonerRandomJitter(clonerEntry.randomSeed, child.clonerCloneIndex, 6) * amt;
+}
+
+function updateClonerLive(clonerEntry) {
+  if (!clonerEntry || !clonerEntry.clonerMode || !sceneObjects.has(clonerEntry.clonerSourceId)) return;
+  const node = clonerEntry.mesh;
+  node.updateWorldMatrix(true, false);
+  if (!clonerEntry.clonerOriginLocal && clonerEntry.circleCenter) { // diseños viejos
+    const cc = clonerEntry.circleCenter;
+    const lc = node.worldToLocal(new THREE.Vector3(cc.x, cc.y, cc.z));
+    clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+  }
+  if (['spline', 'object', 'corners'].includes(clonerEntry.clonerMode)) {
+    rebuildClonerCopies(clonerEntry); // siguen a otra figura: se calculan en el mundo
+  } else {
+    // Fila, circulo y cuadricula se arman en los ejes del propio Clonador:
+    // se lo pone un momento derecho en el origen y despues vuelve a su lugar.
+    // Antes se calculaba en los ejes del mundo y un Clonador girado perdia
+    // el giro al tocar cualquier control.
+    const parent = node.parent;
+    const pos = node.position.clone(), quat = node.quaternion.clone(), scl = node.scale.clone();
+    scene.add(node);
+    node.position.set(0, 0, 0); node.quaternion.identity(); node.scale.set(1, 1, 1);
+    node.updateMatrixWorld(true);
+    try {
+      rebuildClonerCopies(clonerEntry);
+    } finally {
+      parent.add(node);
+      node.position.copy(pos); node.quaternion.copy(quat); node.scale.copy(scl);
+      node.updateWorldMatrix(true, true);
+    }
+  }
+  clonerEntry._sig = sourceSignature(clonerEntry.clonerSourceId);
+  renderLayerList();
+}
+
+function rebuildClonerCopies(clonerEntry) {
+  const srcId = clonerEntry.clonerSourceId;
+  const src = sceneObjects.get(srcId);
+  if (!src) return;
+
+  if (clonerEntry.clonerChildIds) {
+    clonerEntry.clonerChildIds.forEach(cid => {
+      const e = sceneObjects.get(cid);
+      if (e) {
+        // OJO: estas copias NO son hijas directas de "scene" -- son hijas
+        // del Nulo del clonador (clonerEntry.mesh), por eso "scene.remove()"
+        // no hacia nada (silenciosamente, sin error): buscaba la copia entre
+        // los hijos de scene, no la encontraba ahi, y no la sacaba de donde
+        // realmente estaba. Asi, cada vez que se reconstruia el clonador
+        // (bajar la cantidad, cambiar separacion o radio, cambiar de modo),
+        // las copias "viejas" se borraban del Map de sceneObjects pero
+        // seguian colgadas del Nulo y se seguian viendo en pantalla para
+        // siempre -- se iban acumulando en vez de reemplazarse.
+        // "removeFromParent()" saca al mesh de CUALQUIER padre que tenga
+        // en ese momento (el Nulo, en este caso), asi que arregla esto sin
+        // importar donde este colgado.
+        removeSubtree(cid);
+      }
+    });
+  }
+  clonerEntry.clonerChildIds = [];
+  clonerEntry._lastSrcPos = null;
+  clonerEntry._lastSrcRot = null;
+
+  const mode = clonerEntry.clonerMode || 'linear';
+  const count = clonerEntry.clonerCount != null ? clonerEntry.clonerCount : 3;
+
+  // Save/restore the Cloner anchor & base orientation in local Null space so
+  // switching between modes (Circular <-> Grid <-> Linear <-> Spline) or adjusting
+  // counts never drifts from src's previously displaced corner/rim slot.
+  clonerEntry.mesh.updateMatrixWorld(true);
+  if (!clonerEntry.clonerOriginLocal) {
+    if (clonerEntry.circleCenter) {
+      const lc = clonerEntry.mesh.worldToLocal(new THREE.Vector3(clonerEntry.circleCenter.x, clonerEntry.circleCenter.y, clonerEntry.circleCenter.z));
+      clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
+    } else {
+      clonerEntry.clonerOriginLocal = { x: src.mesh.position.x, y: src.mesh.position.y, z: src.mesh.position.z };
+    }
+  }
+  if (!clonerEntry.clonerOriginQuat) {
+    clonerEntry.clonerOriginQuat = src.mesh.quaternion.toArray();
+  }
+  src.mesh.position.set(clonerEntry.clonerOriginLocal.x, clonerEntry.clonerOriginLocal.y, clonerEntry.clonerOriginLocal.z);
+  src.mesh.quaternion.set(
+    clonerEntry.clonerOriginQuat[0],
+    clonerEntry.clonerOriginQuat[1],
+    clonerEntry.clonerOriginQuat[2],
+    clonerEntry.clonerOriginQuat[3]
+  );
+  src.mesh.updateMatrixWorld(true);
+  const srcPos = new THREE.Vector3();
+  src.mesh.getWorldPosition(srcPos);
+
+  // Efector Aleatorio: semilla fija por clonador (se auto-genera UNA sola
+  // vez, igual que circleCenter mas arriba para Circular, para que un
+  // diseño guardado ANTES de que existiera este campo no se rompa).
+  if (clonerEntry.randomSeed == null) clonerEntry.randomSeed = Math.floor(Math.random() * 1e9);
+  const rndSeed = clonerEntry.randomSeed;
+  const rndPosAmt = clonerEntry.randomPos || 0;
+  const rndRotAmt = (clonerEntry.randomRot || 0) * Math.PI / 180;
+  const rndScaleAmt = (clonerEntry.randomScale || 0) / 100;
+  let rndIdx = 0;
+
+  if (mode === 'corners') {
+    for (let i = 0; i < 3; i++) {
+      const newId = cloneEntryAt(src, srcPos);
+      const e = sceneObjects.get(newId);
+      if (!e) continue;
+      e.clonerCloneIndex = i;
+      e.clonerCloneTotal = 3;
+      clonerEntry.mesh.attach(e.mesh);
+      e.parentId = clonerEntry.id;
+      clonerEntry.clonerChildIds.push(newId);
+    }
+    placeCornerCopies(clonerEntry);
+  } else if (mode === 'linear') {
+    const ox = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
+    const oy = clonerEntry.sepY != null ? clonerEntry.sepY : 0;
+    const oz = clonerEntry.sepZ != null ? clonerEntry.sepZ : 0;
+    for (let i = 1; i <= count; i++) {
+      const pos = srcPos.clone().add(new THREE.Vector3(ox * i, oy * i, oz * i));
+      if (rndPosAmt) {
+        pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+        pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+        pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+      }
+      const newId = cloneEntryAt(src, pos);
+      const e = sceneObjects.get(newId);
+      if (e) {
+        e.clonerCloneIndex = rndIdx;
+        e.clonerCloneTotal = count; // para la Escala Progresiva -- ver clonerChildScaleFactor
+        if (rndRotAmt) {
+          e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+          e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+          e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+        }
+        if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+        clonerEntry.mesh.attach(e.mesh);
+        e.parentId = clonerEntry.id;
+        clonerEntry.clonerChildIds.push(newId);
+        rndIdx++;
+      }
+    }
+  } else if (mode === 'circular') {
+    // Reporte de Andres (captura: 8 copias, radio 150, "queda una al medio"
+    // -- las copias no formaban un circulo parejo, y algo terminaba cerca
+    // del centro). Causa real: esta rama usaba la posicion ACTUAL del
+    // original (`srcPos`, ya reposicionado sobre el borde del circulo por
+    // la creacion inicial -- ver mas abajo en `arrayApplyBtn`) como si
+    // fuera el CENTRO del circulo para recalcular las copias, cada vez que
+    // se tocaba un control (cantidad/radio) en Atributos. Como el original
+    // ya estaba sobre el borde (no en el centro de verdad), cada
+    // recalculo armaba un circulo nuevo centrado en ESE punto del borde en
+    // vez del centro real -- un circulo corrido, no concentrico con el
+    // anterior -- y ademas nunca volvia a mover al original a su lugar en
+    // el circulo nuevo (se quedaba pegado en su ultima posicion). Repetido
+    // en varios toques de slider, el patron se iba deformando cada vez
+    // mas. Se guarda ahora un CENTRO fijo (`clonerEntry.circleCenter`,
+    // en espacio mundo, calculado una sola vez al crear el clonador -- ver
+    // `arrayApplyBtn`) y el EJE elegido (`clonerEntry.clonerAxis`) para que
+    // cualquier recalculo posterior arme el circulo alrededor del mismo
+    // centro de siempre, sea cual sea la posicion actual del original -- y
+    // se reposiciona el original en cada recalculo (como si fuera un item
+    // mas del circulo, en el angulo 0) para que quede de verdad sobre el
+    // borde, no solo las copias.
+    const radius = clonerEntry.radius != null ? clonerEntry.radius : 120;
+    const axis = clonerEntry.clonerAxis || 'y';
+    // Reporte de Andres ("deben estar todas girando... mismo sentido, para
+    // crear como petalo"): el eje sobre el que gira CADA copia (para que
+    // apunte "hacia afuera" del circulo, como un petalo) ahora se puede
+    // elegir aparte del eje del PLANO del circulo (`axis`, de arriba) --
+    // antes estaban forzados a ser el mismo eje. Un diseño guardado ANTES
+    // de que existiera este campo (`clonerRotAxis`) sigue usando el eje del
+    // circulo como hacia siempre (mismo resultado que antes, sin sorpresas).
+    const rotAxis = clonerEntry.clonerRotAxis || axis;
+    // Auto-reparacion para clonadores circulares guardados ANTES de que
+    // existiera `circleCenter` (diseños viejos): se toma la posicion actual
+    // del original como centro esta primera vez y se guarda, para que de
+    // ahi en mas ya no siga corriendose con cada edicion.
+    const center = srcPos.clone();
+    clonerEntry.circleCenter = { x: center.x, y: center.y, z: center.z };
+    const total = count + 1;
+    const angleStep = (Math.PI * 2) / total;
+
+    // El original ocupa el angulo 0 del circulo -- se reposiciona en cada
+    // recalculo (radio/cantidad pueden haber cambiado desde la ultima vez).
+    const slot0World = circularSlotPosition(center, axis, radius, 0);
+    src.mesh.position.copy(clonerEntry.mesh.worldToLocal(slot0World));
+
+    for (let i = 1; i < total; i++) {
+      const a = angleStep * i;
+      const pos = circularSlotPosition(center, axis, radius, a);
+      if (rndPosAmt) {
+        pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+        pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+        pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+      }
+      const newId = cloneEntryAt(src, pos);
+      const e = sceneObjects.get(newId);
+      if (e) {
+        if (clonerEntry.rotCopies !== false) {
+          if (rotAxis === 'x') e.mesh.rotation.x = src.mesh.rotation.x + a;
+          else if (rotAxis === 'z') e.mesh.rotation.z = src.mesh.rotation.z + a;
+          else e.mesh.rotation.y = src.mesh.rotation.y + a;
+        }
+        e.clonerCloneIndex = rndIdx;
+        e.clonerCloneTotal = count; // para la Escala Progresiva -- ver clonerChildScaleFactor
+        if (rndRotAmt) {
+          e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+          e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+          e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+        }
+        if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+        clonerEntry.mesh.attach(e.mesh);
+        e.parentId = clonerEntry.id;
+        clonerEntry.clonerChildIds.push(newId);
+        rndIdx++;
+      }
+    }
+  } else if (mode === 'grid') {
+    const gx = clonerEntry.gridX || 3;
+    const gy = clonerEntry.gridY || 1;
+    const gz = clonerEntry.gridZ || 3;
+    const sx = clonerEntry.gridSepX != null ? clonerEntry.gridSepX : (clonerEntry.sepX > 0 ? clonerEntry.sepX : 80);
+    const sy = clonerEntry.gridSepY != null ? clonerEntry.gridSepY : (clonerEntry.sepY > 0 ? clonerEntry.sepY : 80);
+    const sz = clonerEntry.gridSepZ != null ? clonerEntry.gridSepZ : (clonerEntry.sepZ > 0 ? clonerEntry.sepZ : 80);
+    const rotDeg = clonerEntry.gridRotDeg || 0;
+    const rotAxis = clonerEntry.gridRotAxis || 'y';
+    const rotRad = rotDeg * Math.PI / 180;
+    const startX = srcPos.x - (gx - 1) * sx / 2;
+    const startY = srcPos.y;
+    const startZ = srcPos.z - (gz - 1) * sz / 2;
+    const maxSlots = gx * gy * gz - 1;
+    const gridTotalCopies = Math.min(count, maxSlots); // respeta Cantidad de Copias al subir/bajar el slider
+    let slot0World = null;
+    let first = true;
+    let emitted = 0;
+    for (let iy = 0; iy < gy; iy++) {
+      for (let iz = 0; iz < gz; iz++) {
+        for (let ix = 0; ix < gx; ix++) {
+          const pos = new THREE.Vector3(startX + ix * sx, startY + iy * sy, startZ + iz * sz);
+          if (first) {
+            slot0World = pos;
+            first = false;
+            continue; // el casillero (0,0,0) lo ocupa el original, no un clon extra
+          }
+          if (emitted >= gridTotalCopies) break;
+          if (rndPosAmt) {
+            pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+            pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+            pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+          }
+          const newId = cloneEntryAt(src, pos);
+          const e = sceneObjects.get(newId);
+          if (e) {
+            if (rotRad) {
+              if (rotAxis === 'x') e.mesh.rotation.x = src.mesh.rotation.x + rotRad;
+              else if (rotAxis === 'z') e.mesh.rotation.z = src.mesh.rotation.z + rotRad;
+              else e.mesh.rotation.y = src.mesh.rotation.y + rotRad;
+            }
+            e.clonerCloneIndex = rndIdx;
+            e.clonerCloneTotal = gridTotalCopies;
+            if (rndRotAmt) {
+              e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+              e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+              e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+            }
+            if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+            clonerEntry.mesh.attach(e.mesh);
+            e.parentId = clonerEntry.id;
+            clonerEntry.clonerChildIds.push(newId);
+            rndIdx++;
+            emitted++;
+          }
+        }
+        if (emitted >= gridTotalCopies && !first) break;
+      }
+      if (emitted >= gridTotalCopies && !first) break;
+    }
+    if (slot0World) {
+      src.mesh.position.copy(clonerEntry.mesh.worldToLocal(slot0World.clone()));
+      if (rotRad) {
+        if (rotAxis === 'x') src.mesh.rotation.x += rotRad;
+        else if (rotAxis === 'z') src.mesh.rotation.z += rotRad;
+        else src.mesh.rotation.y += rotRad;
+      }
+    }
+  } else if (mode === 'spline') {
+    const targetSpline = clonerEntry.clonerSplineId != null ? sceneObjects.get(clonerEntry.clonerSplineId) : null;
+    if (targetSpline && targetSpline.splinePoints && targetSpline.splinePoints.length >= 2) {
+      targetSpline.mesh.updateMatrixWorld(true);
+      const worldPts = targetSpline.splinePoints.map(p => p.clone().applyMatrix4(targetSpline.mesh.matrixWorld));
+      const curve = new THREE.CatmullRomCurve3(worldPts, !!targetSpline.closed);
+      const total = count + 1;
+      const align = clonerEntry.clonerSplineAlign !== false;
+      const upRef = new THREE.Vector3(0, 1, 0);
+      const slot0 = curve.getPointAt(0);
+      src.mesh.position.copy(clonerEntry.mesh.worldToLocal(slot0.clone()));
+      if (align) {
+        const tan0 = curve.getTangentAt(0).normalize();
+        const q0 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan0);
+        src.mesh.quaternion.copy(q0);
+      }
+      for (let i = 1; i < total; i++) {
+        const t = targetSpline.closed ? i / total : i / (total - 1);
+        const pos = curve.getPointAt(Math.min(1, Math.max(0, t)));
+        if (rndPosAmt) {
+          pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+          pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+          pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+        }
+        const newId = cloneEntryAt(src, pos);
+        const e = sceneObjects.get(newId);
+        if (e) {
+          if (align) {
+            const tan = curve.getTangentAt(Math.min(1, Math.max(0, t))).normalize();
+            if (Math.abs(tan.dot(upRef)) < 0.999) {
+              e.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan);
+            }
+          }
+          e.clonerCloneIndex = rndIdx;
+          e.clonerCloneTotal = count;
+          if (rndRotAmt) {
+            e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+            e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+            e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+          }
+          if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+          clonerEntry.mesh.attach(e.mesh);
+          e.parentId = clonerEntry.id;
+          clonerEntry.clonerChildIds.push(newId);
+          rndIdx++;
+        }
+      }
+    }
+  } else if (mode === 'object') {
+    const targetObj = clonerEntry.clonerObjId != null ? sceneObjects.get(clonerEntry.clonerObjId) : null;
+    if (targetObj && targetObj.mesh) {
+      const distMode = clonerEntry.clonerObjDist || 'vertices';
+      const align = clonerEntry.clonerObjAlign !== false;
+      const offsetMm = clonerEntry.clonerObjOffset || 0;
+      const anchors = sampleMeshClonerAnchors(targetObj.mesh, count + 1, distMode, offsetMm);
+      if (anchors.length > 0) {
+        const upRef = new THREE.Vector3(0, 1, 0);
+        const parentWorldQuat = new THREE.Quaternion();
+        clonerEntry.mesh.getWorldQuaternion(parentWorldQuat);
+        const parentWorldQuatInv = parentWorldQuat.clone().invert();
+        const baseLocalQuat = src.mesh.quaternion.clone();
+        const baseWorldQuat = parentWorldQuat.clone().multiply(baseLocalQuat);
+
+        for (let i = 1; i < anchors.length; i++) {
+          const anc = anchors[i];
+          const pos = anc.position.clone();
+          if (rndPosAmt) {
+            pos.x += clonerRandomJitter(rndSeed, rndIdx, 0) * rndPosAmt;
+            pos.y += clonerRandomJitter(rndSeed, rndIdx, 1) * rndPosAmt;
+            pos.z += clonerRandomJitter(rndSeed, rndIdx, 2) * rndPosAmt;
+          }
+          const newId = cloneEntryAt(src, pos);
+          const e = sceneObjects.get(newId);
+          if (e) {
+            if (align) {
+              const qWorld = new THREE.Quaternion().setFromUnitVectors(upRef, anc.normal).multiply(baseWorldQuat);
+              e.mesh.quaternion.copy(qWorld);
+            }
+            e.clonerCloneIndex = rndIdx;
+            e.clonerCloneTotal = Math.max(1, anchors.length - 1);
+            if (rndRotAmt) {
+              e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
+              e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
+              e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
+            }
+            if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
+            clonerEntry.mesh.attach(e.mesh);
+            e.parentId = clonerEntry.id;
+            clonerEntry.clonerChildIds.push(newId);
+            rndIdx++;
+          }
+        }
+        // Place original source in anchor slot 0 after clones copy unrotated base
+        const anc0 = anchors[0];
+        src.mesh.position.copy(clonerEntry.mesh.worldToLocal(anc0.position.clone()));
+        if (align) {
+          const qWorld0 = new THREE.Quaternion().setFromUnitVectors(upRef, anc0.normal).multiply(baseWorldQuat);
+          src.mesh.quaternion.copy(parentWorldQuatInv.clone().multiply(qWorld0));
+        }
+      }
+    }
+  }
+}
+
+// Cada cuadro (60x por segundo): mueve/rota/escala/recolorea los hijos ya
+// creados de un clonador para que sigan al objeto original en vivo, sin
+// tocar clonerChildIds ni recrear nada -- eso es trabajo de updateClonerLive()
+// y solo debe pasar cuando el usuario cambia un parametro propio del
+// clonador (cantidad, separacion, radio, modo, rotar copias).
+// Como el original y todas las copias son hermanos dentro del mismo Null
+// (ver groupIds), basta con comparar la posicion/rotacion LOCAL del
+// original contra la que tenia el cuadro anterior y aplicar esa misma
+// diferencia a cada copia -- así se respeta la formula de cada modo
+// (lineal/circular/cuadricula) sin tener que repetirla aqui.
+function syncClonerChildrenLive(clonerEntry) {
+  const src = sceneObjects.get(clonerEntry.clonerSourceId);
+  if (!src || !clonerEntry.clonerChildIds || !clonerEntry.clonerChildIds.length) {
+    clonerEntry._lastSrcPos = null;
+    clonerEntry._lastSrcRot = null;
+    return;
+  }
+
+  const curPos = src.mesh.position;
+  const curRot = src.mesh.rotation;
+
+  if (clonerEntry.clonerMode === 'corners') {
+    // Siempre pegadas a las esquinas, aunque la base cambie de tamaño o lugar
+    placeCornerCopies(clonerEntry);
+  } else if (!clonerEntry._lastSrcPos) {
+    // Primera vez que vemos este clonador (o recien reconstruido): solo
+    // guardamos la base, sin mover nada, para no dar un salto visual.
+    clonerEntry._lastSrcPos = curPos.clone();
+    clonerEntry._lastSrcRot = { x: curRot.x, y: curRot.y, z: curRot.z };
+  } else {
+    const dx = curPos.x - clonerEntry._lastSrcPos.x;
+    const dy = curPos.y - clonerEntry._lastSrcPos.y;
+    const dz = curPos.z - clonerEntry._lastSrcPos.z;
+    const drx = curRot.x - clonerEntry._lastSrcRot.x;
+    const dry = curRot.y - clonerEntry._lastSrcRot.y;
+    const drz = curRot.z - clonerEntry._lastSrcRot.z;
+    if (dx || dy || dz || drx || dry || drz) {
+      clonerEntry.clonerChildIds.forEach(cid => {
+        const c = sceneObjects.get(cid);
+        if (!c) return;
+        c.mesh.position.x += dx; c.mesh.position.y += dy; c.mesh.position.z += dz;
+        c.mesh.rotation.x += drx; c.mesh.rotation.y += dry; c.mesh.rotation.z += drz;
+      });
+      // El punto de partida del Clonador se corre igual, para que rearmar
+      // las copias no devuelva la original a donde estaba antes.
+      const mode = clonerEntry.clonerMode, o = clonerEntry.clonerOriginLocal;
+      if (o && mode !== 'spline' && mode !== 'object') {
+        clonerEntry.clonerOriginLocal = { x: o.x + dx, y: o.y + dy, z: o.z + dz };
+        const e0 = src.mesh.rotation.clone();
+        if (mode === 'grid') e0[clonerEntry.gridRotAxis || 'y'] -= (clonerEntry.gridRotDeg || 0) * Math.PI / 180;
+        clonerEntry.clonerOriginQuat = new THREE.Quaternion().setFromEuler(e0).toArray();
+      }
+      clonerEntry._lastSrcPos.set(curPos.x, curPos.y, curPos.z);
+      clonerEntry._lastSrcRot.x = curRot.x; clonerEntry._lastSrcRot.y = curRot.y; clonerEntry._lastSrcRot.z = curRot.z;
+    }
+  }
+
+  // La escala y el material nunca tienen un offset distinto por copia
+  // (cloneEntryAt siempre copia el material y la escala tal cual del
+  // original al crear), asi que un copiado directo cada cuadro es exacto
+  // y mas simple que llevar otra diferencia acumulada. Una Calcomania
+  // extruida tiene DOS materiales (frente y lados, ver applyDecalExtrusion)
+  // en vez de uno solo -- se emparejan por indice (front<->front,
+  // side<->side) para que cada uno mantenga su PROPIO color.
+  const srcMats = src.mesh.material ? (Array.isArray(src.mesh.material) ? src.mesh.material : [src.mesh.material]) : [];
+  clonerEntry.clonerChildIds.forEach(cid => {
+    const c = sceneObjects.get(cid);
+    if (!c) return;
+    c.mesh.scale.copy(src.mesh.scale).multiplyScalar(clonerChildScaleFactor(clonerEntry, c));
+    c.stickers = src.stickers;
+    if (!srcMats.length || !c.mesh.material) return;
+    const dstMats = Array.isArray(c.mesh.material) ? c.mesh.material : [c.mesh.material];
+    for (let i = 0; i < srcMats.length && i < dstMats.length; i++) {
+      const sm = srcMats[i], dm = dstMats[i];
+      dm.color.copy(sm.color);
+      dm.roughness = sm.roughness;
+      dm.metalness = sm.metalness;
+      dm.opacity = sm.opacity;
+      if ('clearcoat' in dm && 'clearcoat' in sm) dm.clearcoat = sm.clearcoat;
+      if ('transmission' in dm && 'transmission' in sm) {
+        dm.transmission = sm.transmission;
+        dm.ior = sm.ior;
+        dm.thickness = sm.thickness;
+      }
+      if (dm.emissive && sm.emissive) {
+        dm.emissive.copy(sm.emissive);
+        dm.emissiveIntensity = sm.emissiveIntensity;
+      }
+      if (dm.map !== sm.map) { dm.map = sm.map; dm.needsUpdate = true; }
+      if (dm.bumpMap !== sm.bumpMap) { dm.bumpMap = sm.bumpMap; dm.bumpScale = sm.bumpScale; dm.needsUpdate = true; }
+      dm.transparent = !!sm.map || sm.opacity < 1.0 || (sm.transmission || 0) > 0;
+      dm.wireframe = sm.wireframe;
+    }
+  });
+}
+
+// ---- Modo "4 esquinas" ----
+function cornerMeshes(srcId) {
+  return getSubtreeIds(srcId).map(id => sceneObjects.get(id))
+    .filter(e => e.mesh.geometry && e.kind !== 'null' && (e.id === srcId || (e.visible && !isBoolOperand(e))))
+    .map(e => e.mesh);
+}
+
+function placeCornerCopies(cloner) {
+  const src = sceneObjects.get(cloner.clonerSourceId);
+  const base = sceneObjects.get(cloner.clonerObjId);
+  if (!src || !base || !base.mesh.geometry || cloner.cornerAxis == null) return;
+  const meshes = cornerMeshes(src.id);
+  if (!meshes.length) return;
+  const copies = (cloner.clonerChildIds || []).map(id => sceneObjects.get(id)?.mesh);
+  layoutCorners(base.mesh, src.mesh, meshes, copies, cloner.cornerAxis, cloner.cornerMargin || 0);
+  const p = src.mesh.position;
+  cloner.clonerOriginLocal = { x: p.x, y: p.y, z: p.z };
+}
+
+// Piezas que pueden ser la base: solidas, visibles y ajenas al Clonador
+function cornerBaseCandidates(srcId) {
+  const own = new Set(getSubtreeIds(srcId));
+  const src = sceneObjects.get(srcId);
+  if (src && src.parentId != null && sceneObjects.get(src.parentId)?.clonerMode != null) {
+    getSubtreeIds(src.parentId).forEach(id => own.add(id));
+  }
+  return Array.from(sceneObjects.values()).filter(e => !own.has(e.id) && e.visible && isSolidBooleanCandidate(e) &&
+    !isBoolOperand(e) && generatorOfCopy(e.id) == null);
+}
+
+// La base que se adivina: la que tiene la pieza encima o mas cerca
+function findCornerBase(srcId) {
+  const src = sceneObjects.get(srcId), meshes = cornerMeshes(srcId);
+  if (!src || !meshes.length) return null;
+  const srcBox = entryWorldBox(src);
+  let best = null;
+  cornerBaseCandidates(srcId).forEach(e => {
+    const fit = measureCorners(e.mesh, meshes);
+    if (!fit.fits) return;
+    const box = entryWorldBox(e);
+    const gap = Math.round(['x', 'y', 'z'].reduce((g, a) => Math.max(g, box.min[a] - srcBox.max[a], srcBox.min[a] - box.max[a]), 0));
+    const score = [fit.inside ? 0 : 1, gap, -fit.area];
+    const diff = best ? score.map((s, i) => s - best.score[i]).find(d => d !== 0) : -1;
+    if (diff < 0) best = { id: e.id, score, ...fit };
+  });
+  return best;
+}
+
+function cornerSettings(srcId) {
+  const base = findCornerBase(srcId);
+  if (!base) {
+    showToast('Para las 4 esquinas hace falta otra pieza más grande que haga de base.', 'error');
+    return null;
+  }
+  return { clonerObjId: base.id, cornerAxis: base.axis, cornerMargin: base.margin, clonerCount: 3, randomPos: 0, randomRot: 0, randomScale: 0 };
+}
+
+function switchToCorners(cloner) {
+  const settings = cornerSettings(cloner.clonerSourceId);
+  if (!settings) return false;
+  Object.assign(cloner, settings, { clonerMode: 'corners' });
+  updateClonerLive(cloner);
+  pushHistory();
+  return true;
+}
+
+// Boton de un toque: crea el Clonador (o cambia el que ya hay) a 4 esquinas
+function applyCornerCloner() {
+  if (selectedId == null) return;
+  const existing = getActiveCloner();
+  if (existing) {
+    if (existing.clonerMode !== 'corners' && !switchToCorners(existing)) return;
+    selectObject(existing.id);
+  } else {
+    const srcId = wholeUnits([selectedId])[0];
+    const settings = srcId != null ? cornerSettings(srcId) : null;
+    if (!settings) return;
+    createCloner(srcId, { clonerMode: 'corners', ...settings });
+  }
+  setPropCategory('modifiers');
+}
+
+function renderCornerClonerRow(cloner) {
+  const on = cloner.clonerMode === 'corners';
+  document.getElementById('clonerCornersRow').style.display = on ? 'flex' : 'none';
+  document.getElementById('clonerCountRow').style.display = on ? 'none' : 'flex';
+  document.getElementById('clonerEffectorBlock').style.display = on ? 'none' : '';
+  if (!on) return;
+  const sel = document.getElementById('clonerCornerBaseSelect');
+  sel.innerHTML = '';
+  cornerBaseCandidates(cloner.clonerSourceId).forEach(cand => {
+    const opt = document.createElement('option');
+    opt.value = String(cand.id);
+    opt.textContent = getOutlinerDisplayName(cand);
+    sel.appendChild(opt);
+  });
+  sel.value = String(cloner.clonerObjId);
+  const unit = displayUnit === 'cm' ? 10 : 1;
+  const input = document.getElementById('clonerCornerMargin');
+  if (document.activeElement !== input) input.value = Math.round((cloner.cornerMargin || 0) / unit * 10) / 10;
+  document.getElementById('clonerCornerUnit').textContent = displayUnit;
+}
+
+document.getElementById('clonerCornerBaseSelect').addEventListener('change', ev => {
+  const cloner = getActiveCloner();
+  const base = cloner && sceneObjects.get(parseInt(ev.target.value, 10));
+  if (!base) return;
+  const fit = measureCorners(base.mesh, cornerMeshes(cloner.clonerSourceId));
+  cloner.clonerObjId = base.id;
+  cloner.cornerAxis = fit.axis;
+  placeCornerCopies(cloner);
+  pushHistory();
+});
+['input', 'change'].forEach(type => document.getElementById('clonerCornerMargin').addEventListener(type, ev => {
+  const cloner = getActiveCloner();
+  const v = parseFloat(ev.target.value);
+  if (!cloner || !Number.isFinite(v)) return;
+  cloner.cornerMargin = Math.max(0, v * (displayUnit === 'cm' ? 10 : 1));
+  placeCornerCopies(cloner);
+  if (type === 'change') pushHistory();
+}));
+document.getElementById('cornerCloneBtn').addEventListener('click', applyCornerCloner);
+document.getElementById('quickCornerCloneBtn').addEventListener('click', applyCornerCloner);
+
+function getActiveCloner() {
+  if (selectedId == null) return null;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry) return null;
+  if (entry.clonerMode != null) return entry;
+  if (entry.parentId) {
+    const p = sceneObjects.get(entry.parentId);
+    if (p && p.clonerMode != null) return p;
+  }
+  return null;
+}
+
+const clonerModeSelect = document.getElementById('clonerModeSelect');
+const clonerCountInput = document.getElementById('clonerCountInput');
+const clonerCountVal = document.getElementById('clonerCountVal');
+const clonerSepX = document.getElementById('clonerSepX');
+const clonerSepY = document.getElementById('clonerSepY');
+const clonerSepZ = document.getElementById('clonerSepZ');
+const clonerRadiusInput = document.getElementById('clonerRadiusInput');
+const clonerRadiusVal = document.getElementById('clonerRadiusVal');
+const clonerRotCheck = document.getElementById('clonerRotCheck');
+const clonerRotAxisSelect = document.getElementById('clonerRotAxisSelect');
+const clonerGridXInput = document.getElementById('clonerGridXInput');
+const clonerGridYInput = document.getElementById('clonerGridYInput');
+const clonerGridZInput = document.getElementById('clonerGridZInput');
+const clonerGridSepXInput = document.getElementById('clonerGridSepXInput');
+const clonerGridSepYInput = document.getElementById('clonerGridSepYInput');
+const clonerGridSepZInput = document.getElementById('clonerGridSepZInput');
+const clonerGridRotInput = document.getElementById('clonerGridRotInput');
+const clonerGridRotVal = document.getElementById('clonerGridRotVal');
+const clonerGridRotAxisSelect = document.getElementById('clonerGridRotAxisSelect');
+const clonerBakeBtn = document.getElementById('clonerBakeBtn');
+
+if (clonerModeSelect) {
+  clonerModeSelect.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    if (clonerModeSelect.value === 'corners') {
+      if (switchToCorners(cloner)) selectObject(cloner.id);
+      else clonerModeSelect.value = cloner.clonerMode;
+      return;
+    }
+    cloner.clonerMode = clonerModeSelect.value;
+    renderCornerClonerRow(cloner);
+    const clonerLinearRow = document.getElementById('clonerLinearRow');
+    const clonerCircularRow = document.getElementById('clonerCircularRow');
+    const clonerGridRow = document.getElementById('clonerGridRow');
+    const clonerSplineRow = document.getElementById('clonerSplineRow');
+    const clonerObjectRow = document.getElementById('clonerObjectRow');
+    if (clonerLinearRow) clonerLinearRow.style.display = cloner.clonerMode === 'linear' ? 'flex' : 'none';
+    if (clonerCircularRow) clonerCircularRow.style.display = cloner.clonerMode === 'circular' ? 'flex' : 'none';
+    if (clonerGridRow) clonerGridRow.style.display = cloner.clonerMode === 'grid' ? 'flex' : 'none';
+    if (clonerSplineRow) clonerSplineRow.style.display = cloner.clonerMode === 'spline' ? 'flex' : 'none';
+    if (clonerObjectRow) clonerObjectRow.style.display = cloner.clonerMode === 'object' ? 'flex' : 'none';
+    if (cloner.clonerMode === 'grid') {
+      if (cloner.gridX == null) cloner.gridX = 3;
+      if (cloner.gridY == null) cloner.gridY = 1;
+      if (cloner.gridZ == null) cloner.gridZ = 3;
+      if (cloner.gridSepX == null) cloner.gridSepX = (cloner.sepX > 0 ? cloner.sepX : 80);
+      if (cloner.gridSepY == null) cloner.gridSepY = (cloner.sepY > 0 ? cloner.sepY : 80);
+      if (cloner.gridSepZ == null) cloner.gridSepZ = (cloner.sepZ > 0 ? cloner.sepZ : 80);
+      cloner.clonerCount = Math.max(0, cloner.gridX * cloner.gridY * cloner.gridZ - 1);
+      if (clonerGridXInput) clonerGridXInput.value = cloner.gridX;
+      if (clonerGridYInput) clonerGridYInput.value = cloner.gridY;
+      if (clonerGridZInput) clonerGridZInput.value = cloner.gridZ;
+      if (clonerGridSepXInput) clonerGridSepXInput.value = cloner.gridSepX;
+      if (clonerGridSepYInput) clonerGridSepYInput.value = cloner.gridSepY;
+      if (clonerGridSepZInput) clonerGridSepZInput.value = cloner.gridSepZ;
+    } else if (cloner.clonerMode === 'linear') {
+      if (cloner.sepX == null) cloner.sepX = 80;
+      if (cloner.sepY == null) cloner.sepY = 0;
+      if (cloner.sepZ == null) cloner.sepZ = 0;
+      if (clonerSepX) clonerSepX.value = cloner.sepX;
+      if (clonerSepY) clonerSepY.value = cloner.sepY;
+      if (clonerSepZ) clonerSepZ.value = cloner.sepZ;
+    } else if (cloner.clonerMode === 'circular') {
+      if (cloner.radius == null) cloner.radius = 120;
+      if (clonerRadiusInput) clonerRadiusInput.value = cloner.radius;
+      if (clonerRadiusVal) clonerRadiusVal.textContent = cloner.radius;
+    } else if (cloner.clonerMode === 'spline' && cloner.clonerSplineId == null) {
+      const firstCurve = Array.from(sceneObjects.values()).find(c => c.splinePoints && c.splinePoints.length >= 2);
+      if (firstCurve) cloner.clonerSplineId = firstCurve.id;
+      const sel = document.getElementById('clonerSplineSelect');
+      if (sel && firstCurve) sel.value = String(firstCurve.id);
+    } else if (cloner.clonerMode === 'object') {
+      const blockedIds = new Set(getSubtreeIds(cloner.id));
+      const sel = document.getElementById('clonerObjSelect');
+      if (sel) {
+        sel.innerHTML = '<option value="">Elegir objeto destino...</option>';
+        sceneObjects.forEach(cand => {
+          if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || cand.clonerMode) return;
+          const opt = document.createElement('option');
+          opt.value = String(cand.id);
+          opt.textContent = getOutlinerDisplayName(cand);
+          sel.appendChild(opt);
+        });
+      }
+      if (cloner.clonerObjId == null) {
+        const firstMesh = Array.from(sceneObjects.values()).find(c => !blockedIds.has(c.id) && isSolidBooleanCandidate(c) && !c.clonerMode);
+        if (firstMesh) cloner.clonerObjId = firstMesh.id;
+      }
+      if (sel && cloner.clonerObjId != null) sel.value = String(cloner.clonerObjId);
+      if (!cloner.clonerCount || cloner.clonerCount < 12) cloner.clonerCount = 36;
+    }
+    if (clonerCountInput) {
+      const baseMax = cloner.clonerMode === 'object' ? 200 : 64;
+      clonerCountInput.max = String(Math.max(baseMax, cloner.clonerCount || 3));
+      clonerCountInput.value = cloner.clonerCount != null ? cloner.clonerCount : 3;
+    }
+    if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount != null ? cloner.clonerCount : 3;
+    const modeLabel = cloner.clonerMode === 'grid' ? 'Cuadrícula' : cloner.clonerMode === 'circular' ? 'Circular' : cloner.clonerMode === 'spline' ? 'Sobre Curva' : cloner.clonerMode === 'object' ? 'Sobre Objeto' : 'Lineal';
+    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(4 esquinas|Lineal|Circular|Cuadrícula|Sobre Curva|Sobre Objeto)/, `🔁 ${modeLabel}`);
+    updateClonerLive(cloner);
+    renderLayerList();
+    pushHistory();
+  });
+}
+
+const clonerObjSelectEl = document.getElementById('clonerObjSelect');
+const clonerObjDistEl = document.getElementById('clonerObjDistSelect');
+const clonerObjOffsetEl = document.getElementById('clonerObjOffsetInput');
+const clonerObjOffsetValEl = document.getElementById('clonerObjOffsetVal');
+const clonerObjAlignEl = document.getElementById('clonerObjAlignCheck');
+
+if (clonerObjSelectEl) {
+  clonerObjSelectEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjId = clonerObjSelectEl.value ? parseInt(clonerObjSelectEl.value, 10) : null;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerObjDistEl) {
+  clonerObjDistEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjDist = clonerObjDistEl.value;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerObjOffsetEl) {
+  clonerObjOffsetEl.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjOffset = parseFloat(clonerObjOffsetEl.value) || 0;
+    if (clonerObjOffsetValEl) clonerObjOffsetValEl.textContent = cloner.clonerObjOffset;
+    updateClonerLive(cloner);
+  });
+  clonerObjOffsetEl.addEventListener('change', () => pushHistory());
+}
+if (clonerObjAlignEl) {
+  clonerObjAlignEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerObjAlign = clonerObjAlignEl.checked;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+const clonerSplineSelectEl = document.getElementById('clonerSplineSelect');
+const clonerSplineAlignEl = document.getElementById('clonerSplineAlignCheck');
+const clonerReseedBtn = document.getElementById('clonerReseedBtn');
+if (clonerSplineSelectEl) {
+  clonerSplineSelectEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerSplineId = clonerSplineSelectEl.value ? parseInt(clonerSplineSelectEl.value, 10) : null;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerSplineAlignEl) {
+  clonerSplineAlignEl.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerSplineAlign = clonerSplineAlignEl.checked;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerReseedBtn) {
+  clonerReseedBtn.addEventListener('click', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.randomSeed = Math.floor(Math.random() * 1e9);
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+if (subdivApplyBtn) {
+  subdivApplyBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    applySubdivisionSurface(sceneObjects.get(selectedId));
+  });
+}
+[
+  [boolUnionBtn, 'union'],
+  [boolSubBtn, 'subtract'],
+  [boolIntBtn, 'intersect']
+].forEach(([btn, op]) => {
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entryA = sceneObjects.get(selectedId);
+    const targetId = boolTargetSelect && boolTargetSelect.value ? parseInt(boolTargetSelect.value, 10) : null;
+    const entryB = targetId != null ? sceneObjects.get(targetId) : null;
+    const bool = boolContext(entryA);
+    if (bool && !entryB) { // solo cambia la operacion
+      bool.boolOp = op;
+      pushHistory();
+      selectObject(selectedId);
+      return;
+    }
+    applyBooleanOp(entryA, entryB, op);
+  });
+});
+[['boolReleaseBtn', releaseBoolean], ['boolFlattenBtn', flattenBoolean]].forEach(([id, fn]) => {
+  document.getElementById(id).addEventListener('click', () => {
+    const bool = selectedId != null ? boolContext(sceneObjects.get(selectedId)) : null;
+    if (bool) fn(bool);
+  });
+});
+if (loftApplyBtn) {
+  loftApplyBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entryA = sceneObjects.get(selectedId);
+    const targetId = loftTargetSelect && loftTargetSelect.value ? parseInt(loftTargetSelect.value, 10) : null;
+    const entryB = targetId != null ? sceneObjects.get(targetId) : null;
+    applyLoftFromEntries([entryA, entryB]);
+  });
+}
+
+// Cuadricula: filas/columnas/pisos propios (gridX/Y/Z) y su separacion
+// (sepX/Y/Z, los mismos 3 campos que ya usa Lineal -- updateClonerLive() ya
+// sabia leerlos para la grilla, solo faltaba poder tocarlos desde aca).
+[clonerGridXInput, clonerGridYInput, clonerGridZInput].forEach((inp, idx) => {
+  if (!inp) return;
+  const keys = ['gridX', 'gridY', 'gridZ'];
+  const mins = [1, 1, 1];
+  inp.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner[keys[idx]] = Math.max(mins[idx], parseInt(inp.value) || mins[idx]);
+    const gx = cloner.gridX || 3, gy = cloner.gridY || 1, gz = cloner.gridZ || 3;
+    cloner.clonerCount = Math.max(0, gx * gy * gz - 1);
+    if (clonerCountInput) {
+      if (cloner.clonerCount > (parseInt(clonerCountInput.max, 10) || 36)) clonerCountInput.max = String(cloner.clonerCount);
+      clonerCountInput.value = cloner.clonerCount;
+    }
+    if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount;
+    updateClonerLive(cloner);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+[clonerGridSepXInput, clonerGridSepYInput, clonerGridSepZInput].forEach((inp, idx) => {
+  if (!inp) return;
+  const keys = ['gridSepX', 'gridSepY', 'gridSepZ'];
+  inp.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner[keys[idx]] = parseFloat(inp.value) || 0;
+    updateClonerLive(cloner);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+if (clonerCountInput) {
+  clonerCountInput.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    const raw = parseInt(clonerCountInput.value, 10);
+    const val = isNaN(raw) ? 3 : Math.max(0, raw);
+    cloner.clonerCount = val;
+    if (clonerCountVal) clonerCountVal.textContent = val;
+    if (cloner.clonerMode === 'grid') {
+      let gx = cloner.gridX || 3, gy = cloner.gridY || 1, gz = cloner.gridZ || 3;
+      if (val > gx * gy * gz - 1) {
+        // Expande X y Z automáticamente si se sube la cantidad más allá del tamaño actual de la grilla
+        const perFloor = Math.ceil((val + 1) / gy);
+        gx = Math.max(gx, Math.ceil(Math.sqrt(perFloor)));
+        gz = Math.max(gz, Math.ceil(perFloor / gx));
+        cloner.gridX = gx;
+        cloner.gridZ = gz;
+        if (clonerGridXInput) clonerGridXInput.value = gx;
+        if (clonerGridZInput) clonerGridZInput.value = gz;
+      }
+    }
+    updateClonerLive(cloner);
+  });
+  clonerCountInput.addEventListener('change', () => pushHistory());
+}
+
+[clonerSepX, clonerSepY, clonerSepZ].forEach((inp, idx) => {
+  if (!inp) return;
+  const keys = ['sepX', 'sepY', 'sepZ'];
+  inp.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner[keys[idx]] = parseFloat(inp.value) || 0;
+    updateClonerLive(cloner);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+// Efector Aleatorio: 3 sliders (posicion / rotacion / escala) que agregan
+// variacion aleatoria (pero determinista, ver clonerRandomJitter mas
+// arriba) por copia -- pedido de Andres tras ver el "Random Effector" del
+// proyecto de referencia Cinema 4D Web. En 0 (por defecto) no cambia nada
+// del comportamiento de siempre.
+const clonerRandomPosInput = document.getElementById('clonerRandomPosInput');
+const clonerRandomPosVal = document.getElementById('clonerRandomPosVal');
+const clonerRandomRotInput = document.getElementById('clonerRandomRotInput');
+const clonerRandomRotVal = document.getElementById('clonerRandomRotVal');
+const clonerRandomScaleInput = document.getElementById('clonerRandomScaleInput');
+const clonerRandomScaleVal = document.getElementById('clonerRandomScaleVal');
+[
+  [clonerRandomPosInput, clonerRandomPosVal, 'randomPos'],
+  [clonerRandomRotInput, clonerRandomRotVal, 'randomRot'],
+  [clonerRandomScaleInput, clonerRandomScaleVal, 'randomScale']
+].forEach(([inp, out, key]) => {
+  if (!inp) return;
+  inp.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner[key] = parseFloat(inp.value) || 0;
+    if (out) out.textContent = cloner[key];
+    updateClonerLive(cloner);
+  });
+  inp.addEventListener('change', () => pushHistory());
+});
+
+// Escala Progresiva (sept. 2026): checkbox "Progresivo" que cambia el
+// significado del slider "Escala Aleatoria" de arriba -- de "variacion al
+// azar por copia" a "rango de una rampa pareja grande->chico" (o al reves,
+// con "Invertir"). Reconstruye el clonador entero (updateClonerLive) porque
+// el reparto de la rampa depende de CUANTAS copias hay en total, no solo del
+// valor del slider.
+const clonerScaleProgressiveInput = document.getElementById('clonerScaleProgressiveInput');
+const clonerScaleProgressiveInvertInput = document.getElementById('clonerScaleProgressiveInvertInput');
+const clonerScaleInvertLabel = document.getElementById('clonerScaleInvertLabel');
+const clonerScaleLabelText = document.getElementById('clonerScaleLabelText');
+if (clonerScaleProgressiveInput) {
+  clonerScaleProgressiveInput.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.scaleProgressive = clonerScaleProgressiveInput.checked;
+    if (clonerScaleInvertLabel) clonerScaleInvertLabel.style.display = cloner.scaleProgressive ? 'flex' : 'none';
+    if (clonerScaleLabelText) clonerScaleLabelText.textContent = cloner.scaleProgressive ? 'Rango de Escala (Progresivo)' : 'Escala Aleatoria';
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+if (clonerScaleProgressiveInvertInput) {
+  clonerScaleProgressiveInvertInput.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.scaleProgressiveInvert = clonerScaleProgressiveInvertInput.checked;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+const latheSegmentsInput = document.getElementById('latheSegmentsInput');
+const latheSegmentsVal = document.getElementById('latheSegmentsVal');
+if (latheSegmentsInput) {
+  latheSegmentsInput.addEventListener('input', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.kind !== 'lathe') return;
+    const segs = parseInt(latheSegmentsInput.value) || 32;
+    if (latheSegmentsVal) latheSegmentsVal.textContent = segs;
+    applyLathe(entry, segs);
+  });
+  latheSegmentsInput.addEventListener('change', () => pushHistory());
+}
+
+// "🔘 Tapas" -- ver applyLathe/buildLatheCapGeometry: si el perfil de la
+// curva no toca el eje de Revolucion (radio > 0) en la punta de abajo o de
+// arriba, esa punta queda como un circulo ABIERTO (un aro hueco por dentro,
+// no un solido) salvo que se cierre con un disco chato -- igual que las
+// tapas de Inicio/Fin de un Lathe NURBS en Cinema4D (activadas por defecto
+// ahi tambien). Reportado por Andres comparando con una captura de
+// Cinema4D del mismo proyecto.
+const latheCapsCheck = document.getElementById('latheCapsCheck');
+if (latheCapsCheck) latheCapsCheck.addEventListener('change', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind !== 'lathe') return;
+  entry.latheCaps = latheCapsCheck.checked;
+  applyLathe(entry, entry.latheSegments);
+  pushHistory();
+});
+
+const tubeRootRadiusInput = document.getElementById('tubeRootRadiusInput');
+const tubeRootRadiusVal = document.getElementById('tubeRootRadiusVal');
+const tubeTipRadiusInput = document.getElementById('tubeTipRadiusInput');
+const tubeTipRadiusVal = document.getElementById('tubeTipRadiusVal');
+const tubeRadialSegInput = document.getElementById('tubeRadialSegInput');
+const tubeRadialSegVal = document.getElementById('tubeRadialSegVal');
+
+function liveTubeUpdate() {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind !== 'tube') return;
+  const root = parseFloat(tubeRootRadiusInput.value) || 0.5;
+  const tip = parseFloat(tubeTipRadiusInput.value) || 0.5;
+  const segs = parseInt(tubeRadialSegInput.value) || TUBE_DEFAULT_RADIAL_SEGMENTS;
+  if (tubeRootRadiusVal) tubeRootRadiusVal.textContent = root;
+  if (tubeTipRadiusVal) tubeTipRadiusVal.textContent = tip;
+  if (tubeRadialSegVal) tubeRadialSegVal.textContent = segs;
+  applyTube(entry, root, tip, segs);
+}
+[tubeRootRadiusInput, tubeTipRadiusInput, tubeRadialSegInput].forEach(inp => {
+  if (!inp) return;
+  inp.addEventListener('input', liveTubeUpdate);
+  inp.addEventListener('change', () => pushHistory());
+});
+
+const extrudeDepthInput = document.getElementById('extrudeDepthInput');
+const extrudeDepthVal = document.getElementById('extrudeDepthVal');
+const extrudeBevelCheck = document.getElementById('extrudeBevelCheck');
+const extrudeBevelSizeInput = document.getElementById('extrudeBevelSizeInput');
+const extrudeBevelSizeVal = document.getElementById('extrudeBevelSizeVal');
+
+function liveExtrudeUpdate() {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind !== 'extrude') return;
+  const depth = parseFloat(extrudeDepthInput.value) || 1;
+  const bevel = !!extrudeBevelCheck.checked;
+  const bsize = parseFloat(extrudeBevelSizeInput.value) || 0;
+  if (extrudeDepthVal) extrudeDepthVal.textContent = depth;
+  if (extrudeBevelSizeVal) extrudeBevelSizeVal.textContent = bsize;
+  applyExtrude(entry, depth, bevel, bsize);
+}
+[extrudeDepthInput, extrudeBevelCheck, extrudeBevelSizeInput].forEach(inp => {
+  if (!inp) return;
+  inp.addEventListener('input', liveExtrudeUpdate);
+  inp.addEventListener('change', () => pushHistory());
+});
+
+// --- Texto 3D: contenido, tipografia, tamaño, profundidad, bisel (todo en vivo) ---
+const textContentInput = document.getElementById('textContentInput');
+const textFontSelect = document.getElementById('textFontSelect');
+const textSizeInput = document.getElementById('textSizeInput');
+const textSizeVal = document.getElementById('textSizeVal');
+const textDepthInput = document.getElementById('textDepthInput');
+const textDepthVal = document.getElementById('textDepthVal');
+const textBevelCheck = document.getElementById('textBevelCheck');
+const textBevelSizeInput = document.getElementById('textBevelSizeInput');
+const textBevelSizeVal = document.getElementById('textBevelSizeVal');
+
+function liveTextUpdate() {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind !== 'text') return;
+  entry.text = textContentInput.value || '';
+  entry.textSize = parseFloat(textSizeInput.value) || 1;
+  entry.textDepth = parseFloat(textDepthInput.value) || 0.1;
+  entry.textBevel = !!textBevelCheck.checked;
+  entry.textBevelSize = parseFloat(textBevelSizeInput.value) || 0;
+  if (textSizeVal) textSizeVal.textContent = entry.textSize;
+  if (textDepthVal) textDepthVal.textContent = entry.textDepth;
+  if (textBevelSizeVal) textBevelSizeVal.textContent = entry.textBevelSize;
+  rebuildTextGeometry(entry);
+  updateHandles(entry.id);
+}
+[textContentInput, textSizeInput, textDepthInput, textBevelCheck, textBevelSizeInput].forEach(inp => {
+  if (!inp) return;
+  inp.addEventListener('input', liveTextUpdate);
+  inp.addEventListener('change', () => pushHistory());
+});
+if (textFontSelect) {
+  textFontSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.kind !== 'text') return;
+    const key = textFontSelect.value;
+    const entryId = entry.id;
+    entry.fontKey = key;
+    loadFont(key).then(() => {
+      // Puede que el usuario ya haya cambiado de seleccion o de fuente para
+      // cuando la tipografia termina de cargar -- se vuelve a buscar la
+      // MISMA figura por su id (no por "selectedId", que puede haber
+      // cambiado) y se confirma que siga pidiendo esta fuente, para no
+      // pisar otra figura ni una eleccion mas nueva del usuario.
+      const stillEntry = sceneObjects.get(entryId);
+      if (stillEntry && stillEntry.kind === 'text' && stillEntry.fontKey === key) {
+        rebuildTextGeometry(stillEntry);
+        updateHandles(stillEntry.id);
+      }
+    });
+    pushHistory();
+  });
+}
+
+// "Adaptar a Curva": elegir el objetivo (u ninguno, para volver a texto
+// recto) muestra/oculta los controles de abajo y rearma las letras.
+const textSplineTargetSelect = document.getElementById('textSplineTargetSelect');
+if (textSplineTargetSelect) {
+  textSplineTargetSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.kind !== 'text') return;
+    const val = textSplineTargetSelect.value;
+    entry.textSplineTargetId = val ? parseInt(val, 10) : null;
+    rebuildTextGeometry(entry);
+    updateHandles(entry.id);
+    selectObject(entry.id); // refresca el panel (muestra/oculta textSplineParamsRow)
+    pushHistory();
+  });
+}
+
+function liveTextSplineUpdate() {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind !== 'text' || entry.textSplineTargetId == null) return;
+  const letterCountEl = document.getElementById('textLetterCountInput');
+  const letterCountVal = document.getElementById('textLetterCountVal');
+  const startPercentEl = document.getElementById('textStartPercentInput');
+  const startPercentVal = document.getElementById('textStartPercentVal');
+  const coveragePercentEl = document.getElementById('textCoveragePercentInput');
+  const coveragePercentVal = document.getElementById('textCoveragePercentVal');
+  const alignEl = document.getElementById('textAlignToTangentCheck');
+  const flipEl = document.getElementById('textFlipUpCheck');
+  const reverseEl = document.getElementById('textReverseDirectionCheck');
+  const tiltEl = document.getElementById('textTiltDegInput');
+  const tiltVal = document.getElementById('textTiltDegVal');
+  if (letterCountEl) entry.textLetterCount = parseInt(letterCountEl.value, 10) || 1;
+  if (startPercentEl) entry.textStartPercent = parseFloat(startPercentEl.value) || 0;
+  if (coveragePercentEl) entry.textCoveragePercent = parseFloat(coveragePercentEl.value) || 1;
+  if (alignEl) entry.textAlignToTangent = !!alignEl.checked;
+  if (flipEl) entry.textFlipUp = !!flipEl.checked;
+  if (reverseEl) entry.textReverseDirection = !!reverseEl.checked;
+  if (tiltEl) entry.textTiltDeg = parseFloat(tiltEl.value) || 0;
+  if (letterCountVal) letterCountVal.textContent = entry.textLetterCount;
+  if (startPercentVal) startPercentVal.textContent = entry.textStartPercent;
+  if (coveragePercentVal) coveragePercentVal.textContent = entry.textCoveragePercent;
+  if (tiltVal) tiltVal.textContent = entry.textTiltDeg;
+  rebuildTextGeometry(entry);
+  updateHandles(entry.id);
+}
+[
+  'textLetterCountInput', 'textStartPercentInput', 'textCoveragePercentInput',
+  'textAlignToTangentCheck', 'textFlipUpCheck', 'textReverseDirectionCheck', 'textTiltDegInput'
+].forEach(elId => {
+  const inp = document.getElementById(elId);
+  if (!inp) return;
+  inp.addEventListener('input', liveTextSplineUpdate);
+  inp.addEventListener('change', () => pushHistory());
+});
+
+if (clonerRadiusInput) {
+  clonerRadiusInput.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.radius = parseFloat(clonerRadiusInput.value) || 120;
+    if (clonerRadiusVal) clonerRadiusVal.textContent = cloner.radius;
+    updateClonerLive(cloner);
+  });
+  clonerRadiusInput.addEventListener('change', () => pushHistory());
+}
+
+if (clonerRotCheck) {
+  clonerRotCheck.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.rotCopies = clonerRotCheck.checked;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+if (clonerRotAxisSelect) {
+  clonerRotAxisSelect.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.clonerRotAxis = clonerRotAxisSelect.value;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+if (clonerGridRotInput) {
+  clonerGridRotInput.addEventListener('input', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.gridRotDeg = parseFloat(clonerGridRotInput.value) || 0;
+    if (clonerGridRotVal) clonerGridRotVal.textContent = cloner.gridRotDeg;
+    updateClonerLive(cloner);
+  });
+  clonerGridRotInput.addEventListener('change', () => pushHistory());
+}
+
+if (clonerGridRotAxisSelect) {
+  clonerGridRotAxisSelect.addEventListener('change', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    cloner.gridRotAxis = clonerGridRotAxisSelect.value;
+    updateClonerLive(cloner);
+    pushHistory();
+  });
+}
+
+if (clonerBakeBtn) {
+  clonerBakeBtn.addEventListener('click', () => {
+    const cloner = getActiveCloner();
+    if (!cloner) return;
+    convertGeneratorToPieces(cloner);
+  });
+}
+
+['symRemoveBtn', 'clonerRemoveBtn'].forEach(btnId => {
+  const btn = document.getElementById(btnId);
+  if (btn) btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    const gen = isGenerator(entry) ? entry : sceneObjects.get(entry.parentId);
+    if (isGenerator(gen)) dissolveGenerator(gen);
+  });
+});
+
+const cloneSymBtn = document.getElementById('cloneSymBtn');
+if (cloneSymBtn) {
+  cloneSymBtn.addEventListener('click', () => {
+    if (selectedId != null) cloneObjectSymmetry(selectedId);
+  });
+}
+
+const deleteObjBtn = document.getElementById('deleteObjBtn');
+if (deleteObjBtn) {
+  deleteObjBtn.addEventListener('click', () => {
+    deleteSelection();
+  });
+}
+
+shadowToggle.addEventListener('change', () => {
+  renderer.shadowMap.enabled = shadowToggle.checked;
+});
+
+// --- Entorno / HDRI ---
+// Nota: el HDRI cargado vive solo en memoria durante esta sesión -- no se
+// guarda como parte del diseño en "Guardar diseño" (el archivo .hdr puede
+// pesar varios MB, demasiado para el localStorage que usa esta app). Al
+// abrir un diseño guardado, hay que volver a cargar el HDRI si se quiere.
+const hdriFileInput = document.getElementById('hdriFileInput');
+const hdriControlsRow = document.getElementById('hdriControlsRow');
+const hdriIntensityInput = document.getElementById('hdriIntensityInput');
+const hdriIntensityVal = document.getElementById('hdriIntensityVal');
+const hdriBackgroundCheck = document.getElementById('hdriBackgroundCheck');
+const hdriClearBtn = document.getElementById('hdriClearBtn');
+const hdriLoadingMsg = document.getElementById('hdriLoadingMsg');
+const hdriLoader = new HDRLoader();
+
+const studioEnvSelect = document.getElementById('studioEnvSelect');
+const studioEnvIntensityInput = document.getElementById('studioEnvIntensityInput');
+const studioEnvIntensityVal = document.getElementById('studioEnvIntensityVal');
+const studioEnvRotInput = document.getElementById('studioEnvRotInput');
+const studioEnvRotVal = document.getElementById('studioEnvRotVal');
+
+if (studioEnvSelect) {
+  STUDIO_ENVS.forEach(([key, label]) => {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = label;
+    studioEnvSelect.appendChild(opt);
+  });
+  studioEnvSelect.value = 'studio';
+}
+
+function applyStudioEnv(presetKey = 'studio') {
+  if (currentEnvRenderTarget) return; // Custom .hdr overrides studio until cleared
+  if (currentStudioRenderTarget) {
+    currentStudioRenderTarget.dispose();
+    currentStudioRenderTarget = null;
+  }
+  if (!presetKey || presetKey === 'none') {
+    scene.environment = null;
+    return;
+  }
+  const rt = createStudioEnvTexture(pmremGenerator, presetKey);
+  if (rt) {
+    currentStudioRenderTarget = rt;
+    scene.environment = rt.texture;
+    const inten = studioEnvIntensityInput ? parseFloat(studioEnvIntensityInput.value) : 1.15;
+    if ('environmentIntensity' in scene) scene.environmentIntensity = Number.isFinite(inten) ? inten : 1.15;
+    const deg = studioEnvRotInput ? parseFloat(studioEnvRotInput.value) || 0 : 0;
+    if ('environmentRotation' in scene) scene.environmentRotation.y = THREE.MathUtils.degToRad(deg);
+  }
+}
+
+if (studioEnvSelect) {
+  studioEnvSelect.addEventListener('change', () => {
+    if (currentEnvRenderTarget) clearHDRI();
+    applyStudioEnv(studioEnvSelect.value);
+  });
+}
+if (studioEnvIntensityInput) {
+  studioEnvIntensityInput.addEventListener('input', () => {
+    const val = parseFloat(studioEnvIntensityInput.value);
+    if (studioEnvIntensityVal) studioEnvIntensityVal.textContent = Number.isFinite(val) ? val.toFixed(2).replace(/\.00$/, '') : '1.15';
+    if (!currentEnvRenderTarget && 'environmentIntensity' in scene) scene.environmentIntensity = Number.isFinite(val) ? val : 1.15;
+  });
+}
+if (studioEnvRotInput) {
+  studioEnvRotInput.addEventListener('input', () => {
+    const deg = parseFloat(studioEnvRotInput.value) || 0;
+    if (studioEnvRotVal) studioEnvRotVal.textContent = deg;
+    if ('environmentRotation' in scene) scene.environmentRotation.y = THREE.MathUtils.degToRad(deg);
+  });
+}
+
+// Activate default studio PBR reflections on startup so metals, chrome, gold and glass never render black
+applyStudioEnv('studio');
+
+function clearHDRI() {
+  scene.background = null; // vuelve al color de fondo de siempre
+  if (currentEnvRenderTarget) {
+    currentEnvRenderTarget.dispose();
+    currentEnvRenderTarget = null;
+  }
+  hdriControlsRow.style.display = 'none';
+  applyStudioEnv(studioEnvSelect ? studioEnvSelect.value : 'studio');
+}
+
+async function loadHDRIFile(file) {
+  hdriLoadingMsg.style.display = 'block';
+  const url = URL.createObjectURL(file);
+  try {
+    const texture = await hdriLoader.loadAsync(url);
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    const renderTarget = pmremGenerator.fromEquirectangular(texture);
+    texture.dispose();
+    if (currentEnvRenderTarget) currentEnvRenderTarget.dispose();
+    currentEnvRenderTarget = renderTarget;
+    scene.environment = renderTarget.texture;
+    if ('environmentIntensity' in scene) scene.environmentIntensity = parseFloat(hdriIntensityInput.value);
+    if (hdriBackgroundCheck.checked) scene.background = renderTarget.texture;
+    hdriControlsRow.style.display = 'block';
+  } catch (err) {
+    console.error('No se pudo cargar el HDRI:', err);
+    showToast('No se pudo cargar ese archivo como HDRI. ¿Es un archivo .hdr válido?', 'error');
+  } finally {
+    URL.revokeObjectURL(url);
+    hdriLoadingMsg.style.display = 'none';
+  }
+}
+
+hdriFileInput.addEventListener('change', () => {
+  const file = hdriFileInput.files && hdriFileInput.files[0];
+  if (file) loadHDRIFile(file);
+  hdriFileInput.value = ''; // permite volver a elegir el MISMO archivo despues de "Quitar HDRI"
+});
+
+hdriIntensityInput.addEventListener('input', () => {
+  hdriIntensityVal.textContent = hdriIntensityInput.value;
+  if ('environmentIntensity' in scene) scene.environmentIntensity = parseFloat(hdriIntensityInput.value);
+});
+
+hdriBackgroundCheck.addEventListener('change', () => {
+  if (!currentEnvRenderTarget) return;
+  scene.background = hdriBackgroundCheck.checked ? currentEnvRenderTarget.texture : null;
+});
+
+hdriClearBtn.addEventListener('click', clearHDRI);
+
+function updateCanvasDimensions() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  if (w <= 0 || h <= 0) return;
+  renderer.setSize(w, h);
+  perspCam.aspect = w / h;
+  perspCam.updateProjectionMatrix();
+  if (typeof syncQuadrantCameras === 'function' && fourViewMode) {
+    syncQuadrantCameras();
+  }
+}
+
+// Observador automático de tamaño para expandir/contraer el canvas 3D fluidamente
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => updateCanvasDimensions());
+  ro.observe(wrap);
+}
+window.addEventListener('resize', updateCanvasDimensions);
+
+const headerToggleDockBtn = document.getElementById('headerToggleDockBtn');
+function syncPanelToggleUI(collapsed) {
+  toggleSidePanelBtn.textContent = collapsed ? '◀' : '▶';
+  if (headerToggleDockBtn) headerToggleDockBtn.classList.toggle('active', !collapsed);
+}
+
+toggleSidePanelBtn.addEventListener('click', () => {
+  const collapsed = rightPanel.classList.toggle('collapsed');
+  document.body.classList.toggle('side-collapsed', collapsed);
+  syncPanelToggleUI(collapsed);
+  updateCanvasDimensions();
+  setTimeout(updateCanvasDimensions, 220);
+});
+if (headerToggleDockBtn) {
+  headerToggleDockBtn.addEventListener('click', () => toggleSidePanelBtn.click());
+}
+
+// --- Version comoda para celular ---
+const panelBackdrop = document.getElementById('panelBackdrop');
+if (panelBackdrop) {
+  panelBackdrop.addEventListener('click', () => toggleSidePanelBtn.click());
+}
+if (window.innerWidth <= 720 && !rightPanel.classList.contains('collapsed')) {
+  toggleSidePanelBtn.click();
+}
+
+const menuUndoBtn = document.getElementById('menuUndoBtn');
+const menuRedoBtn = document.getElementById('menuRedoBtn');
+if (menuUndoBtn) menuUndoBtn.addEventListener('click', () => undoBtn.click());
+if (menuRedoBtn) menuRedoBtn.addEventListener('click', () => redoBtn.click());
+
+// --- Lógica de Pestañas Móviles + Splitter Escritorio ---
+const tabBtns = document.querySelectorAll('.tab-btn');
+const outlinerPaneEl = document.getElementById('tabObjects');
+const propertiesDockEl = document.getElementById('propertiesDock');
+
+function activateRightMobileTab(targetId) {
+  tabBtns.forEach(b => b.classList.toggle('active', b.dataset.tab === targetId));
+  if (targetId === 'tabObjects') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.add('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.remove('mobile-active');
+  } else if (targetId === 'tabAttributes') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
+    if (activePropCategory === 'environment') setPropCategory('all');
+  } else if (targetId === 'tabEnvironment') {
+    if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
+    if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
+    setPropCategory('environment');
+  }
+}
+
+tabBtns.forEach(btn => {
+  btn.addEventListener('click', () => activateRightMobileTab(btn.dataset.tab));
+});
+
+// Resizable splitter between Outliner and Properties
+const panelSplitter = document.getElementById('panelSplitter');
+if (panelSplitter && outlinerPaneEl && rightPanel) {
+  panelSplitter.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    panelSplitter.setPointerCapture(e.pointerId);
+    panelSplitter.classList.add('dragging');
+    const panelRect = rightPanel.getBoundingClientRect();
+    const onMove = (ev) => {
+      const relY = ev.clientY - panelRect.top;
+      const clamped = Math.max(150, Math.min(panelRect.height - 160, relY));
+      outlinerPaneEl.style.height = clamped + 'px';
+    };
+    const onUp = () => {
+      panelSplitter.classList.remove('dragging');
+      panelSplitter.removeEventListener('pointermove', onMove);
+      panelSplitter.removeEventListener('pointerup', onUp);
+      panelSplitter.removeEventListener('pointercancel', onUp);
+    };
+    panelSplitter.addEventListener('pointermove', onMove);
+    panelSplitter.addEventListener('pointerup', onUp);
+    panelSplitter.addEventListener('pointercancel', onUp);
+  });
+  panelSplitter.addEventListener('dblclick', () => {
+    outlinerPaneEl.style.height = '';
+  });
+}
+
+// --- Blender Outliner Helpers ---
+const outlinerCountEl = document.getElementById('outlinerCount');
+const outlinerSearchInput = document.getElementById('outlinerSearchInput');
+const outlinerSearchClear = document.getElementById('outlinerSearchClear');
+const outlinerMultiBtn = document.getElementById('outlinerMultiBtn');
+const outlinerNewGroupBtn = document.getElementById('outlinerNewGroupBtn');
+const outlinerCollapseAllBtn = document.getElementById('outlinerCollapseAllBtn');
+const outlinerRootDrop = document.getElementById('outlinerRootDrop');
+const outlinerContextMenu = document.getElementById('outlinerContextMenu');
+
+let outlinerSearchQuery = '';
+let lastOutlinerClickId = null;
+let inlineRenameId = null;
+
+const OUTLINER_CLEAN_NAMES = {
+  cube: 'Cubo', sphere: 'Esfera', cylinder: 'Cilindro', cone: 'Cono',
+  plane: 'Plano', torus: 'Toroide', capsule: 'Cápsula', pipe: 'Tubo Hueco',
+  pyramid: 'Pirámide', disc: 'Disco', platonic: 'Platónico',
+  null: 'Grupo', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
+  tube: 'Tubo', extrude: 'Extrusión', text: 'Texto 3D',
+  boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft',
+  'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', decal: 'Calcomanía'
+};
+
+function getOutlinerDisplayName(entry) {
+  if (isGenerator(entry) && (!entry.name || /^(🔁|🪞)/.test(entry.name))) {
+    return entry.clonerMode != null
+      ? `Clonador ×${(entry.clonerChildIds ? entry.clonerChildIds.length : 0) + 1}`
+      : `Simetría ${(entry.symAxis || 'x').toUpperCase()}`;
+  }
+  if (entry.name) return entry.name;
+  return OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
+}
+
+function getOutlinerTypeMeta(entry) {
+  switch (entry.kind) {
+    case 'null':        return { icon: 'i-type-null', cls: 'icon-null' };
+    case 'sphere':      return { icon: 'i-type-sphere', cls: 'icon-mesh' };
+    case 'cylinder':
+    case 'capsule':
+    case 'pipe':        return { icon: 'i-type-cylinder', cls: 'icon-mesh' };
+    case 'cone':
+    case 'pyramid':     return { icon: 'i-type-cone', cls: 'icon-mesh' };
+    case 'plane':
+    case 'disc':        return { icon: 'i-type-plane', cls: 'icon-mesh' };
+    case 'torus':       return { icon: 'i-type-torus', cls: 'icon-mesh' };
+    case 'spline':      return { icon: 'i-type-spline', cls: 'icon-spline' };
+    case 'text':        return { icon: 'i-type-text', cls: 'icon-text' };
+    case 'hair':        return { icon: 'i-hair', cls: 'icon-hair' };
+    case 'light-point':
+    case 'light-spot':  return { icon: 'i-type-light', cls: 'icon-light' };
+    case 'decal':       return { icon: 'i-type-decal', cls: 'icon-decal' };
+    default:            return { icon: 'i-type-mesh', cls: 'icon-mesh' };
+  }
+}
+
+function isAncestorHidden(entry) {
+  let cur = entry;
+  let guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (!p.visible) return true;
+    cur = p;
+  }
+  return false;
+}
+
+function expandAncestorsOf(id) {
+  let cur = sceneObjects.get(id);
+  let changed = false;
+  let guard = 0;
+  while (cur && cur.parentId != null && guard++ < 50) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.collapsed) { p.collapsed = false; changed = true; }
+    cur = p;
+  }
+  return changed;
+}
+
+function makeSvgIcon(symbolId) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#' + symbolId);
+  svg.appendChild(use);
+  return svg;
+}
+
+function startInlineRename(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  inlineRenameId = id;
+  renderLayerList();
+}
+
+function toggleObjectLock(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  entry.locked = !entry.locked;
+  if (selectedId === id) {
+    if (entry.locked) {
+      transform.detach();
+      handleGroup.visible = false;
+    } else {
+      syncTransformGizmo(entry);
+      updateHandles(id);
+    }
+    updateLockBtn(id);
+    updateTransformInputs();
+  }
+  renderLayerList();
+  pushHistory();
+}
+
+function closeOutlinerContextMenu() {
+  if (outlinerContextMenu) outlinerContextMenu.classList.remove('open');
+}
+
+function openOutlinerContextMenu(x, y, id) {
+  if (!outlinerContextMenu) return;
+  const entry = sceneObjects.get(id);
+  if (!entry) return;
+  if (selectedId !== id) selectObject(id);
+
+  outlinerContextMenu.innerHTML = '';
+  const addItem = (label, kbd, onClick, isDanger = false) => {
+    const btn = document.createElement('button');
+    btn.className = 'ctx-item' + (isDanger ? ' danger' : '');
+    const spanL = document.createElement('span');
+    spanL.textContent = label;
+    btn.appendChild(spanL);
+    if (kbd) {
+      const spanK = document.createElement('span');
+      spanK.className = 'ctx-kbd';
+      spanK.textContent = kbd;
+      btn.appendChild(spanK);
+    }
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeOutlinerContextMenu();
+      onClick();
+    });
+    outlinerContextMenu.appendChild(btn);
+  };
+  const addSep = () => {
+    const d = document.createElement('div');
+    d.className = 'ctx-sep';
+    outlinerContextMenu.appendChild(d);
+  };
+
+  addItem('Renombrar', 'F2', () => startInlineRename(id));
+  addItem('Duplicar', 'Shift+D', duplicateSelection);
+  addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
+  addSep();
+  addItem('Agrupar', 'Ctrl+G', groupSelection);
+  if (isGenerator(entry)) {
+    addItem('Convertir en piezas', '', () => convertGeneratorToPieces(entry));
+    addItem(entry.clonerMode != null ? 'Quitar Clonador (deja la original)' : 'Quitar Simetría (deja la original)', '', () => dissolveGenerator(entry));
+  } else if (entry.kind === 'null') {
+    addItem('Desagrupar', 'Ctrl+Shift+G', ungroupSelection);
+  } else if (entry.parentId != null && !isGenerator(sceneObjects.get(entry.parentId))) {
+    addItem('Sacar del grupo', 'Ctrl+Shift+G', ungroupSelection);
+  }
+  addItem('Subir en lista', '', () => moveObject(id, -1));
+  addItem('Bajar en lista', '', () => moveObject(id, 1));
+  addSep();
+  addItem('Aplicar Simetría', '', () => { selectObject(id); cloneObjectSymmetry(id); });
+  addItem('Aplicar Clonador', '', () => { selectObject(id); if (arrayCloneBtn) arrayCloneBtn.click(); });
+  addItem(entry.locked ? 'Desbloquear' : 'Bloquear edición', '', () => toggleObjectLock(id));
+  addSep();
+  addItem('Eliminar', 'Supr', deleteSelection, true);
+
+  outlinerContextMenu.classList.add('open');
+  const rect = outlinerContextMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  outlinerContextMenu.style.left = Math.max(8, left) + 'px';
+  outlinerContextMenu.style.top = Math.max(8, top) + 'px';
+}
+
+window.addEventListener('click', closeOutlinerContextMenu);
+
+if (outlinerSearchInput) {
+  outlinerSearchInput.addEventListener('input', () => {
+    outlinerSearchQuery = outlinerSearchInput.value.trim().toLowerCase();
+    if (outlinerSearchClear) outlinerSearchClear.classList.toggle('visible', outlinerSearchQuery.length > 0);
+    renderLayerList();
+  });
+}
+if (outlinerSearchClear) {
+  outlinerSearchClear.addEventListener('click', () => {
+    outlinerSearchInput.value = '';
+    outlinerSearchQuery = '';
+    outlinerSearchClear.classList.remove('visible');
+    renderLayerList();
+  });
+}
+if (outlinerMultiBtn) {
+  outlinerMultiBtn.addEventListener('click', () => {
+    const active = document.body.classList.toggle('outliner-multi-mode');
+    outlinerMultiBtn.classList.toggle('active', active);
+    if (!active && multiSelectedIds.size === 0) updateMultiSelectToolbar();
+  });
+}
+if (outlinerNewGroupBtn) {
+  outlinerNewGroupBtn.addEventListener('click', () => {
+    if (selectedId != null) {
+      groupSelection();
+    } else {
+      addPrimitive('null');
+    }
+  });
+}
+if (outlinerCollapseAllBtn) {
+  outlinerCollapseAllBtn.addEventListener('click', () => {
+    const { childrenOf } = buildTree();
+    const groups = Array.from(sceneObjects.values()).filter(e => e.kind === 'null' || (childrenOf.get(e.id)?.length > 0));
+    if (!groups.length) return;
+    const anyOpen = groups.some(g => !g.collapsed);
+    groups.forEach(g => { g.collapsed = anyOpen; });
+    outlinerCollapseAllBtn.textContent = anyOpen ? '▸' : '▾';
+    renderLayerList();
+  });
+}
+
+function renderLayerList() {
+  layerList.innerHTML = '';
+  Array.from(multiSelectedIds).forEach(id => { if (!sceneObjects.has(id)) multiSelectedIds.delete(id); });
+  const items = Array.from(sceneObjects.values()).filter(e => generatorOfCopy(e.id) == null);
+  if (outlinerCountEl) outlinerCountEl.textContent = String(items.length);
+  layerEmpty.style.display = items.length ? 'none' : 'block';
+  const { rootIds, childrenOf } = buildTree();
+
+  // Compute flat visible order for Shift+Click range selection
+  const visibleOrder = [];
+  function collectOrder(id) {
+    const entry = sceneObjects.get(id);
+    if (!entry) return;
+    visibleOrder.push(id);
+    const kids = childrenOf.get(id) || [];
+    if ((entry.kind === 'null' || kids.length > 0) && !entry.collapsed) {
+      kids.forEach(collectOrder);
+    }
+  }
+  rootIds.forEach(collectOrder);
+
+  // Filter visibility if search query is active
+  const matchesSearch = new Set();
+  if (outlinerSearchQuery) {
+    const hasMatchInSubtree = (id) => {
+      const entry = sceneObjects.get(id);
+      if (!entry) return false;
+      const text = (getOutlinerDisplayName(entry) + ' ' + entry.kind).toLowerCase();
+      let hit = text.includes(outlinerSearchQuery);
+      const kids = childrenOf.get(id) || [];
+      kids.forEach(kid => { if (hasMatchInSubtree(kid)) hit = true; });
+      if (hit) matchesSearch.add(id);
+      return hit;
+    };
+    rootIds.forEach(hasMatchInSubtree);
+  }
+
+  function renderRow(id, ancestorMore, isLastChild) {
+    if (outlinerSearchQuery && !matchesSearch.has(id)) return;
+    const entry = sceneObjects.get(id);
+    if (!entry) return;
+    const kids = (childrenOf.get(entry.id) || []).filter(k => !outlinerSearchQuery || matchesSearch.has(k));
+    const isContainer = entry.kind === 'null' || kids.length > 0;
+    const isHidden = !entry.visible || isAncestorHidden(entry);
+
+    const row = document.createElement('div');
+    row.className = 'layer-row'
+      + (entry.id === selectedId ? ' active' : '')
+      + (multiSelectedIds.has(entry.id) ? ' multi-selected' : '')
+      + (entry.kind === 'null' ? ' is-group' : '')
+      + (isHidden ? ' is-hidden-inherited' : '');
+    row.dataset.rowId = String(entry.id);
+
+    // Tree guide lines
+    if (ancestorMore.length > 0) {
+      const guides = document.createElement('div');
+      guides.className = 'tree-guides';
+      for (let i = 0; i < ancestorMore.length; i++) {
+        const seg = document.createElement('span');
+        const isCurrentElbow = (i === ancestorMore.length - 1);
+        if (isCurrentElbow) {
+          seg.className = 'tree-guide-seg is-elbow' + (isLastChild ? ' is-last' : '');
+          const h = document.createElement('span');
+          h.className = 'tree-elbow-h';
+          seg.appendChild(h);
+        } else {
+          seg.className = 'tree-guide-seg' + (ancestorMore[i] ? ' has-line' : '');
+        }
+        guides.appendChild(seg);
+      }
+      row.appendChild(guides);
+    }
+
+    // Multi-select checkbox (visible when multi-select mode toggled on, or if items are checked)
+    const checkBox = document.createElement('input');
+    checkBox.type = 'checkbox';
+    checkBox.className = 'layer-check';
+    checkBox.checked = multiSelectedIds.has(entry.id) || selectedId === entry.id;
+    checkBox.title = 'Seleccionar varias';
+    checkBox.addEventListener('click', (e) => e.stopPropagation());
+    checkBox.addEventListener('change', () => toggleInSelection(entry.id));
+    row.appendChild(checkBox);
+
+    // Collapse/expand caret
+    if (isContainer) {
+      const collapseBtn = document.createElement('button');
+      collapseBtn.className = 'collapse-btn';
+      collapseBtn.appendChild(makeSvgIcon((entry.collapsed && !outlinerSearchQuery) ? 'i-chevron-right' : 'i-chevron-down'));
+      collapseBtn.title = entry.collapsed ? 'Expandir' : 'Contraer';
+      collapseBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCollapse(entry.id); });
+      row.appendChild(collapseBtn);
+    } else {
+      const sp = document.createElement('span');
+      sp.className = 'collapse-spacer';
+      row.appendChild(sp);
+    }
+
+    // Type icon
+    const meta = getOutlinerTypeMeta(entry);
+    const typeIcon = document.createElement('span');
+    typeIcon.className = 'outliner-type-icon ' + meta.cls;
+    typeIcon.appendChild(makeSvgIcon(meta.icon));
+    row.appendChild(typeIcon);
+
+    // Dentro de un Booleano: que hace cada pieza.
+    if (isBoolOperand(entry)) {
+      const bool = sceneObjects.get(entry.parentId);
+      const first = boolOperands(bool)[0] === entry;
+      const tag = document.createElement('span');
+      tag.textContent = first ? '●' : { union: '+', subtract: '−', intersect: '∩' }[bool.boolOp];
+      tag.title = first ? 'Pieza base' : BOOL_LABELS[bool.boolOp] + ' sobre la pieza base';
+      tag.style.cssText = `color:${first ? '#4da3ff' : '#ff6b6b'}; font-weight:700; padding:0 3px;`;
+      row.appendChild(tag);
+    }
+
+    // Label or Inline Rename Input
+    if (inlineRenameId === entry.id) {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'inline-rename-input';
+      inp.value = getOutlinerDisplayName(entry);
+      let committed = false;
+      const commit = (save) => {
+        if (committed) return;
+        committed = true;
+        inlineRenameId = null;
+        if (save) {
+          const val = inp.value.trim();
+          const defaultLabel = OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
+          entry.name = (val && val !== defaultLabel) ? val : (val === '' ? null : entry.name);
+          if (val && val !== defaultLabel) entry.name = val;
+          pushHistory();
+        }
+        renderLayerList();
+      };
+      inp.addEventListener('click', (e) => e.stopPropagation());
+      inp.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') commit(true);
+        else if (e.key === 'Escape') commit(false);
+      });
+      inp.addEventListener('blur', () => commit(true));
+      row.appendChild(inp);
+      requestAnimationFrame(() => { inp.focus(); inp.select(); });
+    } else {
+      const label = document.createElement('span');
+      label.className = 'layer-label';
+      label.textContent = getOutlinerDisplayName(entry);
+      label.title = getOutlinerDisplayName(entry) + ' (Doble clic para renombrar)';
+      label.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        startInlineRename(entry.id);
+      });
+      row.appendChild(label);
+    }
+
+    // Modifier badges
+    if (entry.clonerMode != null) {
+      const clonerBadge = document.createElement('span');
+      clonerBadge.className = 'layer-badge badge-cloner';
+      clonerBadge.textContent = 'Clon';
+      clonerBadge.title = 'Modificador Clonador';
+      row.appendChild(clonerBadge);
+    }
+    if (entry.symmetrySourceId != null) {
+      const symBadge = document.createElement('span');
+      symBadge.className = 'layer-badge badge-sym';
+      symBadge.textContent = 'Sim';
+      symBadge.title = 'Modificador Simetría';
+      row.appendChild(symBadge);
+    }
+
+    // Right-aligned Blender Outliner columns: Eye, Lock, Drag Grip, More
+    const cols = document.createElement('div');
+    cols.className = 'outliner-cols';
+
+    const eyeBtn = document.createElement('button');
+    eyeBtn.className = 'layer-btn' + (entry.visible ? '' : ' is-off');
+    eyeBtn.appendChild(makeSvgIcon(entry.visible ? 'i-eye-open' : 'i-eye-closed'));
+    eyeBtn.title = entry.visible ? 'Ocultar en visor' : 'Mostrar en visor';
+    eyeBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleVisible(entry.id); });
+    cols.appendChild(eyeBtn);
+
+    const lockBtn = document.createElement('button');
+    lockBtn.className = 'layer-btn lock-col' + (entry.locked ? ' is-locked' : '');
+    lockBtn.appendChild(makeSvgIcon(entry.locked ? 'i-lock-closed' : 'i-lock-open'));
+    lockBtn.title = entry.locked ? 'Desbloquear edición' : 'Bloquear edición';
+    lockBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleObjectLock(entry.id); });
+    cols.appendChild(lockBtn);
+
+    const dragHandle = document.createElement('button');
+    dragHandle.className = 'layer-btn drag-handle';
+    dragHandle.appendChild(makeSvgIcon('i-grip'));
+    dragHandle.title = 'Arrastrar para reordenar o anidar';
+    dragHandle.addEventListener('click', (e) => e.stopPropagation());
+    dragHandle.addEventListener('pointerdown', (e) => startRowDrag(e, entry.id, dragHandle));
+    cols.appendChild(dragHandle);
+
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'layer-btn';
+    moreBtn.appendChild(makeSvgIcon('i-more'));
+    moreBtn.title = 'Opciones';
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const r = moreBtn.getBoundingClientRect();
+      openOutlinerContextMenu(r.right - 180, r.bottom + 4, entry.id);
+    });
+    cols.appendChild(moreBtn);
+
+    row.appendChild(cols);
+
+    // Row click: select, Ctrl/Cmd toggle multi-select, Shift range select
+    row.addEventListener('click', (e) => {
+      if (e.ctrlKey || e.metaKey || document.body.classList.contains('outliner-multi-mode')) {
+        lastOutlinerClickId = entry.id;
+        toggleInSelection(entry.id);
+        return;
+      }
+      if (e.shiftKey && lastOutlinerClickId != null) {
+        const a = visibleOrder.indexOf(lastOutlinerClickId);
+        const b = visibleOrder.indexOf(entry.id);
+        if (a !== -1 && b !== -1) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          selectMany(visibleOrder.slice(lo, hi + 1).filter(v => v !== entry.id).concat(entry.id));
+          return;
+        }
+      }
+      lastOutlinerClickId = entry.id;
+      multiSelectedIds.clear(); // clic normal: queda solo esta
+      selectObject(entry.id);
+    });
+
+    // Right click context menu
+    row.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openOutlinerContextMenu(e.clientX, e.clientY, entry.id);
+    });
+
+    // Drag directly from row body (mouse/stylus after >5px movement)
+    row.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (e.target.closest('button, input')) return;
+      const startX = e.clientX, startY = e.clientY;
+      let started = false;
+      const moveCheck = (ev) => {
+        if (started) return;
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > (ev.pointerType === 'mouse' ? 6 : 14)) {
+          started = true;
+          cleanupCheck();
+          startRowDrag(ev, entry.id, row);
+        }
+      };
+      const cleanupCheck = () => {
+        window.removeEventListener('pointermove', moveCheck);
+        window.removeEventListener('pointerup', cleanupCheck);
+        window.removeEventListener('pointercancel', cleanupCheck);
+      };
+      window.addEventListener('pointermove', moveCheck);
+      window.addEventListener('pointerup', cleanupCheck);
+      window.addEventListener('pointercancel', cleanupCheck);
+    });
+
+    layerList.appendChild(row);
+
+    if (isContainer && (!entry.collapsed || outlinerSearchQuery)) {
+      kids.forEach((kidId, idx) => {
+        renderRow(kidId, [...ancestorMore, idx < kids.length - 1], idx === kids.length - 1);
+      });
+    }
+  }
+
+  const visibleRoots = rootIds.filter(rid => !outlinerSearchQuery || matchesSearch.has(rid));
+  visibleRoots.forEach((rid, idx) => renderRow(rid, [], idx === visibleRoots.length - 1));
+  updateMultiSelectToolbar();
+
+  if (selectedId != null && inlineRenameId == null) {
+    const activeRow = layerList.querySelector('[data-row-id="' + selectedId + '"]');
+    if (activeRow && activeRow.scrollIntoView) {
+      activeRow.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+const multiBoolSubBtn = document.getElementById('multiBoolSubBtn');
+const multiLoftBtn = document.getElementById('multiLoftBtn');
+if (multiBoolSubBtn) {
+  multiBoolSubBtn.addEventListener('click', () => {
+    const entries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(isSolidBooleanCandidate);
+    if (entries.length === 2) {
+      multiSelectedIds.clear();
+      applyBooleanOp(entries[0], entries[1], 'subtract');
+    }
+  });
+}
+if (multiLoftBtn) {
+  multiLoftBtn.addEventListener('click', () => {
+    const curves = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(e => e && e.kind === 'spline');
+    if (curves.length >= 2) {
+      multiSelectedIds.clear();
+      applyLoftFromEntries(curves);
+    }
+  });
+}
+
+function updateMultiSelectToolbar() {
+  if (!multiSelectToolbar) return;
+  const n = multiSelectedIds.size;
+  multiSelectToolbar.classList.toggle('visible', n > 1);
+  if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 elegida' : (n + ' elegidas');
+  const selEntries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(Boolean);
+  if (multiBoolSubBtn) {
+    multiBoolSubBtn.style.display = (selEntries.length === 2 && selEntries.every(isSolidBooleanCandidate)) ? 'inline-block' : 'none';
+  }
+  if (multiLoftBtn) {
+    multiLoftBtn.style.display = (selEntries.length >= 2 && selEntries.every(e => e.kind === 'spline')) ? 'inline-block' : 'none';
+  }
+}
+
+function createGroupFromIds(ids) {
+  const units = wholeUnits(ids.filter(id => sceneObjects.has(id)));
+  if (!units.length) return null;
+  const order = Array.from(sceneObjects.keys());
+  units.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+
+  // El grupo nace donde estaban las piezas: en el contenedor que comparten.
+  const chainOf = (id) => {
+    const out = [];
+    for (let p = sceneObjects.get(id).parentId; p != null && out.length < 50; p = sceneObjects.get(p).parentId) out.push(p);
+    return out;
+  };
+  const chains = units.map(chainOf);
+  let parentId = chains[0].find(p => chains.every(ch => ch.includes(p)));
+  if (parentId === undefined) parentId = null;
+
+  const box = new THREE.Box3();
+  units.forEach(id => {
+    const e = sceneObjects.get(id);
+    const b = entryWorldBox(e);
+    if (b.isEmpty()) b.expandByPoint(e.mesh.getWorldPosition(new THREE.Vector3()));
+    box.union(b);
+  });
+
+  const built = buildObject('null', undefined, {});
+  const node = parentNodeOf(parentId);
+  node.updateWorldMatrix(true, false);
+  node.add(built.node);
+  built.node.position.copy(node.worldToLocal(box.getCenter(new THREE.Vector3())));
+  const groupId = objIdCounter++;
+  built.pickMesh.userData.ownerId = groupId;
+  sceneObjects.set(groupId, {
+    id: groupId, kind: 'null', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId, sculpted: false, name: null, collapsed: false
+  });
+  reorderEntry(groupId, units[0], true);
+  units.forEach(id => reparentEntry(sceneObjects.get(id), groupId));
+  return groupId;
+}
+
+function startRowDrag(e, id, handleEl) {
+  e.preventDefault();
+  e.stopPropagation();
+  try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
+  const row = layerList.querySelector('[data-row-id="' + id + '"]');
+  const draggedEntry = sceneObjects.get(id);
+  rowDrag = { id, pointerId: e.pointerId, overRow: null, zone: null, dropRoot: false };
+  if (row) row.classList.add('dragging');
+  if (outlinerRootDrop && draggedEntry && draggedEntry.parentId != null) {
+    outlinerRootDrop.classList.add('visible');
+  }
+
+  const onMove = (ev) => {
+    if (!rowDrag || ev.pointerId !== rowDrag.pointerId) return;
+    updateDragTarget(ev.clientX, ev.clientY);
+  };
+  const onUp = (ev) => {
+    if (!rowDrag || ev.pointerId !== rowDrag.pointerId) return;
+    finishRowDrag();
+    handleEl.removeEventListener('pointermove', onMove);
+    handleEl.removeEventListener('pointerup', onUp);
+    handleEl.removeEventListener('pointercancel', onUp);
+  };
+  handleEl.addEventListener('pointermove', onMove);
+  handleEl.addEventListener('pointerup', onUp);
+  handleEl.addEventListener('pointercancel', onUp);
+}
+
+function updateDragTarget(clientX, clientY) {
+  if (!rowDrag) return;
+  clearDragHighlights();
+  const el = document.elementFromPoint(clientX, clientY);
+  if (outlinerRootDrop && el && el.closest('#outlinerRootDrop')) {
+    rowDrag.overRow = null;
+    rowDrag.zone = null;
+    rowDrag.dropRoot = true;
+    outlinerRootDrop.classList.add('drop-root-active');
+    return;
+  }
+  rowDrag.dropRoot = false;
+  const row = el ? el.closest('.layer-row') : null;
+  if (!row || !layerList.contains(row)) { rowDrag.overRow = null; rowDrag.zone = null; return; }
+  const overId = parseInt(row.dataset.rowId, 10);
+  if (overId === rowDrag.id || isDescendantOf(overId, rowDrag.id)) {
+    rowDrag.overRow = null; rowDrag.zone = null;
+    return;
+  }
+  const overEntry = sceneObjects.get(overId);
+  if (!overEntry) { rowDrag.overRow = null; rowDrag.zone = null; return; }
+  const rect = row.getBoundingClientRect();
+  const rel = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+  let zone;
+  // Allow dropping into Groups (25%-75%) or middle 40% of any object to parent Blender-style
+  if ((overEntry.kind === 'null' && rel > 0.24 && rel < 0.76) || (overEntry.kind !== 'null' && rel > 0.34 && rel < 0.66)) {
+    zone = 'into';
+  } else {
+    zone = rel < 0.5 ? 'before' : 'after';
+  }
+  rowDrag.overRow = overId;
+  rowDrag.zone = zone;
+  row.classList.add(zone === 'into' ? 'drop-into' : (zone === 'before' ? 'drop-before' : 'drop-after'));
+}
+
+function clearDragHighlights() {
+  layerList.querySelectorAll('.drop-into, .drop-before, .drop-after').forEach(el => {
+    el.classList.remove('drop-into', 'drop-before', 'drop-after');
+  });
+  if (outlinerRootDrop) outlinerRootDrop.classList.remove('drop-root-active');
+}
+
+function finishRowDrag() {
+  const drag = rowDrag;
+  clearDragHighlights();
+  if (outlinerRootDrop) outlinerRootDrop.classList.remove('visible');
+  if (drag) {
+    const draggedRow = layerList.querySelector('[data-row-id="' + drag.id + '"]');
+    if (draggedRow) draggedRow.classList.remove('dragging');
+  }
+  rowDrag = null;
+  if (!drag) return;
+  if (drag.dropRoot) {
+    moveEntryTo(drag.id, null, null, false);
+    renderLayerList();
+    pushHistory();
+    return;
+  }
+  if (drag.overRow == null || drag.zone == null) return;
+  const overEntry = sceneObjects.get(drag.overRow);
+  if (!overEntry) return;
+  if (drag.zone === 'into') {
+    overEntry.collapsed = false;
+    moveEntryTo(drag.id, drag.overRow, null, false);
+  } else {
+    const newParentId = overEntry.parentId != null ? overEntry.parentId : null;
+    moveEntryTo(drag.id, newParentId, drag.overRow, drag.zone === 'before');
+  }
+  renderLayerList();
+  pushHistory();
+}
+
+// Reordena y/o re-empadra una figura para el arrastre de arriba.
+// `referenceId` es la fila junto a la que hay que quedar (null = como
+// ULTIMO hijo de newParentId, sin ninguna referencia puntual);
+// `insertBefore` decide si el resultado queda antes o despues de esa
+// referencia. El orden real de hermanos sale del orden de insercion del
+// Map `sceneObjects` (ver moveObject() mas arriba) -- para ubicar una
+// figura junto a una hermana puntual alcanza con reinsertar su llave en
+// esa posicion del Map COMPLETO, sin importar que otras figuras (de otros
+// padres) queden de por medio, porque el panel filtra por parentId antes
+// de mirar el orden.
+function moveEntryTo(id, newParentId, referenceId, insertBefore) {
+  const entry = sceneObjects.get(id);
+  if (!entry || id === newParentId) return false;
+  if (newParentId != null && (!sceneObjects.has(newParentId) || isDescendantOf(newParentId, id))) return false; // no meter un grupo dentro de si mismo
+  if (entry.parentId !== newParentId) {
+    if (isGenerator(sceneObjects.get(entry.parentId))) {
+      showToast('Es la original de un Clonador o Simetría: usá "Quitar" en su menú para sacarla.', 'info');
+      return false;
+    }
+    if (isGenerator(sceneObjects.get(newParentId))) {
+      showToast('Un Clonador o Simetría lleva una sola pieza adentro: agrupalas primero (Ctrl+G).', 'info');
+      return false;
+    }
+    reparentEntry(entry, newParentId);
+  }
+  reorderEntry(id, referenceId, insertBefore);
+  return true;
+}
+
+// --- Luz (un solo slider, sin azimuth/elevación manual) ---
+lightRange.addEventListener('input', () => {
+  const factor = parseFloat(lightRange.value) || 1;
+  dirLight.intensity = BASE_DIR_INTENSITY * factor;
+  fillLight.intensity = BASE_FILL_INTENSITY * factor;
+  hemiLight.intensity = BASE_HEMI_INTENSITY * factor;
+  ambientLight.intensity = BASE_AMBIENT_INTENSITY * factor;
+});
+
+// --- Deshacer / rehacer ---
+let history = [];
+let historyIndex = -1;
+
+function snapshotScene() {
+  stopRigPlay(); // que no se guarde un cuadro del medio del movimiento
+  return Array.from(sceneObjects.values()).map(snapshotEntry);
+}
+
+// Convierte UNA figura de sceneObjects a un objeto plano (JSON-friendly),
+// con TODOS sus parametros reconstruibles -- separado de snapshotScene()
+// (que solo la llama para cada figura de la escena) para poder reusarlo
+// tambien en deepCloneSubtree() (clonar un Grupo/Nulo entero, con todo lo
+// que tiene adentro, ver mas abajo) sin repetir esta lista larga de campos
+// en dos lugares.
+function snapshotEntry(e) {
+    dropStaleCorners(e);
+    // Con esqueleto se guarda la malla sin doblar: la doblada se recalcula.
+    const geometry = e._rig ? e._rig.base : e.mesh.geometry;
+    const s = {
+      locked: !!e.locked,
+      xray: e.xray != null ? e.xray : null,
+      id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
+      name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
+      px: e.mesh.position.x, py: e.mesh.position.y, pz: e.mesh.position.z,
+      rx: e.mesh.rotation.x, ry: e.mesh.rotation.y, rz: e.mesh.rotation.z,
+      sx: e.mesh.scale.x, sy: e.mesh.scale.y, sz: e.mesh.scale.z,
+      // getFrontMaterial: si es una Calcomania extruida (array [frente,
+      // lados], ver applyDecalExtrusion) esto lee SIEMPRE el material de
+      // frente -- el color de los lados se guarda aparte, en decalSideColor.
+      color: e.mesh.material ? getFrontMaterial(e).color.getHex() : null,
+      roughness: e.mesh.material ? getFrontMaterial(e).roughness : null,
+      metalness: e.mesh.material ? getFrontMaterial(e).metalness : null,
+      opacity: e.mesh.material ? getFrontMaterial(e).opacity : null,
+      wireframe: e.mesh.material ? !!getFrontMaterial(e).wireframe : null,
+      matPreset: e.matPreset || null,
+      matClearcoat: e.matClearcoat || 0,
+      matTransmission: e.matTransmission || 0,
+      matIor: e.matIor != null ? e.matIor : null,
+      matGlow: e.matGlow || 0,
+      matGlowColor: e.matGlowColor || null,
+      gradEnabled: !!e.gradEnabled,
+      gradA: e.gradA || null,
+      gradB: e.gradB || null,
+      gradAng: e.gradAng != null ? e.gradAng : null,
+      gradAmt: e.gradAmt != null ? e.gradAmt : null,
+      texLib: e.texLib || null,
+      texInk: e.texInk || null,
+      texTiles: e.texTiles != null ? e.texTiles : null,
+      texBump: e.texBump != null ? e.texBump : null,
+      textureDataUrl: e.textureDataUrl || null,
+      textureAspect: e.textureAspect || null,
+      stickers: e.stickers && e.stickers.length ? e.stickers.map(k => ({ ...k })) : null,
+      decalExtrusion: e.decalExtrusion || null,
+      decalSideColor: e.decalSideColor != null ? e.decalSideColor : null,
+      clonerMode: e.clonerMode || null,
+      clonerCount: e.clonerCount != null ? e.clonerCount : null,
+      clonerSourceId: e.clonerSourceId != null ? e.clonerSourceId : null,
+      clonerChildIds: e.clonerChildIds ? [...e.clonerChildIds] : null,
+      sepX: e.sepX != null ? e.sepX : null,
+      sepY: e.sepY != null ? e.sepY : null,
+      sepZ: e.sepZ != null ? e.sepZ : null,
+      radius: e.radius != null ? e.radius : null,
+      rotCopies: e.rotCopies != null ? e.rotCopies : null,
+      clonerAxis: e.clonerAxis || null,
+      clonerRotAxis: e.clonerRotAxis || null,
+      circleCenter: e.circleCenter ? { x: e.circleCenter.x, y: e.circleCenter.y, z: e.circleCenter.z } : null,
+      clonerOriginLocal: e.clonerOriginLocal ? { x: e.clonerOriginLocal.x, y: e.clonerOriginLocal.y, z: e.clonerOriginLocal.z } : null,
+      clonerOriginQuat: e.clonerOriginQuat ? [...e.clonerOriginQuat] : null,
+      randomPos: e.randomPos || 0,
+      randomRot: e.randomRot || 0,
+      randomScale: e.randomScale || 0,
+      randomSeed: e.randomSeed != null ? e.randomSeed : null,
+      // Escala Progresiva (sept. 2026): rampa pareja grande->chico por
+      // indice de copia, en vez de la variacion al azar de siempre -- ver
+      // clonerChildScaleFactor. clonerCloneTotal viaja junto a cada copia
+      // (no solo en el clonador) porque el calculo de la rampa necesita
+      // "cuantas copias habia en total" al momento en que ESA copia se creo.
+      scaleProgressive: !!e.scaleProgressive,
+      scaleProgressiveInvert: !!e.scaleProgressiveInvert,
+      clonerCloneTotal: e.clonerCloneTotal != null ? e.clonerCloneTotal : null,
+      clonerCloneIndex: e.clonerCloneIndex != null ? e.clonerCloneIndex : null,
+      // gridX/Y/Z quedaban SIN guardar antes de este arreglo -- un
+      // clonador en modo Cuadricula perdia sus filas/columnas/pisos (volvia
+      // a 3x1x3 por defecto) apenas se deshacia (Ctrl+Z) o se guardaba y
+      // cargaba el diseño otra vez.
+      gridX: e.gridX != null ? e.gridX : null,
+      gridY: e.gridY != null ? e.gridY : null,
+      gridZ: e.gridZ != null ? e.gridZ : null,
+      gridSepX: e.gridSepX != null ? e.gridSepX : null,
+      gridSepY: e.gridSepY != null ? e.gridSepY : null,
+      gridSepZ: e.gridSepZ != null ? e.gridSepZ : null,
+      gridRotDeg: e.gridRotDeg != null ? e.gridRotDeg : null,
+      gridRotAxis: e.gridRotAxis || null,
+      clonerSplineId: e.clonerSplineId != null ? e.clonerSplineId : null,
+      clonerSplineAlign: e.clonerSplineAlign !== false,
+      clonerObjId: e.clonerObjId != null ? e.clonerObjId : null,
+      cornerAxis: e.cornerAxis != null ? e.cornerAxis : null,
+      cornerMargin: e.cornerMargin != null ? e.cornerMargin : null,
+      clonerObjDist: e.clonerObjDist || 'vertices',
+      clonerObjAlign: e.clonerObjAlign !== false,
+      clonerObjOffset: e.clonerObjOffset != null ? e.clonerObjOffset : 0,
+      splinePreset: e.splinePreset || null,
+      splineParams: e.splineParams ? { ...e.splineParams } : null,
+      primParams: e.primParams ? { ...e.primParams } : null,
+      corners: e.corners ? { ...e.corners, r: e.corners.r.slice(), box: e.corners.box.slice() } : null,
+      boolOp: e.boolOp || null,
+      symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
+      symAxis: e.symAxis || null,
+      symOffset: e.symOffset != null ? e.symOffset : null,
+      isMirrorOf: e.isMirrorOf != null ? e.isMirrorOf : null,
+      lightColor: e.lightColor != null ? e.lightColor : null,
+      lightIntensity: e.lightIntensity != null ? e.lightIntensity : null,
+      lightDistance: e.lightDistance != null ? e.lightDistance : null,
+      lightDecay: e.lightDecay != null ? e.lightDecay : null,
+      lightAngle: e.lightAngle != null ? e.lightAngle : null,
+      lightPenumbra: e.lightPenumbra != null ? e.lightPenumbra : null,
+      lightCastShadow: e.lightCastShadow != null ? !!e.lightCastShadow : null
+    };
+    if (isCustomGeomKind(e.kind) && geometry) {
+      s.hairGeometry = serializeGeometry(geometry);
+      if (e.splinePoints) {
+        s.splinePoints = e.splinePoints.map(p => [p.x, p.y, p.z]);
+        s.splineSharp = e.splineSharp ? e.splineSharp.slice() : e.splinePoints.map(() => false);
+        s.closed = !!e.closed;
+        s.latheSegments = e.latheSegments != null ? e.latheSegments : null;
+        s.latheCaps = e.latheCaps !== false;
+        s.tubeRootRadius = e.tubeRootRadius != null ? e.tubeRootRadius : null;
+        s.tubeTipRadius = e.tubeTipRadius != null ? e.tubeTipRadius : null;
+        s.tubeRadialSegments = e.tubeRadialSegments != null ? e.tubeRadialSegments : null;
+        s.extrudeDepth = e.extrudeDepth != null ? e.extrudeDepth : null;
+        s.extrudeBevel = e.extrudeBevel != null ? e.extrudeBevel : null;
+        s.extrudeBevelSize = e.extrudeBevelSize != null ? e.extrudeBevelSize : null;
+      }
+      if (e.kind === 'text') {
+        s.text = e.text != null ? e.text : null;
+        s.fontKey = e.fontKey || null;
+        s.textSize = e.textSize != null ? e.textSize : null;
+        s.textDepth = e.textDepth != null ? e.textDepth : null;
+        s.textBevel = e.textBevel != null ? e.textBevel : null;
+        s.textBevelSize = e.textBevelSize != null ? e.textBevelSize : null;
+        // "Adaptar a Curva" -- ver layoutTextOnSpline.
+        s.textSplineTargetId = e.textSplineTargetId != null ? e.textSplineTargetId : null;
+        s.textLetterCount = e.textLetterCount != null ? e.textLetterCount : null;
+        s.textStartPercent = e.textStartPercent != null ? e.textStartPercent : null;
+        s.textCoveragePercent = e.textCoveragePercent != null ? e.textCoveragePercent : null;
+        s.textAlignToTangent = e.textAlignToTangent !== false;
+        s.textFlipUp = !!e.textFlipUp;
+        s.textReverseDirection = !!e.textReverseDirection;
+        s.textTiltDeg = e.textTiltDeg != null ? e.textTiltDeg : null;
+      }
+    } else if (e.sculpted && !e.corners && geometry && geometry.attributes.position) {
+      // Solo se guardan los vertices de las figuras que de verdad se
+      // esculpieron -- las demas se reconstruyen con su geometria de
+      // siempre, mas liviano para el historial de deshacer/rehacer.
+      s.sculptPositions = Array.from(geometry.attributes.position.array);
+      // Subdivision Dinamica (ver dyntopoSubdivideNearBrush mas abajo)
+      // puede haber cambiado la TOPOLOGIA (mas vertices/triangulos que la
+      // version "de fabrica" del kind) -- sin guardar tambien el indice
+      // (y el UV, si tiene) no habria forma de reconstruir esos triangulos
+      // nuevos al deshacer/rehacer o al guardar/abrir el diseño.
+      if (geometry.index) {
+        s.sculptIndex = Array.from(geometry.index.array);
+      } else {
+        s.sculptLoose = true; // Edicion de caras: triangulos sueltos, sin indice
+      }
+      if (geometry.attributes.uv) {
+        s.sculptUv = Array.from(geometry.attributes.uv.array);
+      }
+    }
+    if (e.rig) s.rig = { ...JSON.parse(JSON.stringify(e.rig)), atRest: !e._rig };
+    return s;
+}
+
+// Reconstruye UNA figura suelta (sin registrarla en sceneObjects ni
+// resolver de que grupo es hijo) a partir de un snapshot armado por
+// snapshotEntry() -- separado de rebuildSceneFrom() (deshacer/rehacer,
+// abrir diseño) para poder reusarlo tambien en deepCloneSubtree() (clonar
+// un Grupo/Nulo entero, ver mas abajo) sin repetir esta lista larga de
+// campos en dos lugares. Devuelve la entry lista para agregar a
+// sceneObjects/scene y (si corresponde) parentear.
+function buildEntryFromSnapshot(s) {
+  const extraOpts = {
+    roughness: s.roughness,
+    metalness: s.metalness,
+    opacity: s.opacity,
+    wireframe: s.wireframe,
+    primParams: s.primParams || undefined,
+    geometryData: s.hairGeometry,
+    closed: !!s.closed,
+    lightColor: s.lightColor != null ? s.lightColor : undefined,
+    lightIntensity: s.lightIntensity != null ? s.lightIntensity : undefined,
+    lightDistance: s.lightDistance != null ? s.lightDistance : undefined,
+    lightDecay: s.lightDecay != null ? s.lightDecay : undefined,
+    lightAngle: s.lightAngle != null ? s.lightAngle : undefined,
+    lightPenumbra: s.lightPenumbra != null ? s.lightPenumbra : undefined,
+    lightCastShadow: s.lightCastShadow != null ? s.lightCastShadow : undefined
+  };
+  const built = buildObject(s.kind, s.color != null ? s.color : undefined, extraOpts);
+  built.node.position.set(s.px, s.py, s.pz);
+  built.node.rotation.set(s.rx, s.ry, s.rz);
+  built.node.scale.set(s.sx, s.sy, s.sz);
+  built.node.visible = s.visible;
+  let sculpted = false;
+  if (!isCustomGeomKind(s.kind) && s.sculptPositions && built.node.geometry && built.node.geometry.attributes.position) {
+    const geo = built.node.geometry;
+    // Los diseños guardados antes de "sculptLoose" se reconocen porque la
+    // cantidad de vertices no es la de fabrica.
+    const loose = s.sculptLoose || (!s.sculptIndex && geo.attributes.position.array.length !== s.sculptPositions.length && s.sculptPositions.length % 9 === 0);
+    if (s.sculptIndex || loose) {
+      // La topologia pudo haber crecido (Subdivision Dinamica del
+      // Esculpir) -- en vez de pisar solo las posiciones de la geometria
+      // "de fabrica" recien construida (que ya no tiene la cantidad
+      // correcta de vertices/triangulos), se reemplazan posicion+UV+indice
+      // enteros por los que quedaron guardados.
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(s.sculptPositions, 3));
+      if (s.sculptUv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(s.sculptUv, 2));
+      else geo.deleteAttribute('uv');
+      geo.setIndex(s.sculptIndex || null);
+      geo.clearGroups();
+      geo.computeVertexNormals();
+      geo.computeBoundingSphere();
+      sculpted = true;
+    } else if (geo.attributes.position.array.length === s.sculptPositions.length) {
+      // Dato guardado antes de que existiera Subdivision Dinamica (sin
+      // sculptIndex) -- misma cantidad de vertices de siempre, alcanza con
+      // pisar el arreglo de posiciones tal cual se hacia antes.
+      geo.attributes.position.array.set(s.sculptPositions);
+      geo.attributes.position.needsUpdate = true;
+      geo.computeVertexNormals();
+      geo.computeBoundingSphere();
+      sculpted = true;
+    }
+  }
+  built.pickMesh.userData.ownerId = s.id;
+  // La textura se restaura de forma ASINCRONICA (decodificar un dataURL
+  // pasa por un <img>/onload, aunque sea practicamente instantaneo al ser
+  // local) -- por eso no puede ir en "extraOpts" como el resto de las
+  // propiedades del material: buildObject() es sincronico y ya devolvio el
+  // material armado. Igual que sculptPositions arriba, se aplica ENCIMA del
+  // material recien creado; hasta que resuelva, la figura se ve con su
+  // color solido nomas (aparece la imagen un instante despues, imperceptible).
+  const entry = {
+    id: s.id, kind: s.kind, mesh: built.node, pickMesh: built.pickMesh,
+    visible: s.visible, parentId: s.parentId != null ? s.parentId : null,
+    sculpted, xray: s.xray != null ? s.xray : null, locked: !!s.locked, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
+    textureDataUrl: s.textureDataUrl || null,
+    matPreset: s.matPreset || null,
+    matClearcoat: s.matClearcoat || 0,
+    matTransmission: s.matTransmission || 0,
+    matIor: s.matIor != null ? s.matIor : 1.5,
+    matGlow: s.matGlow || 0,
+    matGlowColor: s.matGlowColor || null,
+    gradEnabled: !!s.gradEnabled,
+    gradA: s.gradA || '#ff4fd8',
+    gradB: s.gradB || '#ffd34f',
+    gradAng: s.gradAng != null ? s.gradAng : 90,
+    gradAmt: s.gradAmt != null ? s.gradAmt : 1,
+    texLib: s.texLib || '',
+    texInk: s.texInk || '#281810',
+    texTiles: s.texTiles != null ? s.texTiles : 2,
+    texBump: s.texBump != null ? s.texBump : 0.35,
+    textureAspect: s.textureAspect || null,
+    stickers: s.stickers ? s.stickers.map(k => ({ ...k })) : null,
+    decalExtrusion: s.decalExtrusion || null,
+    rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
+    decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
+    clonerMode: s.clonerMode || null,
+    clonerCount: s.clonerCount != null ? s.clonerCount : null,
+    clonerSourceId: s.clonerSourceId != null ? s.clonerSourceId : null,
+    clonerChildIds: s.clonerChildIds ? [...s.clonerChildIds] : null,
+    sepX: s.sepX, sepY: s.sepY, sepZ: s.sepZ,
+    radius: s.radius, rotCopies: s.rotCopies,
+    clonerAxis: s.clonerAxis || null,
+    clonerRotAxis: s.clonerRotAxis || null,
+    circleCenter: s.circleCenter ? { x: s.circleCenter.x, y: s.circleCenter.y, z: s.circleCenter.z } : null,
+    clonerOriginLocal: s.clonerOriginLocal ? { x: s.clonerOriginLocal.x, y: s.clonerOriginLocal.y, z: s.clonerOriginLocal.z } : null,
+    clonerOriginQuat: s.clonerOriginQuat ? [...s.clonerOriginQuat] : null,
+    randomPos: s.randomPos || 0,
+    randomRot: s.randomRot || 0,
+    randomScale: s.randomScale || 0,
+    randomSeed: s.randomSeed != null ? s.randomSeed : null,
+    scaleProgressive: !!s.scaleProgressive,
+    scaleProgressiveInvert: !!s.scaleProgressiveInvert,
+    clonerCloneTotal: s.clonerCloneTotal != null ? s.clonerCloneTotal : null,
+    clonerCloneIndex: s.clonerCloneIndex != null ? s.clonerCloneIndex : null,
+    gridX: s.gridX != null ? s.gridX : null,
+    gridY: s.gridY != null ? s.gridY : null,
+    gridZ: s.gridZ != null ? s.gridZ : null,
+    gridSepX: s.gridSepX != null ? s.gridSepX : null,
+    gridSepY: s.gridSepY != null ? s.gridSepY : null,
+    gridSepZ: s.gridSepZ != null ? s.gridSepZ : null,
+    gridRotDeg: s.gridRotDeg != null ? s.gridRotDeg : null,
+    gridRotAxis: s.gridRotAxis || null,
+    clonerSplineId: s.clonerSplineId != null ? s.clonerSplineId : null,
+    clonerSplineAlign: s.clonerSplineAlign !== false,
+    clonerObjId: s.clonerObjId != null ? s.clonerObjId : null,
+    cornerAxis: s.cornerAxis != null ? s.cornerAxis : null,
+    cornerMargin: s.cornerMargin != null ? s.cornerMargin : null,
+    clonerObjDist: s.clonerObjDist || 'vertices',
+    clonerObjAlign: s.clonerObjAlign !== false,
+    clonerObjOffset: s.clonerObjOffset != null ? s.clonerObjOffset : 0,
+    splinePreset: s.splinePreset || null,
+    splineParams: s.splineParams ? { ...s.splineParams } : undefined,
+    primParams: s.primParams ? { ...s.primParams } : undefined,
+    boolOp: s.boolOp || null,
+    symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
+    symAxis: s.symAxis, symOffset: s.symOffset,
+    isMirrorOf: s.isMirrorOf != null ? s.isMirrorOf : null,
+    lightColor: s.lightColor != null ? s.lightColor : undefined,
+    lightIntensity: s.lightIntensity != null ? s.lightIntensity : undefined,
+    lightDistance: s.lightDistance != null ? s.lightDistance : undefined,
+    lightDecay: s.lightDecay != null ? s.lightDecay : undefined,
+    lightAngle: s.lightAngle != null ? s.lightAngle : undefined,
+    lightPenumbra: s.lightPenumbra != null ? s.lightPenumbra : undefined,
+    lightCastShadow: s.lightCastShadow != null ? !!s.lightCastShadow : undefined,
+    splinePoints: s.splinePoints ? s.splinePoints.map(a => new THREE.Vector3(a[0], a[1], a[2])) : undefined,
+    splineSharp: s.splineSharp ? s.splineSharp.slice() : undefined,
+    closed: !!s.closed,
+    latheSegments: s.latheSegments != null ? s.latheSegments : undefined,
+    latheCaps: s.latheCaps !== false,
+    tubeRootRadius: s.tubeRootRadius != null ? s.tubeRootRadius : undefined,
+    tubeTipRadius: s.tubeTipRadius != null ? s.tubeTipRadius : undefined,
+    tubeRadialSegments: s.tubeRadialSegments != null ? s.tubeRadialSegments : undefined,
+    extrudeDepth: s.extrudeDepth != null ? s.extrudeDepth : undefined,
+    extrudeBevel: s.extrudeBevel != null ? s.extrudeBevel : undefined,
+    extrudeBevelSize: s.extrudeBevelSize != null ? s.extrudeBevelSize : undefined,
+    text: s.text != null ? s.text : undefined,
+    fontKey: s.fontKey || undefined,
+    textSize: s.textSize != null ? s.textSize : undefined,
+    textDepth: s.textDepth != null ? s.textDepth : undefined,
+    textBevel: s.textBevel != null ? s.textBevel : undefined,
+    textBevelSize: s.textBevelSize != null ? s.textBevelSize : undefined,
+    textSplineTargetId: s.textSplineTargetId != null ? s.textSplineTargetId : null,
+    textLetterCount: s.textLetterCount != null ? s.textLetterCount : undefined,
+    textStartPercent: s.textStartPercent != null ? s.textStartPercent : undefined,
+    textCoveragePercent: s.textCoveragePercent != null ? s.textCoveragePercent : undefined,
+    textAlignToTangent: s.textAlignToTangent !== false,
+    textFlipUp: !!s.textFlipUp,
+    textReverseDirection: !!s.textReverseDirection,
+    textTiltDeg: s.textTiltDeg != null ? s.textTiltDeg : undefined
+  };
+  if (s.corners && s.kind === 'cube' && !s.sculptPositions) {
+    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice(), box: (s.corners.box || UNIT_BOX).slice(), flat: s.corners.flat || null };
+    entry.sculpted = !!entry.corners.flat;
+    applyCorners(entry);
+  }
+  // La textura se restaura de forma ASINCRONICA (decodificar un dataURL pasa
+  // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
+  // -- por eso no puede ir en "extraOpts" como el resto de las propiedades
+  // del material: buildObject() es sincronico y ya devolvio el material
+  // armado. Igual que sculptPositions arriba, se aplica ENCIMA del material
+  // recien creado; hasta que resuelva, la figura se ve con su color solido
+  // nomas (aparece la imagen un instante despues, imperceptible). Si ademas
+  // esta Calcomania tenia Extrusion puesta, recien ahi (con la imagen ya
+  // decodificada, ver getFrontMaterial/applyDecalExtrusion mas arriba) se
+  // puede volver a trazar su contorno y reconstruir la figura solida.
+  if (s.textureDataUrl && built.node.material) {
+    loadTextureFromDataUrl(s.textureDataUrl).then(tex => {
+      applyTextureToMaterial(getFrontMaterial(entry), tex);
+      if (entry.decalExtrusion) applyDecalExtrusion(entry, entry.decalExtrusion);
+      syncEntryMaterialFX(entry, getFrontMaterial);
+    }).catch(err => console.error('No se pudo restaurar una textura guardada:', err));
+  } else if (built.node.material) {
+    syncEntryMaterialFX(entry, getFrontMaterial);
+  }
+  return entry;
+}
+
+function rebuildSceneFrom(snap) {
+  transform.detach();
+  clearEditOverlays();
+  stopRigPlay();
+  rigEntryId = null;
+  sceneObjects.forEach(e => { scene.remove(e.mesh); disposeEntry(e); });
+  sceneObjects.clear();
+  hairGroupId = null;
+  multiSelectedIds.clear();
+  let maxId = 0;
+  snap.forEach(s => {
+    const entry = buildEntryFromSnapshot(s);
+    scene.add(entry.mesh);
+    sceneObjects.set(s.id, entry);
+    if (s.id > maxId) maxId = s.id;
+  });
+  sceneObjects.forEach(e => {
+    if (e.parentId != null && sceneObjects.has(e.parentId)) {
+      sceneObjects.get(e.parentId).mesh.add(e.mesh);
+    }
+  });
+  objIdCounter = maxId + 1;
+  loadRigs(sceneObjects.values());
+  sceneObjects.forEach(e => { if (e.boolOp) e._boolSig = boolSignature(e, boolOperands(e).filter(p => p.visible)); });
+  updateBooleanView();
+  sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
+  selectObject(null);
+}
+
+function restoreSnapshot(snap) {
+  const prevSelectedId = selectedId;
+  const wasEdit = toolMode === 'edit';
+  const wasRig = toolMode === 'rig';
+  const prevMulti = Array.from(multiSelectedIds);
+  rebuildSceneFrom(snap);
+  if (prevSelectedId != null && sceneObjects.has(prevSelectedId)) {
+    prevMulti.forEach(id => { if (sceneObjects.has(id)) multiSelectedIds.add(id); });
+    selectObject(prevSelectedId);
+    const restored = sceneObjects.get(prevSelectedId);
+    if (wasEdit && restored && isSolidBooleanCandidate(restored)) {
+      hideAllRigs();
+      editEntryId = restored.id;
+      editSelectedGroups = new Set();
+      refreshEditOverlays();
+    } else if (wasRig && restored && rigBodyFor(restored.id)) {
+      enterRigMode(restored);
+      rebuildRigOverlay();
+      updateRigUI();
+    } else if (wasEdit || wasRig) {
+      setMode(lastObjectTransformMode || 'translate');
+    }
+  } else if (wasEdit || wasRig) {
+    setMode(lastObjectTransformMode || 'translate');
+  }
+  updateHistoryButtons();
+}
+
+// Devuelve el id de la figura + TODOS sus descendientes (recursivo por
+// parentId, sin importar cuantos niveles de grupos haya) -- cada padre
+// aparece antes que sus hijos.
+function getSubtreeIds(rootId) {
+  const ids = [rootId];
+  for (let i = 0; i < ids.length; i++) {
+    const pid = ids[i];
+    sceneObjects.forEach(e => { if (e.parentId === pid) ids.push(e.id); });
+  }
+  return ids;
+}
+
+// Reporte de Andres: "las clonaciones y simetria tambien deben funcionar
+// cuando hay grupos hechos, si el grupo ya lleva clonaciones, simetria
+// deben funcionar igual". Antes, tanto Duplicar (📋) como el Clonador de
+// matriz clonaban un Grupo/Nulo como una cascara VACIA -- ni copiaban lo
+// que tenia adentro, ni conservaban que ESE Nulo fuera a su vez un
+// Clonador o una Simetria (ver "Pendiente": "Clonar un grupo no clona lo
+// que tiene adentro"). Esta funcion clona una figura CUALQUIERA -- y, si
+// es un Grupo, TODO su contenido, recursivamente, sin importar cuantos
+// niveles de grupos/Clonadores/Simetrias anidados tenga adentro.
+//
+// Se apoya en snapshotEntry()/buildEntryFromSnapshot() -- el mismo
+// mecanismo ya probado a fondo por Deshacer/Rehacer y Guardar/Abrir --
+// asi cada figura (con su geometria, parametros de generador, texto, etc.)
+// sale identica a como saldria de un Ctrl+Z, sin repetir esa lista larga
+// de campos en un tercer lugar.
+//
+// Devuelve el id de la copia de la RAIZ. Los hijos clonados quedan
+// parenteados con `.add()` (no `.attach()`) conservando su transform LOCAL
+// tal cual el original -- para que la copia completa se mueva/rote como
+// una unidad rigida sin importar donde la reposicione despues quien llamo
+// a esta funcion (el Clonador la reubica en su formula de posiciones; la
+// Simetria la espeja entera con mirrorEntrySubtreeInPlace, ver abajo). La
+// raiz queda SUELTA (agregada directo a `scene`, sin padre) -- reparentarla
+// es responsabilidad de quien llama.
+// Vuelve a doblar las figuras con esqueleto recien reconstruidas (cuando ya
+// estan todas en su grupo).
+function loadRigs(entries) {
+  Array.from(entries).forEach(e => {
+    if (!hasRig(e) || e._rig) return;
+    const atRest = !!e.rig.atRest;
+    delete e.rig.atRest;
+    showRig(e, atRest);
+  });
+}
+
+function deepCloneSubtree(rootId) {
+  const ids = getSubtreeIds(rootId);
+  const oldToNew = new Map();
+
+  ids.forEach(oldId => {
+    const src = sceneObjects.get(oldId);
+    const snap = snapshotEntry(src);
+    snap.id = objIdCounter++;
+    snap.parentId = null; // se resuelve mas abajo, con los ids ya mapeados
+    const entry = buildEntryFromSnapshot(snap);
+    scene.add(entry.mesh);
+    sceneObjects.set(snap.id, entry);
+    oldToNew.set(oldId, snap.id);
+  });
+
+  // Un Clonador Circular guarda su centro (`circleCenter`) en espacio
+  // MUNDO, calculado una sola vez al crearlo (ver circularSlotPosition) --
+  // si esta copia entera termina reubicada en otro lugar del mundo (porque
+  // la reposiciono el Clonador de matriz, o la espejo la Simetria), ese
+  // centro viejo quedaria apuntando al lugar de ANTES de clonar, corriendo
+  // el circulo la proxima vez que se toque un control de ESE clonador
+  // anidado. Se lo saca de la copia -- `updateClonerLive()` ya sabe
+  // auto-repararse tomando la posicion ACTUAL como centro nuevo la primera
+  // vez que lo note faltante (el mismo mecanismo ya probado para diseños
+  // viejos, ver el bug "queda una al medio"), y para cuando se llega aca la
+  // posicion de esta copia ya es la definitiva.
+  ids.forEach(oldId => {
+    const dst = sceneObjects.get(oldToNew.get(oldId));
+    if (dst.clonerMode === 'circular') dst.circleCenter = null;
+  });
+
+  // Rearmar el arbol (mismos padres/hijos relativos que el original) y
+  // volver a apuntar las referencias cruzadas (Clonador->original/copias,
+  // Simetria->espejo, Texto->curva-objetivo) a la copia nueva
+  // correspondiente -- SOLO si el objetivo tambien es parte de este mismo
+  // grupo clonado. Si algo apuntara a una figura de AFUERA del grupo (por
+  // ejemplo un Texto "adaptado a curva" con la curva en otro lado de la
+  // escena), el vinculo se CORTA (null), no se deja apuntando a la figura
+  // vieja -- mismo criterio ya usado por Duplicar (📋) de siempre: clonar
+  // rompe vínculos especiales hacia AFUERA de lo que se esta clonando, para
+  // que el clon quede independiente en vez de compartir a escondidas.
+  const remap = (v) => (v != null && oldToNew.has(v)) ? oldToNew.get(v) : null;
+  ids.forEach(oldId => {
+    const src = sceneObjects.get(oldId);
+    const dst = sceneObjects.get(oldToNew.get(oldId));
+    if (src.parentId != null && oldToNew.has(src.parentId)) {
+      sceneObjects.get(oldToNew.get(src.parentId)).mesh.add(dst.mesh);
+      dst.parentId = oldToNew.get(src.parentId);
+    }
+    dst.clonerSourceId = remap(dst.clonerSourceId);
+    if (Array.isArray(dst.clonerChildIds)) dst.clonerChildIds = dst.clonerChildIds.map(remap).filter(v => v != null);
+    dst.clonerSplineId = remap(dst.clonerSplineId) || dst.clonerSplineId;
+    dst.clonerObjId = remap(dst.clonerObjId) || dst.clonerObjId;
+    dst.symmetrySourceId = remap(dst.symmetrySourceId);
+    dst.isMirrorOf = remap(dst.isMirrorOf);
+    dst.textSplineTargetId = remap(dst.textSplineTargetId);
+    if (dst.rig) dst.rig.attach = dst.rig.attach.map(a => ({ ...a, id: remap(a.id) })).filter(a => a.id != null);
+  });
+  loadRigs(Array.from(oldToNew.values()).map(id => sceneObjects.get(id)));
+
+  return oldToNew.get(rootId);
+}
+
+// Espeja sobre un eje (0=X, 1=Y, 2=Z), EN EL LUGAR, cada nodo de un grupo ya clonado (ver
+// deepCloneSubtree) -- el mismo truco que ya se usaba para espejar una
+// sola figura (negar posicion X, negar rotacion Y/Z, invertir el orden de
+// los vertices de cada triangulo + recalcular normales si tiene geometria
+// propia) pero aplicado a TODOS los niveles de la jerarquia, no solo a la
+// raiz. Espejar cada nivel de la misma forma se compone bien a traves de
+// una cadena de padres/hijos (es la misma tecnica que usa cualquier
+// programa 3D para espejar un grupo/armazon entero, no figura por figura
+// a mano) -- asi la Simetria tambien funciona sobre un Grupo completo,
+// incluyendo cualquier Clonador/Simetria que ya tuviera adentro.
+function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
+  const ids = getSubtreeIds(rootId);
+  ids.forEach(id => {
+    const e = sceneObjects.get(id);
+    bakeRig(e); // el espejo es una copia de lo que se ve; los huesos los lleva la original
+    e.mesh.position.setComponent(ax, -e.mesh.position.getComponent(ax));
+    const rot = [e.mesh.rotation.x, e.mesh.rotation.y, e.mesh.rotation.z].map((v, i) => (i === ax ? v : -v));
+    e.mesh.rotation.set(rot[0], rot[1], rot[2]);
+    // El pelo (hair) queda afuera a proposito, igual que en el espejo de
+    // una sola figura de siempre: su geometria no se vuelve a espejar (ver
+    // "Pendiente" -- limitacion conocida), solo su posicion/rotacion.
+    dropStaleCorners(e);
+    if (e.corners) {
+      e.corners = mirrorCorners(e.corners, ax);
+      applyCorners(e);
+    } else if (e.kind !== 'hair' && e.mesh.geometry && e.mesh.geometry.attributes.position) {
+      const geo = e.mesh.geometry;
+      const posAttr = geo.attributes.position;
+      for (let i = 0; i < posAttr.count; i++) posAttr.setComponent(i, ax, -posAttr.getComponent(i, ax));
+      if (ax !== 0) e.sculpted = true; // un cono espejado en Y ya no es "de fabrica": hay que guardar su forma
+      if (geo.index) {
+        const idxArr = geo.index.array;
+        for (let t = 0; t < idxArr.length; t += 3) {
+          const tmp = idxArr[t + 1];
+          idxArr[t + 1] = idxArr[t + 2];
+          idxArr[t + 2] = tmp;
+        }
+        geo.index.needsUpdate = true;
+      } else {
+        // Sin indice (ExtrudeGeometry/TextGeometry -- Texto 3D, el generador
+        // "Extrusion" de un perfil, y ahora tambien una Calcomania extruida,
+        // ver applyDecalExtrusion mas arriba: cada triangulo son 3 vertices
+        // SUELTOS, sin compartir con otros triangulos) -- invertir el
+        // sentido de giro aca significa cambiar de lugar los vertices 2 y 3
+        // de CADA triangulo en TODOS los atributos a la vez (no solo
+        // posicion, que ya se espejo en X arriba), para que uv/normal sigan
+        // correspondiendose con la posicion que les toca. Sin este intercambio,
+        // una figura solida espejada (Simetria) quedaba con las normales
+        // mirando para adentro -- invisible o con la iluminacion invertida.
+        Object.keys(geo.attributes).forEach(name => {
+          const attr = geo.attributes[name];
+          const itemSize = attr.itemSize;
+          const arr = attr.array;
+          const tmp = new arr.constructor(itemSize);
+          for (let t = 0; t < attr.count; t += 3) {
+            const i1 = (t + 1) * itemSize, i2 = (t + 2) * itemSize;
+            for (let k = 0; k < itemSize; k++) tmp[k] = arr[i1 + k];
+            for (let k = 0; k < itemSize; k++) arr[i1 + k] = arr[i2 + k];
+            for (let k = 0; k < itemSize; k++) arr[i2 + k] = tmp[k];
+          }
+          attr.needsUpdate = true;
+        });
+      }
+      posAttr.needsUpdate = true;
+      geo.computeVertexNormals();
+      geo.computeBoundingSphere();
+    }
+  });
+}
+
+function pushHistory() {
+  stopRigPlay();
+  dropStaleRigs();
+  updateBooleans(true);
+  refreshGenerators(); // si cambio la pieza original, sus copias y espejos cambian con ella
+  const nextSnap = snapshotScene();
+  if (historyIndex >= 0 && history[historyIndex]) {
+    try {
+      if (JSON.stringify(nextSnap) === JSON.stringify(history[historyIndex])) {
+        updateHistoryButtons();
+        return;
+      }
+    } catch (_) {}
+  }
+  history = history.slice(0, historyIndex + 1);
+  history.push(nextSnap);
+  if (history.length > 60) history.shift();
+  historyIndex = history.length - 1;
+  updateHistoryButtons();
+  scheduleAutosave();
+}
+
+// Mientras se esta DIBUJANDO un trazo de Curva nuevo (splineEditingId
+// todavia null), deshacer/rehacer aplican al trazo en construccion en vez
+// de al historial general -- ver splineDraftHistory mas abajo (declarado
+// junto al resto del estado de Curva). Esta funcion se llama tanto desde
+// el historial general (pushHistory/restoreSnapshot) como desde el
+// historial de trazo (pushSplineDraftHistory/restoreSplineDraftState), asi
+// los botones (y los atajos Ctrl+Z/Ctrl+Y, que dependen de que el boton NO
+// este disabled) siempre reflejan cual de los dos historiales esta activo
+// en este momento.
+function updateHistoryButtons() {
+  const draftMode = (toolMode === 'spline' && splineEditingId == null);
+  undoBtn.disabled = (draftMode && splinePoints.length > 0) ? false : (historyIndex <= 0);
+  redoBtn.disabled = (draftMode && splineDraftHistoryIndex < splineDraftHistory.length - 1) ? false : (historyIndex >= history.length - 1);
+}
+
+undoBtn.addEventListener('click', () => {
+  if (toolMode === 'spline' && splineEditingId == null && splinePoints.length > 0) {
+    undoSplineDraft();
+    return;
+  }
+  if (historyIndex <= 0) return;
+  historyIndex--;
+  restoreSnapshot(history[historyIndex]);
+  scheduleAutosave();
+});
+redoBtn.addEventListener('click', () => {
+  if (toolMode === 'spline' && splineEditingId == null && splineDraftHistoryIndex < splineDraftHistory.length - 1) {
+    redoSplineDraft();
+    return;
+  }
+  if (historyIndex >= history.length - 1) return;
+  historyIndex++;
+  restoreSnapshot(history[historyIndex]);
+  scheduleAutosave();
+});
+window.addEventListener('keydown', (e) => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+  const key = e.key.toLowerCase();
+
+  if (e.ctrlKey || e.metaKey) {
+    if (key === 'z') { e.preventDefault(); undoBtn.click(); return; }
+    if (key === 'y') { e.preventDefault(); redoBtn.click(); return; }
+    if (key === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSelection(); else groupSelection(); return; }
+    if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('back'); return; }
+    if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('left'); return; }
+    if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('bottom'); return; }
+    return;
+  }
+
+  if (e.shiftKey && key === 'd') {
+    e.preventDefault();
+    duplicateSelection();
+    return;
+  }
+  if (e.shiftKey && key === 'a') {
+    e.preventDefault();
+    toggleQuickAddMenu();
+    return;
+  }
+
+  if (e.key === 'Escape') {
+    const menuOpen = (quickAddMenu && quickAddMenu.classList.contains('open')) ||
+      (outlinerContextMenu && outlinerContextMenu.classList.contains('open'));
+    closeQuickAddMenu();
+    closeOutlinerContextMenu();
+    // Esc sube un nivel: de la pieza a su grupo, y del grupo a nada
+    if (!menuOpen && selectedId != null && ['translate', 'rotate', 'scale'].includes(toolMode)) {
+      const p = sceneObjects.get(selectedId).parentId;
+      selectObject(multiSelectedIds.size > 1 ? null : (p != null ? p : null));
+    }
+    return;
+  }
+  if (e.key === 'F2') {
+    if (selectedId != null) { e.preventDefault(); startInlineRename(selectedId); }
+    return;
+  }
+  if (key === 'n') { e.preventDefault(); toggleSidePanelBtn.click(); return; }
+  if (key === 'q') { e.preventDefault(); fourViewBtn.click(); return; }
+  if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('front'); return; }
+  if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('right'); return; }
+  if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('top'); return; }
+  if (key === '5' || key === '0' || e.code === 'Numpad5' || e.code === 'Numpad0') { e.preventDefault(); switchCameraPreset('perspective'); return; }
+
+  if (key === 'g') { e.preventDefault(); setMode('translate'); }
+  else if (key === 'r') { e.preventDefault(); setMode('rotate'); }
+  else if (key === 's') { e.preventDefault(); setMode('scale'); }
+  else if (e.key === 'Tab') {
+    e.preventDefault();
+    setMode(toolMode === 'edit' ? lastObjectTransformMode : 'edit');
+  }
+  else if (toolMode === 'edit' && key === 'e') { e.preventDefault(); runEditExtrude(); }
+  else if (toolMode === 'edit' && key === 'i') { e.preventDefault(); runEditInset(); }
+  else if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (toolMode === 'edit' && editSelectedGroups.size > 0) {
+      e.preventDefault();
+      runEditDelete();
+    } else if (selectedId != null) {
+      e.preventDefault();
+      deleteSelection();
+    }
+  }
+});
+
+// --- Guardar / abrir proyectos (localStorage, sin cuenta por ahora) ---
+const STORAGE_KEY = 'editor3d_projects';
+
+function loadProjectsMap() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; }
+  catch (e) { return {}; }
+}
+function saveProjectsMap(map) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(map)); return true; }
+  catch (e) {
+    showToast('No se pudo guardar: la memoria del navegador está llena. Usá "Guardar en PC (.3dpro)".', 'error');
+    return false;
+  }
+}
+
+function saveProjectAs(name) {
+  const map = loadProjectsMap();
+  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) };
+  return saveProjectsMap(map);
+}
+
+// Nombre con el que esta guardado en el navegador el diseño que esta en
+// pantalla (null = todavia no se guardo). Sirve para avisar antes de pisar
+// OTRO diseño que ya tenga ese nombre.
+let openedProjectName = null;
+
+// Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
+// historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
+// diseño anterior, que no tiene nada que ver con este.
+function loadProjectData(name, data, edgeBands) {
+  rebuildSceneFrom(data);
+  setCurrentProjectName(name);
+  panelEdgeBands.clear();
+  if (Array.isArray(edgeBands)) edgeBands.forEach(([k, v]) => panelEdgeBands.set(k, v));
+  history = [snapshotScene()];
+  historyIndex = 0;
+  updateHistoryButtons();
+}
+
+// --- Autoguardado (IndexedDB) ---
+// Va en IndexedDB y no en localStorage para no gastar el poco espacio de los
+// diseños guardados. Guarda solo el ultimo estado, un momento despues de
+// cada cambio; al volver a abrir la app se ofrece recuperarlo.
+let autosaveTimer = null;
+
+function autosaveStore(mode, run) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('editor3d', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('autosave');
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('autosave', mode);
+      const op = run(tx.objectStore('autosave'));
+      tx.oncomplete = () => { db.close(); resolve(op.result); };
+      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+
+function writeAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  const data = history[historyIndex];
+  if (!data || !data.length) return; // no pisar lo ultimo con una escena vacia
+  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands) };
+  autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
+}
+
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(writeAutosave, 800);
+}
+
+function clearAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  // La marca queda al instante; el borrado puede no alcanzar si la app se cierra ya.
+  try { localStorage.setItem('editor3d_autosave_done', String(Date.now())); } catch {}
+  autosaveStore('readwrite', st => st.delete('last')).catch(err => console.error('Autoguardado:', err));
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && autosaveTimer) writeAutosave();
+});
+
+function offerAutosaveRecovery() {
+  autosaveStore('readonly', st => st.get('last')).then(rec => {
+    const bar = document.getElementById('recoverBar');
+    if (!rec || !Array.isArray(rec.data) || !rec.data.length || !bar) return;
+    if (rec.savedAt <= Number(localStorage.getItem('editor3d_autosave_done') || 0)) return; // ya guardado o descartado
+    const when = new Date(rec.savedAt).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' });
+    document.getElementById('recoverText').textContent = `Hay cambios sin guardar de "${rec.name}" (${when}).`;
+    bar.classList.add('show');
+    document.getElementById('recoverYesBtn').onclick = () => {
+      if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
+      loadProjectData(rec.name, rec.data, rec.edgeBands);
+      openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
+      scheduleAutosave();
+      bar.classList.remove('show');
+    };
+    document.getElementById('recoverNoBtn').onclick = () => {
+      if (!sceneObjects.size) clearAutosave();
+      bar.classList.remove('show');
+    };
+  }).catch(err => console.error('Autoguardado:', err));
+}
+
+function renderProjectListModal() {
+  const map = loadProjectsMap();
+  const names = Object.keys(map).sort((a, b) => (map[b].savedAt || 0) - (map[a].savedAt || 0));
+  projectListModal.innerHTML = '';
+  projectListEmpty.style.display = names.length ? 'none' : 'block';
+  names.forEach(name => {
+    const row = document.createElement('div');
+    row.className = 'proj-row';
+
+    const label = document.createElement('span');
+    label.className = 'proj-name';
+    label.textContent = name;
+    row.appendChild(label);
+
+    const openRowBtn = document.createElement('button');
+    openRowBtn.className = 'layer-btn';
+    openRowBtn.textContent = '📂';
+    openRowBtn.title = 'Abrir';
+    openRowBtn.addEventListener('click', () => {
+      loadProjectData(name, map[name].data, map[name].edgeBands);
+      openedProjectName = name;
+      clearAutosave();
+      openModal.classList.remove('show');
+    });
+    row.appendChild(openRowBtn);
+
+    const delRowBtn = document.createElement('button');
+    delRowBtn.className = 'layer-btn';
+    delRowBtn.textContent = '🗑';
+    delRowBtn.title = 'Borrar guardado';
+    delRowBtn.addEventListener('click', () => {
+      if (!confirm(`¿Borrar "${name}"? No se puede deshacer.`)) return;
+      const m = loadProjectsMap();
+      delete m[name];
+      saveProjectsMap(m);
+      if (openedProjectName === name) openedProjectName = null;
+      renderProjectListModal();
+    });
+    row.appendChild(delRowBtn);
+
+    projectListModal.appendChild(row);
+  });
+}
+
+let currentProjectName = (() => {
+  try { return localStorage.getItem('editor3d_last_project_name') || 'Mi diseño'; }
+  catch { return 'Mi diseño'; }
+})();
+
+function setCurrentProjectName(name) {
+  const clean = String(name || '').trim() || 'Mi diseño';
+  currentProjectName = clean;
+  try { localStorage.setItem('editor3d_last_project_name', clean); } catch {}
+  return clean;
+}
+
+saveBtn.addEventListener('click', () => {
+  const raw = prompt('Nombre del proyecto (navegador):', currentProjectName);
+  if (raw == null) return;
+  const clean = String(raw).trim() || 'Mi diseño';
+  if (clean !== openedProjectName && loadProjectsMap()[clean] &&
+      !confirm(`Ya hay otro diseño guardado como "${clean}". ¿Reemplazarlo?`)) return;
+  if (!saveProjectAs(clean)) return;
+  setCurrentProjectName(clean);
+  openedProjectName = clean;
+  clearAutosave();
+  showToast(`Guardado en navegador: "${clean}"`, 'success');
+});
+openBtn.addEventListener('click', () => {
+  renderProjectListModal();
+  openModal.classList.add('show');
+});
+closeOpenModal.addEventListener('click', () => openModal.classList.remove('show'));
+openModal.addEventListener('click', (e) => { if (e.target === openModal) openModal.classList.remove('show'); });
+
+// --- Exportar imagen PNG (fondo transparente, sin grilla ni gizmo) ---
+exportBtn.addEventListener('click', () => {
+  const wasSelected = selectedId;
+  transform.detach();
+  grid.visible = false;
+  // Si estabamos en modo "4 vistas" el renderer quedo con scissor/viewport
+  // de un cuadrante -- para exportar la imagen completa hay que resetearlo.
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, wrap.clientWidth, wrap.clientHeight);
+  const prevAlpha = renderer.getClearAlpha();
+  renderer.setClearColor(0x000000, 0);
+  renderer.render(scene, activeCamera);
+
+  const dataUrl = renderer.domElement.toDataURL('image/png');
+
+  renderer.setClearColor(0x2b2f33, prevAlpha || 1);
+  grid.visible = true;
+  if (wasSelected != null) selectObject(wasSelected);
+  renderer.render(scene, activeCamera);
+
+  const a = document.createElement('a');
+  a.href = dataUrl;
+  a.download = `mi-diseno-3d-${Date.now()}.png`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
+
+// --- Exportar 3D OBJ ---
+function exportToOBJ() {
+  let output = `# Exportado desde 3DPro Editor\n# Fecha: ${new Date().toLocaleString()}\n\n`;
+  let vertexOffset = 1;
+  let normalOffset = 1;
+  let uvOffset = 1;
+
+  sceneObjects.forEach((entry, id) => {
+    if (!entry.visible || isAncestorHidden(entry) || entry.kind === 'null' || isLightKind(entry.kind) || !entry.mesh || isBoolOperand(entry)) return;
+
+    const mesh = entry.mesh;
+    const name = entry.name || (KIND_LABEL[entry.kind] + '_' + id);
+    output += `o ${name.replace(/\s+/g, '_')}\n`;
+
+    const geometry = mesh.geometry.clone();
+    mesh.updateMatrixWorld(true);
+    geometry.applyMatrix4(mesh.matrixWorld);
+
+    const posAttr = geometry.attributes.position;
+    const normAttr = geometry.attributes.normal;
+    const uvAttr = geometry.attributes.uv;
+    const indexAttr = geometry.index;
+
+    if (!posAttr) return;
+
+    for (let i = 0; i < posAttr.count; i++) {
+      output += `v ${posAttr.getX(i).toFixed(4)} ${posAttr.getY(i).toFixed(4)} ${posAttr.getZ(i).toFixed(4)}\n`;
+    }
+
+    if (normAttr) {
+      for (let i = 0; i < normAttr.count; i++) {
+        output += `vn ${normAttr.getX(i).toFixed(4)} ${normAttr.getY(i).toFixed(4)} ${normAttr.getZ(i).toFixed(4)}\n`;
+      }
+    }
+
+    if (uvAttr) {
+      for (let i = 0; i < uvAttr.count; i++) {
+        output += `vt ${uvAttr.getX(i).toFixed(4)} ${uvAttr.getY(i).toFixed(4)}\n`;
+      }
+    }
+
+    // ExtrudeGeometry (Texto 3D, el generador "Extrusion" de un perfil, y
+    // ahora tambien una Calcomania extruida, ver applyDecalExtrusion mas
+    // arriba) no trae indice -- cada 3 vertices SEGUIDOS ya son un triangulo
+    // completo, sin compartir nada con el siguiente. Sin este caso, antes se
+    // exportaban los vertices pero NINGUNA cara para esas figuras (serían
+    // invisibles al abrir el .obj en otro programa/la laminadora 3D).
+    const faceCount = indexAttr ? indexAttr.array.length : posAttr.count;
+    const idx = indexAttr ? (i) => indexAttr.array[i] : (i) => i;
+    for (let i = 0; i < faceCount; i += 3) {
+      const v1 = idx(i) + vertexOffset;
+      const v2 = idx(i + 1) + vertexOffset;
+      const v3 = idx(i + 2) + vertexOffset;
+      if (normAttr && uvAttr) {
+        const n1 = idx(i) + normalOffset, n2 = idx(i + 1) + normalOffset, n3 = idx(i + 2) + normalOffset;
+        const t1 = idx(i) + uvOffset, t2 = idx(i + 1) + uvOffset, t3 = idx(i + 2) + uvOffset;
+        output += `f ${v1}/${t1}/${n1} ${v2}/${t2}/${n2} ${v3}/${t3}/${n3}\n`;
+      } else if (normAttr) {
+        const n1 = idx(i) + normalOffset, n2 = idx(i + 1) + normalOffset, n3 = idx(i + 2) + normalOffset;
+        output += `f ${v1}//${n1} ${v2}//${n2} ${v3}//${n3}\n`;
+      } else {
+        output += `f ${v1} ${v2} ${v3}\n`;
+      }
+    }
+
+    vertexOffset += posAttr.count;
+    if (normAttr) normalOffset += normAttr.count;
+    if (uvAttr) uvOffset += uvAttr.count;
+    output += `\n`;
+  });
+
+  const blob = new Blob([output], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `mi-modelo-3d-${Date.now()}.obj`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+exportObjBtn.addEventListener('click', exportToOBJ);
+
+function formatByteSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return bytes + ' B';
+}
+
+function exportToFBX() {
+  const { bytes, exportedCount } = exportSceneToFBXBinary(new Map([...sceneObjects].filter(([, e]) => !isBoolOperand(e))), {
+    getLabel: (e) => getOutlinerDisplayName(e),
+    isLightKind
+  });
+  if (!exportedCount) {
+    showToast('No hay objetos visibles para exportar a FBX.', 'info');
+    return;
+  }
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `mi-modelo-3d-${Date.now()}.fbx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`FBX exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
+}
+
+if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
+
+function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`) {
+  stopRigPlay();
+  rigExportCache.clear();
+  const shown = [...objects].filter(([, e]) => !isBoolOperand(e));
+  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown)]), {
+    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : getOutlinerDisplayName(e),
+    isLightKind,
+    getSkin: stickerSkinForExport
+  });
+  if (!exportedCount) {
+    showToast('No hay objetos visibles para exportar a GLB.', 'info');
+    return;
+  }
+  const blob = new Blob([bytes], { type: 'model/gltf-binary' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${fileName.replace(/[<>:"/\\|?*]+/g, '-').trim() || 'mono'}.glb`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`GLB exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
+}
+
+if (exportGlbBtn) exportGlbBtn.addEventListener('click', () => exportToGLB());
+
+exportJsonBtn.addEventListener('click', () => {
+  const raw = prompt('Nombre del archivo para guardar en tu PC:', currentProjectName);
+  if (raw == null) return;
+  const clean = setCurrentProjectName(raw);
+  const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) }, null, 2);
+  const blob = new Blob([jsonStr], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeFile}.3dpro`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Descargado en tu PC: "${safeFile}.3dpro"`, 'success');
+});
+
+importJsonBtn.addEventListener('click', () => importJsonInput.click());
+
+importJsonInput.addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (evt) => {
+    try {
+      const parsed = JSON.parse(evt.target.result);
+      const data = parsed.data || parsed;
+      if (Array.isArray(data)) {
+        const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
+        loadProjectData(baseName, data, parsed.edgeBands);
+        openedProjectName = null;
+        showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
+      } else {
+        showToast('Archivo de proyecto no válido.', 'error');
+      }
+    } catch (err) {
+      showToast('Error al leer el archivo JSON.', 'error');
+    }
+  };
+  reader.readAsText(file);
+  importJsonInput.value = '';
+});
+
+// --- Botones "Agregar" ---
+document.querySelectorAll('.abtn, .spline-preset-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    // La Calcomania no tiene sentido "en blanco" -- pide el archivo PNG de
+    // una vez (mismo criterio que "Cargar HDRI..."), y solo se crea la
+    // figura cuando la imagen ya cargo (ver addDecalWithFile).
+    if (btn.dataset.add === 'decal') { if (decalFileInput) decalFileInput.click(); return; }
+    addPrimitive(btn.dataset.add);
+  });
+});
+
+const decalFileInput = document.getElementById('decalFileInput');
+if (decalFileInput) {
+  decalFileInput.addEventListener('change', () => {
+    const file = decalFileInput.files && decalFileInput.files[0];
+    decalFileInput.value = ''; // permite volver a elegir el MISMO archivo despues
+    if (file) addDecalWithFile(file);
+  });
+}
+
+// --- Selección por toque/click en el canvas ---
+const raycaster = new THREE.Raycaster();
+raycaster.params.Line.threshold = 6; // las Curvas/Splines ahora se ven como una linea fina -- sin esto serian casi imposibles de tocar con el dedo
+const pointer = new THREE.Vector2();
+
+// Que se elige al tocar una figura que esta dentro de grupos: un toque elige
+// el mueble entero, doble toque entra un nivel. Si ya se esta trabajando
+// adentro de un grupo, un toque elige a sus vecinas directamente.
+// Clonador y Simetria no cuentan como nivel: un toque elige la pieza (tocar
+// una copia o el espejo elige su original). Ellos se eligen en la lista.
+let lastPick = { time: 0, x: 0, y: 0 };
+function pickLevel(leafId, isDouble) {
+  const chain = [];
+  for (let e = sceneObjects.get(originalOf(leafId)); e && chain.length < 50; e = sceneObjects.get(e.parentId)) {
+    if (!isGenerator(e)) chain.unshift(e.id);
+  }
+  const at = chain.indexOf(selectedId);
+  if (at !== -1) return chain[isDouble ? Math.min(at + 1, chain.length - 1) : at];
+  const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const level = sel ? plainParentId(sel) : null;
+  const near = level != null ? chain.find(id => plainParentId(sceneObjects.get(id)) === level) : undefined;
+  return near !== undefined ? near : chain[0];
+}
+
+// La pieza original que corresponde a una pieza de una copia o de un espejo.
+function originalOf(id) {
+  for (let guard = 0; guard < 20; guard++) {
+    const genId = generatorOfCopy(id);
+    if (genId == null) return id;
+    let root = id;
+    while (sceneObjects.get(root).parentId !== genId) root = sceneObjects.get(root).parentId;
+    const srcId = generatorSourceId(sceneObjects.get(genId));
+    if (!sceneObjects.has(srcId)) return genId;
+    const twin = getSubtreeIds(srcId)[getSubtreeIds(root).indexOf(id)];
+    id = twin != null && sceneObjects.get(twin).kind === sceneObjects.get(id).kind ? twin : srcId;
+  }
+  return id;
+}
+
+// Que hay bajo el dedo o el lapiz. Una pieza le gana a la marca invisible de
+// un grupo o de una luz. Con lapiz o dedo, si el toque cae apenas afuera se
+// prueba alrededor: el canto de una tabla puede medir muy pocos pixeles.
+function pickAt(clientX, clientY, rect, cam, coarse) {
+  const all = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o));
+  const solids = all.filter(o => o.kind !== 'null').map(o => o.pickMesh);
+  const marks = all.filter(o => o.kind === 'null' && !all.some(c => c.parentId === o.id)).map(o => o.pickMesh);
+  const cast = (x, y, meshes) => {
+    pointer.x = ((x - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((y - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, cam);
+    const hit = raycaster.intersectObjects(meshes, false).find(h => h.object.userData.ownerId != null);
+    return hit ? hit.object.userData.ownerId : null;
+  };
+  // Las siluetas de un Booleano se dibujan encima: tambien se tocan primero.
+  const ghostId = boolGhosts.children.length ? cast(clientX, clientY, boolGhosts.children) : null;
+  if (ghostId != null) return ghostId;
+  // Lo que esta "para ver adentro" se atraviesa: primero se elige lo opaco.
+  const opaque = all.filter(o => o.kind !== 'null' && xrayOf(o) >= 1).map(o => o.pickMesh);
+  let id = cast(clientX, clientY, opaque);
+  if (id == null) id = cast(clientX, clientY, solids);
+  if (id == null) id = cast(clientX, clientY, marks);
+  const rings = coarse ? [6, 12] : [4];
+  for (let k = 0; id == null && k < rings.length; k++) {
+    for (let a = 0; id == null && a < 8; a++) {
+      id = cast(clientX + rings[k] * Math.cos(a * Math.PI / 4), clientY + rings[k] * Math.sin(a * Math.PI / 4), solids);
+    }
+  }
+  return id;
+}
+
+function onPick(clientX, clientY, ev, keepOnMiss) {
+  const now = ev ? ev.timeStamp : performance.now();
+  const coarse = !!ev && ev.pointerType !== 'mouse';
+  const isDouble = now - lastPick.time < (coarse ? 500 : 380) && Math.hypot(clientX - lastPick.x, clientY - lastPick.y) < (coarse ? 32 : 16);
+  lastPick = { time: now, x: clientX, y: clientY };
+  let rect, cam;
+  if (fourViewMode) {
+    const q = quadrantAt(clientX, clientY);
+    rect = quadrantRectDOM(q);
+    cam = GRID_CAMS[q];
+  } else {
+    rect = renderer.domElement.getBoundingClientRect();
+    cam = activeCamera;
+  }
+  const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
+  if (ownerId != null) {
+    if (toolMode === 'sculpt') selectObject(ownerId);
+    else {
+      const target = boolGhostMap.has(ownerId) ? ownerId : pickLevel(ownerId, isDouble); // silueta: esa pieza
+      if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
+      else { multiSelectedIds.clear(); selectObject(target); }
+    }
+  } else if (toolMode !== 'sculpt' && !keepOnMiss && cornerEntryId == null) {
+    // en modo Esculpir, tocar el fondo es para orbitar y ver otro angulo --
+    // no tiene que deseleccionar la figura que se esta esculpiendo.
+    selectObject(null);
+  }
+}
+
+// --- Esculpir (empujar / hundir / suavizar / pellizcar la superficie, como
+// un mini-ZBrush) ---
+let brushType = 'push';
+let sculptDragging = false;
+// Empujar/Hundir "fijan" la direccion en el PRIMER dab de cada trazo (ver
+// applySculptStroke) en vez de recalcularla en cada dab a partir de la
+// normal EN VIVO de cada vertice -- null significa "todavia no se fijo
+// ninguna para este trazo", se recalcula en el primer dab y se limpia al
+// soltar (pointerup) o empezar un trazo nuevo (pointerdown).
+let sculptStrokeNormal = null;
+// Ultimo punto de contacto del trazo actual, en espacio LOCAL de la figura
+// -- lo usa el pincel Arrastrar (ver applySculptStroke) para saber hacia
+// donde se movio el lapiz desde el dab anterior. null significa "todavia
+// no hay uno para este trazo" (recien empezo, o se solto el puntero).
+let sculptLastDragPoint = null;
+let pendingSculptPoint = null; // ultimo toque recibido, se aplica una vez por frame
+const adjacencyCache = new Map(); // geometry.uuid -> lista de vecinos por vertice (para el pincel de Suavizar)
+// geometry.uuid -> Int32Array "indice de vertice -> indice MAESTRO de su
+// grupo" para vertices que ocupan el MISMO lugar en la malla ORIGINAL (sin
+// esculpir todavia) -- ver getWeldMasterOf() y su uso en applySculptStroke.
+const weldGroupsCache = new Map();
+
+function getPointerRayContext(clientX, clientY) {
+  if (fourViewMode) {
+    const q = quadrantAt(clientX, clientY);
+    return { rect: quadrantRectDOM(q), cam: GRID_CAMS[q] };
+  }
+  return { rect: renderer.domElement.getBoundingClientRect(), cam: activeCamera };
+}
+
+// Anillos de puntos alrededor del cursor (en pixeles de pantalla) que se
+// prueban SOLO cuando el rayo exacto por el cursor no toca la malla -- ver
+// el comentario largo dentro de sculptRayHit.
+const SCULPT_RAY_TOLERANCE_OFFSETS = [2, 4, 6, 8].flatMap(r => [
+  [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [r, -r], [-r, r], [-r, -r]
+]);
+
+function sculptRayHit(entry, clientX, clientY, exact) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  function rayAt(px, py) {
+    pointer.x = ((px - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((py - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, cam);
+    const hits = raycaster.intersectObject(entry.mesh, false);
+    return hits.length ? hits[0] : null;
+  }
+  let hit = rayAt(clientX, clientY);
+  if (!hit && !exact) {
+    // Partes esculpidas muy finas y alargadas (cuernos, orejas estiradas al
+    // maximo) pueden quedar de solo unos pocos pixeles de ancho en
+    // pantalla -- un unico rayo exacto por el pixel del cursor las puede
+    // fallar por muy poco, aunque el cursor este visualmente encima de la
+    // figura. Andres reporto no poder "agarrar" esas puntas con el pincel
+    // en absoluto (como si el puntero pasara de largo) -- sept. 2026. Antes
+    // de rendirse, se prueba con una pequena espiral de rayos alrededor del
+    // cursor (como si el pincel tuviera un nucleo mas grueso SOLO para
+    // decidir si el trazo arranca/sigue) y se usa el primero que si pegue,
+    // en anillos de radio creciente para no "saltar" a una parte lejana de
+    // la figura por error.
+    for (let i = 0; i < SCULPT_RAY_TOLERANCE_OFFSETS.length && !hit; i++) {
+      const [dx, dy] = SCULPT_RAY_TOLERANCE_OFFSETS[i];
+      hit = rayAt(clientX + dx, clientY + dy);
+    }
+  }
+  if (!hit) return null;
+  return { point: entry.mesh.worldToLocal(hit.point.clone()), normal: hit.face.normal.clone() };
+}
+
+// Vecinos directos de cada vertice (a partir de los triangulos de la
+// geometria) -- se arma una sola vez por geometria y se reusa, para que el
+// pincel de Suavizar sea rapido (promediar solo los vecinos reales, no
+// buscar entre TODOS los vertices cada vez).
+let hairDragging = false;
+let hairPoints = []; // puntos del trazo en curso, en espacio MUNDO
+let hairRefDistance = 200; // profundidad de referencia para cuando el trazo se despega de una superficie
+let pendingHairPoint = null;
+let hairPreviewMesh = null;
+
+function nextHairPoint(clientX, clientY) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o)).map(o => o.pickMesh);
+  const hits = raycaster.intersectObjects(pickable, false);
+  if (hits.length) {
+    hairRefDistance = hits[0].distance;
+    return hits[0].point.clone();
+  }
+  const p = new THREE.Vector3();
+  raycaster.ray.at(hairRefDistance, p);
+  return p;
+}
+
+function nextSplineDraftPoint(clientX, clientY) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const normal = new THREE.Vector3(0, 1, 0);
+  if (cam.isOrthographicCamera) cam.getWorldDirection(normal);
+  const p = new THREE.Vector3();
+  return raycaster.ray.intersectPlane(new THREE.Plane(normal, 0), p) ? p : nextHairPoint(clientX, clientY);
+}
+
+function clearHairPreview() {
+  if (!hairPreviewMesh) return;
+  scene.remove(hairPreviewMesh);
+  hairPreviewMesh.geometry.dispose();
+  hairPreviewMesh.material.dispose();
+  hairPreviewMesh = null;
+}
+
+function updateHairPreview() {
+  if (hairPoints.length < 2) return;
+  const geo = buildTaperedTubeGeometry(hairPoints, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS);
+  if (!hairPreviewMesh) {
+    hairPreviewMesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: HAIR_DEFAULT_COLOR, roughness: 0.6, side: THREE.DoubleSide }));
+    scene.add(hairPreviewMesh);
+  } else {
+    hairPreviewMesh.geometry.dispose();
+    hairPreviewMesh.geometry = geo;
+  }
+}
+
+// Busca, entre las figuras YA en la escena, el Nulo compartido de Pelo (el
+// que se marco con `isHairGroup` al crearlo) -- se usa cuando `hairGroupId`
+// todavia no tiene nada en cache (recien arrancada la app) o cuando la
+// escena se acaba de reconstruir entera (deshacer/rehacer, abrir un diseño
+// guardado) y el cache viejo puede no ser valido.
+function findExistingHairGroup() {
+  for (const [id, e] of sceneObjects) {
+    if (e.kind === 'null' && e.isHairGroup) return id;
+  }
+  return null;
+}
+
+// Devuelve el id del Nulo "Pelo" compartido, creandolo la primera vez que
+// hace falta -- pedido de Andres: que los mechones no queden todos sueltos
+// al mismo nivel en el panel de Objetos ("anarquia objeto"), sino juntos en
+// una sola capa, sin que el usuario tenga que agruparlos a mano.
+function getOrCreateHairGroup() {
+  if (hairGroupId != null && sceneObjects.has(hairGroupId)) return hairGroupId;
+  const existing = findExistingHairGroup();
+  if (existing != null) { hairGroupId = existing; return existing; }
+  const nullBuilt = buildObject('null', undefined, {});
+  scene.add(nullBuilt.node);
+  const id = objIdCounter++;
+  nullBuilt.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'null', mesh: nullBuilt.node, pickMesh: nullBuilt.pickMesh,
+    visible: true, parentId: null, sculpted: false, name: 'Pelo', collapsed: false,
+    isHairGroup: true
+  });
+  hairGroupId = id;
+  return id;
+}
+
+function createHairObjectFromPoints(pts) {
+  const origin = pts[0].clone();
+  const localPoints = pts.map(p => p.clone().sub(origin));
+  const geo = buildTaperedTubeGeometry(localPoints, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS);
+  const mat = new THREE.MeshStandardMaterial({ color: HAIR_DEFAULT_COLOR, roughness: 0.6, metalness: 0.05, side: THREE.DoubleSide });
+  mat.castShadow = true; mat.receiveShadow = true;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  mesh.position.copy(origin);
+  scene.add(mesh);
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind: 'hair', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false });
+  // Meter el mechon recien creado adentro del Nulo compartido "Pelo" --
+  // attach() recalcula su transformada LOCAL para conservar la posicion en
+  // el mundo que ya tiene (la que le dio mesh.position.copy(origin) arriba),
+  // asi que esto no lo mueve ni un milimetro.
+  const groupId = getOrCreateHairGroup();
+  const groupEntry = sceneObjects.get(groupId);
+  groupEntry.mesh.attach(mesh);
+  sceneObjects.get(id).parentId = groupId;
+  return id;
+}
+
+function finishHairStroke() {
+  clearHairPreview();
+  if (hairPoints.length < 2) { hairPoints = []; return; }
+  const mainId = createHairObjectFromPoints(hairPoints);
+
+  if (symmetryXInput && symmetryXInput.checked) {
+    const symPoints = hairPoints.map(p => new THREE.Vector3(-p.x, p.y, p.z));
+    createHairObjectFromPoints(symPoints);
+  }
+
+  hairPoints = [];
+  renderLayerList();
+  selectObject(mainId);
+  pushHistory();
+}
+
+// =====================================================================
+// SPLINE / CURVA: puntos editables para armar una linea curva, base para
+// los generadores que se construyen sobre ella (Revolucion/Lathe primero;
+// Tubo/Sweep y Extrusion despues) -- el mismo concepto que "Curva" en
+// Blender o "Spline" en Cinema4D, con sus modificadores/NURBS.
+//
+// A diferencia del Pelo (un trazo continuo de una sola vez, que queda fijo
+// para siempre), el Spline es de PUNTOS DISCRETOS: cada toque agrega UN
+// punto nuevo, y una vez terminada la curva se puede volver a entrar y
+// ARRASTRAR cualquier punto para ajustarlo (bolitas, mismo estilo tactil
+// que los tiradores de redimensionar) o agregar mas puntos al final
+// tocando en el aire. Sin manijas tipo Bezier (mas simple para el dedo) --
+// la curva se suaviza sola entre puntos con Catmull-Rom, igual que ya hace
+// el Pelo por dentro.
+// =====================================================================
+let splinePoints = [];      // world-space, curva EN CONSTRUCCION (antes de "Finalizar Curva")
+let splineDraftSharp = [];  // paralelo a splinePoints: true = ese punto del trazo en construccion es esquina dura
+let splinePreviewMesh = null;
+let splineEditingId = null; // id del objeto (spline/lathe/tube/extrude) cuyos puntos se estan mostrando/editando ahora
+let activeSplinePointIndex = -1; // ultimo punto tocado/agregado (arrastrando o con "+ punto") -- a ese le aplica el toggle "Punto duro"
+const splinePointGroup = new THREE.Group();
+scene.add(splinePointGroup);
+let splinePointMeshes = [];
+const SPLINE_POINT_COLOR_FIRST = 0x88dd88;   // primer punto de la curva
+const SPLINE_POINT_COLOR_SMOOTH = 0xffcc44;  // punto liso (bisel redondo, el comportamiento de siempre)
+const SPLINE_POINT_COLOR_SHARP = 0xff6644;   // punto marcado como esquina dura (90 grados, sin curvar)
+
+// Guia del eje de Revolucion: una linea vertical punteada en X=0,Z=0 (con
+// una flechita en cada punta, como en Cinema4D) para que se entienda de un
+// vistazo "donde esta la mitad" al dibujar el perfil de una copa/florero --
+// la distancia de cada punto a ESTA linea es lo que despues se vuelve el
+// radio al aplicar Revolucion. Solo se muestra en modo Curva.
+const axisGuideGroup = new THREE.Group();
+axisGuideGroup.visible = false;
+scene.add(axisGuideGroup);
+(function buildAxisGuide() {
+  const H = 220;
+  const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -H, 0), new THREE.Vector3(0, H, 0)]);
+  const lineMat = new THREE.LineDashedMaterial({ color: 0xffb020, dashSize: 8, gapSize: 5, transparent: true, opacity: 0.85 });
+  const line = new THREE.Line(lineGeo, lineMat);
+  line.computeLineDistances();
+  axisGuideGroup.add(line);
+  const arrowMat = new THREE.MeshBasicMaterial({ color: 0xffb020 });
+  const arrowTop = new THREE.Mesh(new THREE.ConeGeometry(4.5, 14, 10), arrowMat);
+  arrowTop.position.set(0, H, 0);
+  axisGuideGroup.add(arrowTop);
+  const arrowBottom = new THREE.Mesh(new THREE.ConeGeometry(4.5, 14, 10), arrowMat);
+  arrowBottom.position.set(0, -H, 0);
+  arrowBottom.rotation.x = Math.PI;
+  axisGuideGroup.add(arrowBottom);
+})();
+function updateAxisGuideVisibility() {
+  axisGuideGroup.visible = (toolMode === 'spline');
+}
+let draggingSplinePointIndex = -1;
+const splineFinishBtn = document.getElementById('splineFinishBtn');
+const splinePointCountEl = document.getElementById('splinePointCount');
+const latheApplyBtn = document.getElementById('latheApplyBtn');
+
+// Una vez que se le aplico un generador (Revolucion/Tubo/Extrusion) a una
+// Curva, sigue guardando sus puntos editables -- por eso se puede volver a
+// entrar a tocarlos despues, no solo mientras todavia es un 'spline' sin
+// convertir. La linea guia en si (kind 'spline') tambien se puede reeditar,
+// claro.
+function canEditSplinePoints(entry) {
+  return !!(entry && entry.splinePoints && (entry.kind === 'spline' || entry.kind === 'lathe' || entry.kind === 'tube' || entry.kind === 'extrude'));
+}
+
+// Un diseño guardado ANTES de que existiera "Punto duro" (o clonado por el
+// Clonador de matriz, que no copia splineSharp -- ver cloneEntryAt) no
+// trae entry.splineSharp, o puede haber quedado mas corto/largo que
+// splinePoints tras agregar/sacar puntos en versiones viejas -- esto lo
+// arma/ajusta al vuelo (todo liso/false por defecto) antes de usarlo.
+function ensureSplineSharpArray(entry) {
+  if (!entry || !entry.splinePoints) return;
+  if (!entry.splineSharp) { entry.splineSharp = entry.splinePoints.map(() => false); return; }
+  while (entry.splineSharp.length < entry.splinePoints.length) entry.splineSharp.push(false);
+  if (entry.splineSharp.length > entry.splinePoints.length) entry.splineSharp.length = entry.splinePoints.length;
+}
+
+// La primera vez que se le aplica un generador a una Curva sin convertir,
+// su objeto en escena pasa de ser una THREE.Line/LineLoop (la guia fina)
+// a necesitar una THREE.Mesh de verdad (con caras, para poder rellenarse
+// de solido) -- esta funcion hace ese cambio de "tipo" una sola vez,
+// conservando posicion/rotacion/escala y el id del objeto. Si ya es un
+// Mesh (porque el generador se esta volviendo a aplicar en vivo, p.ej. al
+// arrastrar un punto de una Revolucion ya convertida), no hace nada.
+function ensureSolidMeshForGenerator(entry) {
+  if (entry.mesh.isMesh) return;
+  const oldMesh = entry.mesh;
+  const wasEditingTransform = (transform.object === oldMesh);
+  const mesh = new THREE.Mesh(
+    new THREE.BufferGeometry(),
+    new THREE.MeshStandardMaterial({
+      color: (oldMesh.material && oldMesh.material.color) ? oldMesh.material.color.getHex() : SPLINE_DEFAULT_COLOR,
+      roughness: 0.4, metalness: 0.05, side: THREE.DoubleSide
+    })
+  );
+  mesh.position.copy(oldMesh.position);
+  mesh.quaternion.copy(oldMesh.quaternion);
+  mesh.scale.copy(oldMesh.scale);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  mesh.userData.ownerId = entry.id;
+  if (wasEditingTransform) transform.detach();
+  scene.add(mesh);
+  scene.remove(oldMesh);
+  oldMesh.geometry.dispose();
+  if (oldMesh.material) oldMesh.material.dispose();
+  entry.mesh = mesh;
+  entry.pickMesh = mesh;
+}
+
+function clearSplinePreview() {
+  if (!splinePreviewMesh) return;
+  scene.remove(splinePreviewMesh);
+  splinePreviewMesh.geometry.dispose();
+  splinePreviewMesh.material.dispose();
+  splinePreviewMesh = null;
+}
+
+// Si esta prendido "Cerrar Curva" mientras se dibuja el trazo nuevo (antes
+// de "Finalizar Curva"), la vista previa ya se ve como loop cerrado -- se
+// resetea cada vez que se arranca un trazo nuevo.
+let splineDraftClosed = false;
+const splineClosedCheck = document.getElementById('splineClosedCheck');
+// El toggle "📐 Punto duro (90°)" -- ver syncSplineSharpCheckbox mas abajo.
+const splineSharpCheck = document.getElementById('splineSharpCheck');
+
+// --- Deshacer/rehacer MIENTRAS SE DIBUJA un trazo nuevo (antes de
+// "Finalizar Curva") -- pedido explicito: "falta que pueda deshacer... al
+// crear puntos de spline". Es un historial APARTE del historial general de
+// la escena (history/historyIndex, mas arriba): mientras se dibuja todavia
+// no existe ningun objeto en sceneObjects para snapshotear -- splinePoints/
+// splineDraftSharp/splineDraftClosed son solo variables sueltas en memoria
+// hasta que se aprieta "Finalizar Curva". Se guarda una copia de las 3 en
+// cada paso (agregar un punto, arrastrar uno existente, marcarlo duro/liso,
+// cerrar la curva) y deshacer/rehacer solo restaura esa copia -- no toca
+// para nada el historial general ni ningun objeto real de la escena.
+let splineDraftHistory = [];
+let splineDraftHistoryIndex = -1;
+function cloneSplineDraftState() {
+  return {
+    points: splinePoints.map(p => p.clone()),
+    sharp: splineDraftSharp.slice(),
+    closed: splineDraftClosed,
+    activeIndex: activeSplinePointIndex // que punto quedaba seleccionado en ESE momento (para el toggle Punto duro)
+  };
+}
+function pushSplineDraftHistory() {
+  splineDraftHistory = splineDraftHistory.slice(0, splineDraftHistoryIndex + 1);
+  splineDraftHistory.push(cloneSplineDraftState());
+  splineDraftHistoryIndex = splineDraftHistory.length - 1;
+  updateHistoryButtons();
+}
+function restoreSplineDraftState(state) {
+  splinePoints = state.points.map(p => p.clone());
+  splineDraftSharp = state.sharp.slice();
+  splineDraftClosed = state.closed;
+  // El punto activo (para el toggle Punto duro) se restaura tal cual estaba
+  // en ESE paso -- si simplemente se pusiera "el ultimo punto" aca, deshacer/
+  // rehacer despues de haber tocado/arrastrado un punto que NO es el ultimo
+  // dejaria el toggle apuntando al punto equivocado.
+  activeSplinePointIndex = (typeof state.activeIndex === 'number') ? state.activeIndex : splinePoints.length - 1;
+  if (splineClosedCheck) splineClosedCheck.checked = splineDraftClosed;
+  updateSplinePreview();
+  syncSplineSharpCheckbox();
+  updateHistoryButtons();
+}
+// Deshacer: si todavia no habia ningun paso previo guardado (por ejemplo,
+// se deshace justo despues del primerisimo punto), vacia el trazo del todo
+// -- es lo mas intuitivo ("deshacer" en el primer paso vuelve a foja cero,
+// igual que en cualquier editor). OJO: splineDraftHistory NO se vacia aca
+// (queda con sus pasos guardados) para que "rehacer" despues pueda volver a
+// traer el primer punto -- solo se resetea el INDICE a -1.
+function undoSplineDraft() {
+  if (splineDraftHistoryIndex <= 0) {
+    splineDraftHistoryIndex = -1;
+    splinePoints = [];
+    splineDraftSharp = [];
+    splineDraftClosed = false;
+    activeSplinePointIndex = -1;
+    if (splineClosedCheck) splineClosedCheck.checked = false;
+    updateSplinePreview();
+    syncSplineSharpCheckbox();
+    updateHistoryButtons();
+    return;
+  }
+  splineDraftHistoryIndex--;
+  restoreSplineDraftState(splineDraftHistory[splineDraftHistoryIndex]);
+}
+function redoSplineDraft() {
+  if (splineDraftHistoryIndex >= splineDraftHistory.length - 1) return;
+  splineDraftHistoryIndex++;
+  restoreSplineDraftState(splineDraftHistory[splineDraftHistoryIndex]);
+}
+
+// Mientras se esta dibujando (antes de "Finalizar Curva"), se ve una
+// bolita por cada punto ya puesto -- antes solo se veia la LINEA
+// conectando todo, y era dificil saber donde habia quedado cada toque
+// exacto ("parece que haces a ciegas", reportado). Reusa el mismo grupo/
+// arreglo que refreshSplinePointHandles (splinePointGroup/splinePointMeshes)
+// porque nunca coinciden en el tiempo: esto se usa mientras se dibuja un
+// trazo nuevo (splineEditingId todavia null), lo otro mientras se edita
+// una curva ya existente.
+function refreshDraftPointHandles() {
+  clearSplinePointHandles();
+  splinePoints.forEach((p, i) => {
+    const sharp = !!splineDraftSharp[i];
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(6, 10, 8),
+      new THREE.MeshBasicMaterial({ color: i === 0 ? SPLINE_POINT_COLOR_FIRST : (sharp ? SPLINE_POINT_COLOR_SHARP : SPLINE_POINT_COLOR_SMOOTH), depthTest: false })
+    );
+    mesh.renderOrder = 999;
+    mesh.position.copy(p); // splinePoints ya esta en espacio MUNDO mientras se dibuja
+    mesh.userData.pointIndex = i;
+    splinePointGroup.add(mesh);
+    splinePointMeshes.push(mesh);
+  });
+}
+
+function updateSplinePreview() {
+  if (splinePointCountEl) splinePointCountEl.textContent = splinePoints.length + ' punto' + (splinePoints.length === 1 ? '' : 's');
+  refreshDraftPointHandles();
+  if (splinePoints.length < 2) return;
+  const geo = buildSplineLineGeometry(splinePoints, splineDraftClosed, splineDraftSharp);
+  if (!splinePreviewMesh) {
+    splinePreviewMesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
+    scene.add(splinePreviewMesh);
+  } else {
+    splinePreviewMesh.geometry.dispose();
+    splinePreviewMesh.geometry = geo;
+  }
+}
+
+function createSplineObjectFromPoints(pts, closed, sharp) {
+  const origin = pts[0].clone();
+  const localPoints = pts.map(p => p.clone().sub(origin));
+  const sharpCopy = pts.map((_, i) => !!(sharp && sharp[i]));
+  const geo = buildSplineLineGeometry(localPoints, closed, sharpCopy);
+  const mesh = buildSplineLineObject(geo, SPLINE_DEFAULT_COLOR);
+  mesh.position.copy(origin);
+  scene.add(mesh);
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, splinePoints: localPoints, closed: !!closed, splineSharp: sharpCopy });
+  return id;
+}
+
+function finishSplineDraw() {
+  clearSplinePreview();
+  if (splinePoints.length < 2) { splinePoints = []; splineDraftSharp = []; splineDraftClosed = false; splineDraftHistory = []; splineDraftHistoryIndex = -1; if (splineClosedCheck) splineClosedCheck.checked = false; updateSplinePreview(); if (splinePointCountEl) splinePointCountEl.textContent = ''; return; }
+  const id = createSplineObjectFromPoints(splinePoints, splineDraftClosed, splineDraftSharp);
+  splinePoints = [];
+  splineDraftSharp = [];
+  splineDraftClosed = false;
+  // Se resetea el historial del trazo ya terminado -- si no, el PROXIMO
+  // trazo nuevo heredaria pasos de deshacer que ya no tienen sentido (serian
+  // de una curva distinta, ya convertida en objeto real).
+  splineDraftHistory = [];
+  splineDraftHistoryIndex = -1;
+  if (splineClosedCheck) splineClosedCheck.checked = false;
+  if (splinePointCountEl) splinePointCountEl.textContent = '';
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+  // OJO: antes esto llamaba a startSplinePointEdit(id) para "dejar los
+  // puntos listos para ajustar de una". El problema (reportado: "no me
+  // finaliza la curva") es que mientras splineEditingId siga apuntando a
+  // ESTA curva, el pointerdown de mas abajo (linea ~3482) sigue agregando
+  // cada toque nuevo COMO PUNTO DE LA MISMA CURVA en vez de arrancar la
+  // curva siguiente -- entonces nunca se podia "terminar" y arrancar otra.
+  // Por eso ahora se llama a stopSplinePointEdit(): la curva queda
+  // terminada y el proximo toque arranca un trazo nuevo. Para volver a
+  // tocar los puntos de ESTA curva mas adelante, se la selecciona (panel
+  // de capas) y se vuelve a apretar la herramienta Curva -- eso ya entra
+  // solo en modo edicion de puntos (ver setMode('spline') mas abajo).
+  stopSplinePointEdit();
+}
+if (splineFinishBtn) splineFinishBtn.addEventListener('click', finishSplineDraw);
+
+// --- Edicion de los puntos de un Spline ya creado (o de una Revolucion/
+// Tubo/Extrusion generados a partir de uno) ---
+function clearSplinePointHandles() {
+  splinePointMeshes.forEach(m => { splinePointGroup.remove(m); m.geometry.dispose(); m.material.dispose(); });
+  splinePointMeshes = [];
+}
+
+function refreshSplinePointHandles() {
+  clearSplinePointHandles();
+  if (splineEditingId == null) return;
+  const entry = sceneObjects.get(splineEditingId);
+  if (!canEditSplinePoints(entry)) { splineEditingId = null; return; }
+  ensureSplineSharpArray(entry);
+  entry.mesh.updateMatrixWorld(true);
+  entry.splinePoints.forEach((p, i) => {
+    const world = p.clone().applyMatrix4(entry.mesh.matrixWorld);
+    const sharp = !!entry.splineSharp[i];
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(6, 10, 8),
+      new THREE.MeshBasicMaterial({ color: i === 0 ? SPLINE_POINT_COLOR_FIRST : (sharp ? SPLINE_POINT_COLOR_SHARP : SPLINE_POINT_COLOR_SMOOTH), depthTest: false })
+    );
+    mesh.renderOrder = 999;
+    mesh.position.copy(world);
+    mesh.userData.pointIndex = i;
+    splinePointGroup.add(mesh);
+    splinePointMeshes.push(mesh);
+  });
+}
+
+function startSplinePointEdit(id) {
+  splineEditingId = id;
+  activeSplinePointIndex = -1;
+  refreshSplinePointHandles();
+  syncSplineClosedCheckbox();
+  syncSplineSharpCheckbox();
+  updateHistoryButtons(); // entrar a editar una curva ya existente sale del "modo trazo nuevo" -- deshacer/rehacer vuelven a ser los del historial general
+}
+
+function stopSplinePointEdit() {
+  splineEditingId = null;
+  activeSplinePointIndex = -1;
+  clearSplinePointHandles();
+  syncSplineClosedCheckbox();
+  syncSplineSharpCheckbox();
+  updateHistoryButtons();
+}
+
+// El toggle "🔒 Cerrar Curva" refleja/edita distintas cosas segun el
+// contexto: el trazo NUEVO en construccion (splineDraftClosed), una Curva
+// ya creada sin convertir todavia (entry.closed), o queda deshabilitado
+// si se estan editando los puntos de una Revolucion/Tubo/Extrusion ya
+// generados (ahi "cerrar" ya no tiene efecto -- el generador ya decidio
+// eso al convertir la curva).
+function syncSplineClosedCheckbox() {
+  if (!splineClosedCheck) return;
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (entry && entry.kind === 'spline') {
+      splineClosedCheck.disabled = false;
+      splineClosedCheck.checked = !!entry.closed;
+      return;
+    }
+    splineClosedCheck.disabled = true;
+    splineClosedCheck.checked = false;
+    return;
+  }
+  splineClosedCheck.disabled = false;
+  splineClosedCheck.checked = splineDraftClosed;
+}
+if (splineClosedCheck) splineClosedCheck.addEventListener('change', () => {
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (entry && entry.kind === 'spline') {
+      entry.closed = splineClosedCheck.checked;
+      rebuildSplineGeometry(entry);
+      pushHistory();
+      return;
+    }
+  }
+  splineDraftClosed = splineClosedCheck.checked;
+  updateSplinePreview();
+  pushSplineDraftHistory();
+});
+
+// El toggle "📐 Punto duro (90°)" aplica al ULTIMO punto tocado/agregado
+// (activeSplinePointIndex), no a la curva entera como "Cerrar Curva" --
+// cada punto tiene su propio bisel liso/duro. A diferencia de "Cerrar
+// Curva", esto SI tiene sentido para Revolucion/Tubo/Extrusion ya
+// convertidos (el perfil sigue siendo el mismo, solo cambia si se
+// redondea o no en ese punto) -- por eso usa canEditSplinePoints en vez
+// de exigir kind==='spline'. Se deshabilita solo si no hay ningun punto
+// activo todavia (recien entrando a editar, antes de tocar/agregar uno).
+function syncSplineSharpCheckbox() {
+  if (!splineSharpCheck) return;
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (entry && canEditSplinePoints(entry) && activeSplinePointIndex >= 0) {
+      ensureSplineSharpArray(entry);
+      splineSharpCheck.disabled = false;
+      splineSharpCheck.checked = !!entry.splineSharp[activeSplinePointIndex];
+      return;
+    }
+    splineSharpCheck.disabled = true;
+    splineSharpCheck.checked = false;
+    return;
+  }
+  // Todavia dibujando el trazo nuevo: aplica al ultimo punto puesto.
+  if (activeSplinePointIndex >= 0 && activeSplinePointIndex < splineDraftSharp.length) {
+    splineSharpCheck.disabled = false;
+    splineSharpCheck.checked = !!splineDraftSharp[activeSplinePointIndex];
+    return;
+  }
+  splineSharpCheck.disabled = true;
+  splineSharpCheck.checked = false;
+}
+if (splineSharpCheck) splineSharpCheck.addEventListener('change', () => {
+  if (activeSplinePointIndex < 0) return;
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (!entry || !canEditSplinePoints(entry)) return;
+    ensureSplineSharpArray(entry);
+    entry.splineSharp[activeSplinePointIndex] = splineSharpCheck.checked;
+    regenerateEntryFromPoints(entry);
+    refreshSplinePointHandles();
+    pushHistory();
+    return;
+  }
+  if (activeSplinePointIndex < splineDraftSharp.length) {
+    splineDraftSharp[activeSplinePointIndex] = splineSharpCheck.checked;
+    updateSplinePreview();
+    pushSplineDraftHistory();
+  }
+});
+
+// Solo tiene sentido para una curva TODAVIA SIN CONVERTIR (kind 'spline'):
+// vuelve a armar su linea guia. Si ya se le aplico un generador, hay que
+// rehacer ESE generador en cambio -- ver regenerateEntryFromPoints().
+function rebuildSplineGeometry(entry) {
+  ensureSplineSharpArray(entry);
+  const geo = buildSplineLineGeometry(entry.splinePoints, entry.closed, entry.splineSharp);
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = geo;
+}
+
+// Punto unico por el que pasan drag/agregar/sacar un punto: si la curva ya
+// es una Revolucion/Tubo/Extrusion, hay que volver a correr ESE generador
+// (con los mismos parametros que ya tenia) para que el solido seonga al
+// dia; si todavia es una guia sin convertir, alcanza con rehacer la linea.
+function regenerateEntryFromPoints(entry) {
+  if (entry.kind === 'lathe') { applyLathe(entry, entry.latheSegments); }
+  else if (entry.kind === 'tube') { applyTube(entry, entry.tubeRootRadius, entry.tubeTipRadius, entry.tubeRadialSegments); }
+  else if (entry.kind === 'extrude') { applyExtrude(entry, entry.extrudeDepth, entry.extrudeBevel, entry.extrudeBevelSize); }
+  else { rebuildSplineGeometry(entry); }
+  // Cualquier cambio de forma en esta curva (arrastrar/agregar/sacar un
+  // punto, Punto duro, Cerrar curva, o el propio slider del generador de
+  // arriba) tiene que actualizar tambien cualquier Texto 3D "adaptado" a
+  // ella -- ver layoutTextOnSpline.
+  relayoutTextsAttachedTo(entry.id);
+}
+
+let splineDragging = false;
+// Plano de arrastre fijado al empezar a tocar un punto -- ver comentario
+// dentro de startSplinePointDrag.
+let splineDragPlane = null;
+function startSplinePointDrag(mesh, cam) {
+  draggingSplinePointIndex = mesh.userData.pointIndex;
+  activeSplinePointIndex = mesh.userData.pointIndex; // ese punto queda "activo" para el toggle de Punto duro
+  syncSplineSharpCheckbox();
+  splineDragging = true;
+  orbit.enabled = false;
+  // Se fija un plano que pasa por la posicion ACTUAL del punto, de frente
+  // a la camara activa en este instante -- en una vista ortografica
+  // (Izquierda/Frente/Arriba) ese plano coincide EXACTO con el plano de
+  // esa vista, asi arrastrar el punto solo lo mueve "arriba/abajo" o "al
+  // lado" (las 2 direcciones que se ven en pantalla), nunca de golpe
+  // hacia adelante/atras de la pantalla. Antes se reusaba el mismo
+  // raycast que usa Pelo (nextHairPoint), pensado para PEGARSE a
+  // cualquier superficie que el rayo encuentre en el medio -- una vez
+  // que la curva ya es un solido de verdad (Revolucion/Tubo/Extrusion),
+  // su propio bulto quedaba en el medio del rayo y el punto saltaba a
+  // esa superficie en vez de moverse parejo (reportado: "se mueven por
+  // todos lados").
+  const camForPlane = cam || (fourViewMode ? GRID_CAMS[activeQuadrant] : activeCamera);
+  const camDir = new THREE.Vector3();
+  camForPlane.getWorldDirection(camDir);
+  splineDragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, mesh.position);
+}
+
+function onSplinePointDrag(clientX, clientY) {
+  if (draggingSplinePointIndex < 0 || !splineDragPlane) return;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const worldPoint = new THREE.Vector3();
+  if (!raycaster.ray.intersectPlane(splineDragPlane, worldPoint)) return; // camara casi de canto contra el plano -- no deberia pasar en la practica
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (!entry) return;
+    const local = entry.mesh.worldToLocal(worldPoint);
+    entry.splinePoints[draggingSplinePointIndex].copy(local);
+    regenerateEntryFromPoints(entry);
+    refreshSplinePointHandles();
+    return;
+  }
+  // Arrastrando un punto YA PUESTO de un trazo NUEVO todavia sin terminar
+  // (splineEditingId sigue null): splinePoints ya esta en espacio MUNDO
+  // mientras se dibuja, asi que se copia el punto de interseccion directo,
+  // sin pasar por worldToLocal (eso es solo para objetos ya creados con su
+  // propia matriz de transformacion).
+  if (draggingSplinePointIndex < splinePoints.length) {
+    splinePoints[draggingSplinePointIndex].copy(worldPoint);
+    updateSplinePreview();
+  }
+}
+
+function stopSplinePointDrag() {
+  if (draggingSplinePointIndex < 0) return;
+  const wasEditingExisting = (splineEditingId != null);
+  draggingSplinePointIndex = -1;
+  splineDragging = false;
+  splineDragPlane = null;
+  orbit.enabled = true;
+  if (wasEditingExisting) pushHistory();
+  else pushSplineDraftHistory();
+}
+
+// Doble toque sobre una bolita de un punto YA PUESTO de un trazo NUEVO
+// todavia sin terminar (splineEditingId sigue null) -- mismo gesto y misma
+// regla (no dejar menos de 2 puntos) que removeSplinePointAt, pero sobre el
+// trazo en construccion en vez de sobre un objeto ya creado.
+function removeDraftPointAt(index) {
+  if (splinePoints.length <= 2) return;
+  splinePoints.splice(index, 1);
+  splineDraftSharp.splice(index, 1);
+  activeSplinePointIndex = -1; // los indices se corrieron
+  updateSplinePreview();
+  syncSplineSharpCheckbox();
+  pushSplineDraftHistory();
+}
+
+function removeSplinePointAt(entry, index) {
+  if (entry.splinePoints.length <= 2) return; // no dejar una curva con menos de 2 puntos
+  entry.splinePoints.splice(index, 1);
+  if (entry.splineSharp) entry.splineSharp.splice(index, 1);
+  activeSplinePointIndex = -1; // los indices se corrieron -- no queda claro cual "seguia siendo" el mismo punto
+  regenerateEntryFromPoints(entry);
+  refreshSplinePointHandles();
+  syncSplineSharpCheckbox();
+  pushHistory();
+}
+
+// Tocar: si se toca una bolita existente, arranca el arrastre de ese punto;
+// si no hay ninguna bolita tocada pero se esta editando una curva ya
+// creada, el toque AGREGA un punto nuevo al final; si no hay ninguna curva
+// en edicion, el toque agrega un punto al trazo NUEVO que se esta armando.
+// Ojo: las bolitas SOLO son tocables (arrastrables) mientras se esta
+// EDITANDO una curva ya existente (splineEditingId != null) -- mientras
+// se esta DIBUJANDO un trazo nuevo tambien se ven bolitas (ver
+// refreshDraftPointHandles, para no "dibujar a ciegas"), pero son solo
+// una referencia visual: tocar cerca de una de ellas sigue agregando el
+// siguiente punto del trazo, no la arrastra.
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'spline' || e.target !== renderer.domElement) return;
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  // Las bolitas ahora son tocables/arrastrables tanto editando una curva ya
+  // existente COMO mientras se dibuja un trazo nuevo -- pedido explicito:
+  // "poder seleccionar puntos ya hechos para editar posicion o dejarlo
+  // punto duro" (antes esto solo funcionaba despues de "Finalizar Curva").
+  const hits = raycaster.intersectObjects(splinePointMeshes, false);
+  if (hits.length > 0) {
+    e.stopPropagation();
+    startSplinePointDrag(hits[0].object, cam);
+    return;
+  }
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (entry) { addSplinePointAtEndFromScreen(entry, e.clientX, e.clientY); return; }
+  }
+  const p = nextSplineDraftPoint(e.clientX, e.clientY);
+  splinePoints.push(p);
+  splineDraftSharp.push(false);
+  activeSplinePointIndex = splinePoints.length - 1; // el punto recien puesto queda "activo" para el toggle de Punto duro
+  syncSplineSharpCheckbox();
+  updateSplinePreview();
+  pushSplineDraftHistory();
+}, { capture: true });
+
+function addSplinePointAtEndFromScreen(entry, clientX, clientY) {
+  // Mismo criterio que arrastrar un punto (ver startSplinePointDrag): el
+  // punto nuevo se agrega sobre el plano de cara a la camara actual que
+  // pasa por el ULTIMO punto ya existente, no sobre lo primero que el
+  // rayo encuentre -- asi sigue en el mismo plano "chato" que el resto
+  // del perfil en vez de pegarse a la superficie del propio solido.
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  entry.mesh.updateMatrixWorld(true);
+  const lastLocal = entry.splinePoints[entry.splinePoints.length - 1];
+  const refWorld = lastLocal ? lastLocal.clone().applyMatrix4(entry.mesh.matrixWorld) : entry.mesh.getWorldPosition(new THREE.Vector3());
+  const camDir = new THREE.Vector3();
+  cam.getWorldDirection(camDir);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, refWorld);
+  const worldPoint = new THREE.Vector3();
+  if (!raycaster.ray.intersectPlane(plane, worldPoint)) return;
+  const local = entry.mesh.worldToLocal(worldPoint);
+  entry.splinePoints.push(local);
+  ensureSplineSharpArray(entry);
+  activeSplinePointIndex = entry.splinePoints.length - 1; // el punto recien agregado queda "activo" para el toggle de Punto duro
+  regenerateEntryFromPoints(entry);
+  refreshSplinePointHandles();
+  syncSplineSharpCheckbox();
+  pushHistory();
+}
+
+// Doble toque sobre una bolita: saca ese punto de la curva (si quedan mas
+// de 2). Mismo gesto que "borrar" en la mayoria de editores de curvas --
+// funciona tanto editando una curva ya existente como sobre un trazo nuevo
+// todavia sin terminar.
+wrap.addEventListener('dblclick', (e) => {
+  if (toolMode !== 'spline') return;
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const hits = raycaster.intersectObjects(splinePointMeshes, false);
+  if (hits.length === 0) return;
+  const idx = hits[0].object.userData.pointIndex;
+  if (splineEditingId != null) {
+    const entry = sceneObjects.get(splineEditingId);
+    if (entry) removeSplinePointAt(entry, idx);
+    return;
+  }
+  removeDraftPointAt(idx);
+});
+
+// =====================================================================
+// GENERADOR: REVOLUCION / LATHE -- convierte la curva en un solido
+// girandola 360 grados, igual que "Lathe NURBS" en Cinema4D o el
+// modificador "Screw"/spin en Blender: sirve para copas, floreros,
+// cuencos, botellas -- cualquier figura que sea igual mirada desde
+// cualquier lado alrededor de un eje vertical.
+// La distancia de cada punto al eje Y (hypot(x,z), sin importar si la
+// curva se dibujo en la vista Frente o Izquierda) se usa como radio, y su
+// altura (y) como la altura del perfil -- se ordenan de abajo hacia
+// arriba, que es como three.js espera el perfil de un LatheGeometry.
+// =====================================================================
+// Reporte de Andres con una captura de Cinema4D: un perfil en zigzag (sube
+// y baja MAS de una vez, como una corona/engranaje visto de costado) salia
+// como anillos chatos apilados uno arriba del otro, no como una superficie
+// continua zigzagueante -- muy distinto de lo que hace Cinema4D con el
+// mismo perfil.
+//
+// Causa: esta funcion ORDENABA los puntos por altura (`sort by y`) antes
+// de armar el perfil -- eso da por sentado que la Curva siempre se dibuja
+// de abajo hacia arriba (o de arriba hacia abajo) SIN volver nunca para
+// atras, que es el caso mas comun (el pie y el cuello de un florero, por
+// ejemplo) pero no el unico: un perfil real de Revolucion es un CAMINO
+// (como en Cinema4D), no una funcion de altura, y puede zigzaguear subiendo
+// y bajando cuantas veces haga falta (una corona, un tornillo, un perfil
+// con varias muescas). Reordenar por altura destruye ese camino: dos
+// puntos que deberian conectarse consecutivos (por ejemplo, "baja y
+// despues sube") pueden terminar lejos uno del otro en el arreglo
+// reordenado, y lo que se arma en cambio son anillos chatos aislados en
+// cada altura -- exactamente el "queda apilado en capas" de la captura.
+// `THREE.LatheGeometry` en si NO pide que los puntos vengan ordenados por
+// altura -- solo conecta el arreglo en el ORDEN que se le da, sea cual sea
+// (ver su propia documentacion: solo pide radio > 0), asi que alcanza con
+// dejar de ordenar y usar el camino tal cual se dibujo.
+function latheProfileFromPoints(points) {
+  const profile = points.map(p => new THREE.Vector2(Math.max(0.01, Math.hypot(p.x, p.z)), p.y));
+  // Lo unico que sigue haciendo falta separar es un tramo que cae EXACTO a
+  // la misma altura que el punto anterior (un escalon recto de verdad,
+  // como en la arandela con hendidura) -- ahi si, LatheGeometry no arma
+  // bien un radio "saltando" sin ningun cambio de altura entre dos puntos
+  // consecutivos. Se separa por una fraccion de mm en la misma direccion
+  // en la que ya venia yendo el perfil (hacia arriba si el anterior tambien
+  // subia o es el primer punto, hacia abajo si el anterior bajaba), para
+  // no forzar el perfil entero a subir de mas cuando en realidad venia
+  // bajando (el bug de la version anterior de esta funcion).
+  for (let i = 1; i < profile.length; i++) {
+    if (profile[i].y === profile[i - 1].y) {
+      const goingDown = i >= 2 && profile[i - 1].y < profile[i - 2].y;
+      profile[i].y += goingDown ? -0.01 : 0.01;
+    }
+  }
+  // Reporte de Andres (capturas con Cinema4D/Blender de referencia): con un
+  // perfil zigzagueante mas elaborado ("tipo casco"), la Revolucion salia
+  // con un hueco/media luna oscura bien visible -- "queda abierto?". La
+  // malla en si NO tenia ningun agujero real (se verifico contando bordes
+  // libres: 0 en todos los casos), asi que el hueco no era un agujero de
+  // verdad sino caras que quedaban del lado de ADENTRO -- invisibles contra
+  // la luz porque el material usa material.side = FrontSide (una sola
+  // cara).
+  //
+  // La causa real: `THREE.LatheGeometry` arma la normal (tanto la analitica
+  // propia como la que se recalcula despues con computeVertexNormals) de
+  // forma tal que SOLO da "hacia afuera" cuando el camino se recorre en una
+  // direccion global fija (de abajo hacia arriba) -- si el camino se
+  // recorre en la direccion contraria (de arriba hacia abajo, por ejemplo
+  // si Andres dibujo el casco empezando por la punta de arriba y bajando
+  // hasta el borde, como es natural para esa forma), TODA la superficie
+  // lateral sale con la normal invertida, y con FrontSide se vuelve
+  // invisible desde afuera en las zonas donde no hay otra cara "tapando"
+  // por detras -- eso es exactamente la media luna oscura reportada, no un
+  // agujero real. Se confirmo armando el mismo perfil y comparando el signo
+  // de la normal contra la direccion radial (hacia afuera del eje): con el
+  // camino dibujado "de arriba hacia abajo" salia invertido en 297 de 330
+  // vertices del lateral; invirtiendo nada mas el ARREGLO completo (sin
+  // tocar el zigzag interno, que ya viene bien separado arriba) los 330
+  // salen con la normal apuntando bien hacia afuera.
+  //
+  // La solucion: normalizar la DIRECCION GLOBAL del camino a "de abajo
+  // hacia arriba" (el mismo sentido que siempre asumio el codigo viejo al
+  // ordenar por altura, pero ahora sin tocar el ORDEN/zigzag interno de los
+  // puntos -- solo se decide si hace falta leer el arreglo entero al
+  // reves). Se compara el promedio de altura de la primera mitad del
+  // camino contra la segunda mitad (mas robusto que comparar solo el
+  // primer y ultimo punto, por si esos 2 puntos puntuales quedan a la
+  // misma altura por casualidad) -- si la segunda mitad promedia MAS BAJO
+  // que la primera, el camino se dibujo "al reves" y se invierte el
+  // arreglo completo antes de devolverlo. Cinema4D y Blender no tienen este
+  // problema porque sus herramientas de Lathe/Spin recalculan la normal de
+  // cada cara a partir de la geometria real (independiente de en que
+  // direccion se dibujo el perfil) -- por eso con la MISMA curva ahi salia
+  // bien y en la nuestra no.
+  if (profile.length > 1) {
+    const half = Math.floor(profile.length / 2);
+    let sumFirst = 0, sumLast = 0;
+    for (let i = 0; i < half; i++) sumFirst += profile[i].y;
+    for (let i = profile.length - half; i < profile.length; i++) sumLast += profile[i].y;
+    if ((sumLast / half) < (sumFirst / half)) profile.reverse();
+  }
+  return profile;
+}
+
+// Junta varias BufferGeometry INDEXADAS en una sola (posiciones, normales,
+// UV e indices, todo desplazado correctamente) -- version chica hecha a
+// mano en vez de importar el modulo entero de BufferGeometryUtils, ya que
+// solo hace falta para este caso puntual (pegarle las tapas al Lathe).
+function mergeIndexedGeometries(geometries) {
+  const positions = [], normals = [], uvs = [], indices = [];
+  let vertexOffset = 0;
+  for (const g of geometries) {
+    const posAttr = g.getAttribute('position');
+    const normAttr = g.getAttribute('normal');
+    const uvAttr = g.getAttribute('uv');
+    for (let i = 0; i < posAttr.count; i++) {
+      positions.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+      if (normAttr) normals.push(normAttr.getX(i), normAttr.getY(i), normAttr.getZ(i));
+      if (uvAttr) uvs.push(uvAttr.getX(i), uvAttr.getY(i));
+    }
+    const idx = g.getIndex();
+    if (idx) {
+      for (let i = 0; i < idx.count; i++) indices.push(idx.getX(i) + vertexOffset);
+    } else {
+      for (let i = 0; i < posAttr.count; i++) indices.push(i + vertexOffset);
+    }
+    vertexOffset += posAttr.count;
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  if (normals.length === positions.length) merged.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  if (uvs.length === (positions.length / 3) * 2) merged.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  merged.setIndex(indices);
+  return merged;
+}
+
+// Disco chato que tapa una punta del Lathe (arriba o abajo) -- un abanico
+// de triangulos desde el centro (0, y, 0) hasta el circulo de radio "radius"
+// a esa altura, con la misma cantidad de divisiones ("segs") que el
+// costado para que se vea prolijo. "facingUp" decide para que lado mira
+// (arriba=+Y, abajo=-Y) -- afecta tanto la normal como el orden de los
+// vertices de cada triangulo (si el orden no coincide con la normal, esa
+// cara queda invisible de ese lado con material.side=FrontSide).
+function buildLatheCapGeometry(radius, y, segs, facingUp) {
+  const positions = [0, y, 0];
+  const normals = [0, facingUp ? 1 : -1, 0];
+  const uvs = [0.5, 0.5];
+  for (let i = 0; i <= segs; i++) {
+    const theta = (i / segs) * Math.PI * 2;
+    const x = Math.cos(theta) * radius, z = Math.sin(theta) * radius;
+    positions.push(x, y, z);
+    normals.push(0, facingUp ? 1 : -1, 0);
+    uvs.push(0.5 + Math.cos(theta) * 0.5, 0.5 + Math.sin(theta) * 0.5);
+  }
+  const indices = [];
+  for (let i = 1; i <= segs; i++) {
+    const center = 0, a = i, b = i + 1;
+    if (facingUp) indices.push(center, b, a); else indices.push(center, a, b);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
+function applyLathe(entry, segments) {
+  // Acepta tanto una curva sin convertir todavia ('spline', la primera vez
+  // que se aplica el generador) como una ya convertida ('lathe', cuando
+  // el slider de "Segmentos" en Atributos la vuelve a generar en vivo con
+  // otro valor) -- ambas conservan splinePoints para poder rehacerla.
+  if (!entry || (entry.kind !== 'spline' && entry.kind !== 'lathe') || !entry.splinePoints || entry.splinePoints.length < 2) return;
+  // El "radio" de cada punto del perfil tiene que medirse desde el EJE DE
+  // VERDAD (la linea guia vertical, siempre fija en X=0/Z=0 del mundo,
+  // vista mientras se dibuja) -- no desde donde cayo el PRIMER toque al
+  // dibujar la curva, que es el origen que usa entry.splinePoints (estan
+  // en espacio LOCAL, relativos a entry.mesh.position). Si el primer punto
+  // no fue puesto exactamente sobre el eje -- por ejemplo una arandela
+  // donde NINGUNA punta del perfil toca el eje, el caso que reporto Andres
+  // comparando con Cinema4D -- el radio quedaba mal calculado (la distancia
+  // al PRIMER PUNTO, no al eje), y la Revolucion salia colapsada/aplastada
+  // ("sin cuerpo, queda plano plano"). Se recentra una sola vez, la PRIMERA
+  // vez que se convierte (todavia 'spline'): se mueve el pivote del objeto
+  // al eje de verdad y se le suma esa misma distancia a cada punto
+  // guardado, asi la posicion ABSOLUTA de cada punto en el mundo no cambia
+  // nada (el perfil dibujado se ve identico) pero sus coordenadas LOCALES
+  // ahora si representan la distancia real al eje. No se repite en
+  // llamados posteriores (ya convertido a 'lathe') para no desarmar el
+  // perfil cada vez que se toca el slider de Segmentos, ni si despues se
+  // mueve el solido ya terminado a otro lugar de la escena (eso es aparte,
+  // y esta bien que solo traslade la figura ya armada).
+  if (entry.kind === 'spline' && (entry.mesh.position.x !== 0 || entry.mesh.position.z !== 0)) {
+    const offX = entry.mesh.position.x, offZ = entry.mesh.position.z;
+    entry.splinePoints.forEach(p => { p.x += offX; p.z += offZ; });
+    entry.mesh.position.x = 0;
+    entry.mesh.position.z = 0;
+  }
+  ensureSolidMeshForGenerator(entry);
+  const segs = segments != null ? segments : (entry.latheSegments || 32);
+  const profile = latheProfileFromPoints(entry.splinePoints);
+  const sideGeo = new THREE.LatheGeometry(profile, segs);
+  sideGeo.computeVertexNormals();
+  // "Tapas" (prendido por defecto, igual que Cinema4D): si el perfil no
+  // toca el eje de Revolucion (radio > 0) en la punta de abajo y/o de
+  // arriba, esa punta queda como un circulo ABIERTO -- un aro hueco por
+  // dentro en vez de un solido de verdad. Reportado por Andres comparando
+  // con una captura de Cinema4D del mismo proyecto ("segun mis calculos
+  // como esta el spline no deberia crearse como una tapa? si es 360?").
+  // Si el radio en esa punta ya es ~0 (el perfil vuelve solo al eje, como
+  // el pie de una copa), no hace falta tapa -- ya cierra solo, sin agujero.
+  const LATHE_CAP_EPS = 0.05;
+  const capsOn = (entry.latheCaps !== false);
+  const parts = [sideGeo];
+  if (capsOn) {
+    const bottom = profile[0], top = profile[profile.length - 1];
+    if (bottom.x > LATHE_CAP_EPS) parts.push(buildLatheCapGeometry(bottom.x, bottom.y, segs, false));
+    if (top.x > LATHE_CAP_EPS) parts.push(buildLatheCapGeometry(top.x, top.y, segs, true));
+  }
+  const geo = parts.length > 1 ? mergeIndexedGeometries(parts) : sideGeo;
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = geo;
+  entry.mesh.material.side = THREE.FrontSide;
+  entry.kind = 'lathe';
+  entry.latheSegments = segs;
+  renderLayerList();
+  updateHandles(entry.id);
+}
+if (latheApplyBtn) latheApplyBtn.addEventListener('click', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  applyLathe(entry, entry ? entry.latheSegments : undefined);
+  selectObject(selectedId); // refresca Atributos: ahora es 'lathe', no 'spline'
+  pushHistory();
+});
+
+// =====================================================================
+// GENERADOR: TUBO / SWEEP -- convierte la curva en un tubo solido con
+// grosor ajustable en la raiz y en la punta, igual que el modificador
+// "Sweep" de Cinema4D o "Extrude along curve" en Blender: sirve para
+// mangos, asas, cuernos, colas, marcos, aros -- cualquier figura larga
+// que siga una linea curva. Reusa el mismo builder que ya usa Pelo
+// (buildTaperedTubeGeometry), solo que sobre los puntos EDITABLES del
+// Spline en vez de un trazo fijo -- por eso, a diferencia del Pelo, sus
+// tres parametros quedan siempre editables en vivo desde Atributos.
+// =====================================================================
+function applyTube(entry, rootRadius, tipRadius, radialSegments) {
+  // Igual que applyLathe: acepta una curva sin convertir ('spline', la
+  // primera vez que se aplica el generador) o una ya convertida ('tube',
+  // cuando los deslizadores de Atributos la regeneran en vivo con otro
+  // grosor/segmentos) -- ambas conservan splinePoints para poder rehacerla.
+  if (!entry || (entry.kind !== 'spline' && entry.kind !== 'tube') || !entry.splinePoints || entry.splinePoints.length < 2) return;
+  ensureSolidMeshForGenerator(entry);
+  const root = rootRadius != null ? rootRadius : (entry.tubeRootRadius != null ? entry.tubeRootRadius : TUBE_DEFAULT_ROOT_RADIUS);
+  const tip = tipRadius != null ? tipRadius : (entry.tubeTipRadius != null ? entry.tubeTipRadius : TUBE_DEFAULT_TIP_RADIUS);
+  const segs = radialSegments != null ? radialSegments : (entry.tubeRadialSegments || TUBE_DEFAULT_RADIAL_SEGMENTS);
+  const geo = buildTaperedTubeGeometry(entry.splinePoints, root, tip, segs);
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = geo;
+  entry.kind = 'tube';
+  entry.tubeRootRadius = root;
+  entry.tubeTipRadius = tip;
+  entry.tubeRadialSegments = segs;
+  renderLayerList();
+  updateHandles(entry.id);
+}
+const tubeApplyBtn = document.getElementById('tubeApplyBtn');
+if (tubeApplyBtn) tubeApplyBtn.addEventListener('click', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  applyTube(entry, TUBE_DEFAULT_ROOT_RADIUS, TUBE_DEFAULT_TIP_RADIUS, TUBE_DEFAULT_RADIAL_SEGMENTS);
+  selectObject(selectedId); // refresca Atributos: ahora es 'tube', no 'spline'
+  pushHistory();
+});
+
+// =====================================================================
+// GENERADOR: EXTRUSION -- toma una curva CERRADA (dibujada plana, en
+// cualquiera de las 3 vistas ortogonales: Frente, Izquierda o Arriba) y le
+// da volumen empujandola derecho hacia adelante, igual que el modificador
+// "Extrude" de Cinema4D/Blender: sirve para letras, logos, llaveros,
+// estrellas, cualquier forma plana recortada con espesor.
+// Como la curva puede haberse dibujado en cualquiera de las 3 vistas, se
+// detecta sola cual de los 3 ejes (x/y/z) quedo practicamente constante
+// (la "profundidad" de esa vista) -- los otros dos ejes son la forma en 2D,
+// y la extrusion avanza sobre el eje detectado. Mismo truco de
+// "no importa la vista" que ya usa latheProfileFromPoints.
+// =====================================================================
+function extrudeProfileFromPoints(points, sharp) {
+  const xs = points.map(p => p.x), ys = points.map(p => p.y), zs = points.map(p => p.z);
+  const rangeX = Math.max(...xs) - Math.min(...xs);
+  const rangeY = Math.max(...ys) - Math.min(...ys);
+  const rangeZ = Math.max(...zs) - Math.min(...zs);
+  const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+
+  let axis, flatValue, shape2D;
+  if (rangeX <= rangeY && rangeX <= rangeZ) {
+    axis = 'x'; flatValue = avg(xs);
+    shape2D = points.map(p => new THREE.Vector2(-p.z, p.y)); // vista Izquierda
+  } else if (rangeY <= rangeX && rangeY <= rangeZ) {
+    axis = 'y'; flatValue = avg(ys);
+    shape2D = points.map(p => new THREE.Vector2(p.x, -p.z)); // vista Arriba
+  } else {
+    axis = 'z'; flatValue = avg(zs);
+    shape2D = points.map(p => new THREE.Vector2(p.x, p.y)); // vista Frente
+  }
+
+  // Recorre el contorno CERRADO con sampleCurveWithCorners: liso
+  // (Catmull-Rom) salvo en los puntos marcados "esquina dura" via 'sharp',
+  // que salen rectos -- antes SIEMPRE se suavizaba entero con Catmull-Rom,
+  // por eso un perfil rectangular (para hacer, p.ej., un cubo) salia con
+  // las esquinas redondeadas sin remedio (reportado: "si creo un cubo me
+  // sale redondo").
+  const vec3ForShape = shape2D.map(v => new THREE.Vector3(v.x, v.y, 0));
+  const smoothCount = Math.max(3, Math.ceil(Math.max(24, shape2D.length * 8) / shape2D.length));
+  const sampled = sampleCurveWithCorners(vec3ForShape, true, sharp, smoothCount);
+  const points2D = sampled.map(v => new THREE.Vector2(v.x, v.y));
+  return { axis, flatValue, points2D };
+}
+
+function applyExtrude(entry, depth, bevelEnabled, bevelSize) {
+  // Igual que applyLathe/applyTube: acepta 'spline' (primera vez) o
+  // 'extrude' (cuando los deslizadores de Atributos la regeneran en vivo).
+  if (!entry || (entry.kind !== 'spline' && entry.kind !== 'extrude') || !entry.splinePoints || entry.splinePoints.length < 3) return;
+  ensureSolidMeshForGenerator(entry);
+  const d = depth != null ? depth : (entry.extrudeDepth != null ? entry.extrudeDepth : EXTRUDE_DEFAULT_DEPTH);
+  const bevel = bevelEnabled != null ? bevelEnabled : (entry.extrudeBevel != null ? entry.extrudeBevel : false);
+  const bsize = bevelSize != null ? bevelSize : (entry.extrudeBevelSize != null ? entry.extrudeBevelSize : EXTRUDE_DEFAULT_BEVEL_SIZE);
+  ensureSplineSharpArray(entry);
+  const profile = extrudeProfileFromPoints(entry.splinePoints, entry.splineSharp);
+
+  const shape = new THREE.Shape();
+  profile.points2D.forEach((p, i) => { if (i === 0) shape.moveTo(p.x, p.y); else shape.lineTo(p.x, p.y); });
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: d, bevelEnabled: bevel, bevelThickness: bevel ? bsize : 0, bevelSize: bevel ? bsize : 0, bevelSegments: 3, curveSegments: 12
+  });
+  // La extrusion sale siempre sobre el eje local Z (0..depth) -- se rota
+  // para que ese eje coincida con el eje real detectado (x/y/z), y se
+  // centra sobre el valor original de ese eje para que quede en el mismo
+  // lugar donde se dibujo la curva, no pegada a un costado.
+  if (profile.axis === 'x') { geo.rotateY(Math.PI / 2); geo.translate(profile.flatValue - d / 2, 0, 0); }
+  else if (profile.axis === 'y') { geo.rotateX(-Math.PI / 2); geo.translate(0, profile.flatValue - d / 2, 0); }
+  else { geo.translate(0, 0, profile.flatValue - d / 2); }
+  geo.computeVertexNormals();
+
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = geo;
+  entry.mesh.material.side = THREE.FrontSide;
+  entry.kind = 'extrude';
+  entry.extrudeDepth = d;
+  entry.extrudeBevel = bevel;
+  entry.extrudeBevelSize = bsize;
+  renderLayerList();
+  updateHandles(entry.id);
+}
+const extrudeApplyBtn = document.getElementById('extrudeApplyBtn');
+if (extrudeApplyBtn) extrudeApplyBtn.addEventListener('click', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (entry && entry.splinePoints && entry.splinePoints.length < 3) {
+    showToast('Hacen falta al menos 3 puntos para cerrar la forma y darle volumen con Extrusión.', 'error');
+    return;
+  }
+  applyExtrude(entry, EXTRUDE_DEFAULT_DEPTH, false, EXTRUDE_DEFAULT_BEVEL_SIZE);
+  selectObject(selectedId); // refresca Atributos: ahora es 'extrude', no 'spline'
+  pushHistory();
+});
+
+// =====================================================================
+// REDONDEAR ESQUINAS de una tabla (cubo): se tocan las bolitas de las
+// esquinas que se quieren curvas. El radio queda en mm aunque despues se
+// cambie el tamaño, y el despiece sigue midiendo el rectangulo completo.
+// =====================================================================
+let cornerEntryId = null;
+let cornerRadius = 50;
+const shapeRow = document.getElementById('shapeRow');
+const cornerStartBtn = document.getElementById('cornerStartBtn');
+const quickExtrudeBtn = document.getElementById('quickExtrudeBtn');
+const quickDepthLabel = document.getElementById('quickDepthLabel');
+const quickDepthInput = document.getElementById('quickDepthInput');
+const cornerRow = document.getElementById('cornerRow');
+const cornerRadiusInput = document.getElementById('cornerRadiusInput');
+const cornerRadiusNum = document.getElementById('cornerRadiusNum');
+const cornerDots = document.getElementById('cornerDots');
+const cornerDotEls = CORNER_SIGNS.map((_, i) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'corner-dot';
+  b.title = 'Redondear esta esquina';
+  b.addEventListener('click', () => toggleCorner(i));
+  cornerDots.appendChild(b);
+  return b;
+});
+
+// El boton sale en todo cubo o tabla; si no se puede, al tocarlo dice por que
+function offersRounding(e) {
+  return !!(e && e.kind === 'cube' && !e.rig);
+}
+
+const boxCache = new WeakMap(); // malla -> caja, para no medirla en cada cuadro
+function boxInfo(geo) {
+  const version = geo.attributes.position.version;
+  let c = boxCache.get(geo);
+  if (!c || c.version !== version) { c = { version, box: boxOf(geo) }; boxCache.set(geo, c); }
+  return c.box;
+}
+
+function canRound(e) {
+  if (!offersRounding(e) || isLocked(e)) return false;
+  if (e.corners) { dropStaleCorners(e); if (e.corners) return true; }
+  return !!boxInfo(e.mesh.geometry);
+}
+
+// Si otra herramienta cambio la malla (editar caras, esculpir, un corte),
+// manda la forma nueva y las esquinas dejan de ser editables.
+function dropStaleCorners(e) {
+  if (!e.corners) return;
+  if (e.kind === 'cube' && !e.rig && e.mesh.geometry === e._cornerGeo &&
+      e._cornerGeo.attributes.position.version === e._cornerVer) return;
+  if (e.kind === 'cube') e.sculpted = true; // para que su forma se guarde
+  e.corners = null;
+}
+
+function worldScaleOf(e) {
+  e.mesh.updateWorldMatrix(true, false);
+  return new THREE.Vector3().setFromMatrixScale(e.mesh.matrixWorld);
+}
+
+function cornerKey(e, sc) {
+  return [sc.x.toFixed(4), sc.y.toFixed(4), sc.z.toFixed(4), e.corners.axis, ...e.corners.r].join('|');
+}
+
+function applyCorners(e) {
+  const sc = worldScaleOf(e);
+  const geo = buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r, e.corners.box);
+  e.mesh.geometry.dispose();
+  e.mesh.geometry = geo;
+  e._cornerGeo = geo;
+  e._cornerVer = geo.attributes.position.version;
+  e._cornerKey = cornerKey(e, sc);
+}
+
+// Si se quitan todas, vuelve a ser el cubo de siempre
+function setCorners(e, axis, r) {
+  // La primera vez se recuerda como era la caja, para poder volver
+  const base = e.corners || {
+    box: boxInfo(e.mesh.geometry),
+    flat: e.sculpted ? serializeGeometry(e.mesh.geometry) : null
+  };
+  if (r.some(v => v > 0)) {
+    e.corners = { axis, r, box: base.box, flat: base.flat };
+    applyCorners(e);
+  } else if (e.corners) {
+    e.corners = null;
+    e.mesh.geometry.dispose();
+    e.mesh.geometry = base.flat ? geometryFromSerialized(base.flat) : geometryFor('cube', e.primParams);
+  }
+  refreshDependentCloners(e.id);
+  updateCornerUI();
+}
+
+function thinnestAxis(e) {
+  const s = worldScaleOf(e);
+  const b = cornerBox(e);
+  const size = { x: Math.abs(s.x) * (b[3] - b[0]), y: Math.abs(s.y) * (b[4] - b[1]), z: Math.abs(s.z) * (b[5] - b[2]) };
+  return ['z', 'x', 'y'].reduce((best, a) => (size[a] < size[best] - 1e-6 ? a : best), 'z');
+}
+
+function cornerBox(e) {
+  return e.corners ? e.corners.box : (boxInfo(e.mesh.geometry) || UNIT_BOX);
+}
+
+// Medidas (mm) de la cara que se esta redondeando
+function faceHalves(e, axis) {
+  const box = cornerBox(e);
+  const s = worldScaleOf(e);
+  const sc = [Math.abs(s.x), Math.abs(s.y), Math.abs(s.z)];
+  const [iu, iv] = FACE_AXES[axis];
+  return [(box[iu + 3] - box[iu]) / 2 * sc[iu], (box[iv + 3] - box[iv]) / 2 * sc[iv]];
+}
+
+let cornerAxis = 'z';
+
+function startCornerMode() {
+  const e = sceneObjects.get(selectedId);
+  if (!offersRounding(e)) return;
+  if (!canRound(e)) {
+    showToast(isLocked(e)
+      ? 'La pieza está bloqueada: desbloqueala con el candado.'
+      : 'Esta pieza ya no es una caja de caras planas, por eso no tiene esquinas para redondear.', 'info');
+    return;
+  }
+  cornerEntryId = e.id;
+  cornerAxis = e.corners ? e.corners.axis : thinnestAxis(e);
+  const [hu, hv] = faceHalves(e, cornerAxis);
+  const used = e.corners ? Math.max(...e.corners.r) : 0;
+  cornerRadius = used || Math.max(1, Math.round(Math.min(50, Math.min(hu, hv) / 2)));
+  document.body.classList.add('corner-mode');
+  transform.detach();
+  handleGroup.visible = false;
+  updateCornerUI();
+}
+
+function exitCornerMode() {
+  if (cornerEntryId == null) return;
+  cornerEntryId = null;
+  document.body.classList.remove('corner-mode');
+  const e = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (e) { syncTransformGizmo(e); updateHandles(selectedId); }
+}
+
+function toggleCorner(i) {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  const r = e.corners ? e.corners.r.slice() : [0, 0, 0, 0];
+  r[i] = r[i] > 0 ? 0 : cornerRadius;
+  setCorners(e, cornerAxis, r);
+  pushHistory();
+}
+
+function setCornerRadius(mm) {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e || !Number.isFinite(mm) || mm <= 0) return;
+  cornerRadius = mm;
+  if (e.corners) setCorners(e, cornerAxis, e.corners.r.map(v => (v > 0 ? mm : 0)));
+  else updateCornerUI();
+}
+
+function updateCornerUI() {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  const unit = displayUnit === 'cm' ? 10 : 1;
+  const [hu, hv] = faceHalves(e, cornerAxis);
+  cornerRadiusInput.max = String(Math.max(2, Math.floor(Math.min(2 * hu, 2 * hv))));
+  cornerRadiusInput.value = String(cornerRadius);
+  if (document.activeElement !== cornerRadiusNum) cornerRadiusNum.value = String(Math.round(cornerRadius / unit * 10) / 10);
+  document.getElementById('cornerUnit').textContent = displayUnit;
+  const fitted = fitRadii(e.corners ? e.corners.r : [0, 0, 0, 0], hu, hv);
+  cornerDotEls.forEach((b, i) => {
+    b.classList.toggle('on', fitted[i] > 0);
+    b.setAttribute('aria-pressed', fitted[i] > 0 ? 'true' : 'false');
+  });
+}
+
+// Las bolitas son botones HTML: miden siempre lo mismo y son faciles de tocar
+function layoutCornerDots(e) {
+  const cam = fourViewMode ? GRID_CAMS[activeQuadrant] : activeCamera;
+  const view = wrap.getBoundingClientRect();
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : view;
+  const [iu, iv, iw] = FACE_AXES[cornerAxis];
+  e.mesh.updateWorldMatrix(true, false);
+  cam.updateMatrixWorld();
+  // La cara que mira hacia la camara
+  const box = cornerBox(e);
+  const localCam = e.mesh.worldToLocal(cam.getWorldPosition(new THREE.Vector3()));
+  const mid = (k) => (box[k] + box[k + 3]) / 2;
+  const center = new THREE.Vector3(mid(0), mid(1), mid(2));
+  center.setComponent(iw, box[localCam.getComponent(iw) >= mid(iw) ? iw + 3 : iw]);
+  const toScreen = (p) => {
+    const v = p.clone().applyMatrix4(e.mesh.matrixWorld).project(cam);
+    return { x: rect.left - view.left + (v.x + 1) / 2 * rect.width, y: rect.top - view.top + (1 - v.y) / 2 * rect.height, z: v.z };
+  };
+  const c = toScreen(center);
+  CORNER_SIGNS.forEach(([su, sv], i) => {
+    const p = center.clone().setComponent(iu, box[su > 0 ? iu + 3 : iu]).setComponent(iv, box[sv > 0 ? iv + 3 : iv]);
+    const q = toScreen(p);
+    // Un poco hacia afuera de la esquina, para no tapar la curva
+    const dx = q.x - c.x, dy = q.y - c.y, len = Math.hypot(dx, dy) || 1;
+    const b = cornerDotEls[i];
+    b.style.display = q.z < 1 ? '' : 'none';
+    b.style.transform = `translate(${(q.x + dx / len * 16).toFixed(1)}px, ${(q.y + dy / len * 16).toFixed(1)}px) translate(-50%, -50%)`;
+  });
+}
+
+function quickShapeEntry() {
+  return selectedId != null && multiSelectedIds.size < 2 ? sceneObjects.get(selectedId) : null;
+}
+
+// Cada cuadro: mantiene el radio en mm y muestra los botones que corresponden
+function tickShapes() {
+  sceneObjects.forEach(e => {
+    if (!e.corners) return;
+    dropStaleCorners(e);
+    if (e.corners && cornerKey(e, worldScaleOf(e)) !== e._cornerKey) applyCorners(e);
+  });
+  const objectMode = toolMode === 'translate' || toolMode === 'rotate' || toolMode === 'scale';
+  if (cornerEntryId != null) {
+    const e = sceneObjects.get(cornerEntryId);
+    if (!objectMode || selectedId !== cornerEntryId || !canRound(e)) exitCornerMode();
+    else {
+      if (transform.object) transform.detach();
+      handleGroup.visible = false;
+      cornerAxis = e.corners ? e.corners.axis : cornerAxis;
+      layoutCornerDots(e);
+    }
+  }
+  const e = quickShapeEntry();
+  const active = cornerEntryId != null;
+  const round = !active && objectMode && offersRounding(e);
+  const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= 3;
+  const extruded = !active && objectMode && !!e && e.kind === 'extrude' && !isLocked(e);
+  const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
+  show(cornerRow, active, 'flex');
+  cornerDots.classList.toggle('on', active);
+  const corner4 = !active && objectMode && !!e && sceneObjects.size > 1 && (e.clonerMode != null ? e.clonerMode !== 'corners' : isSolidBooleanCandidate(e));
+  show(shapeRow, round || spline || extruded || corner4, 'flex');
+  show(document.getElementById('quickCornerCloneBtn'), corner4, 'flex');
+  show(cornerStartBtn, round, 'flex');
+  show(quickExtrudeBtn, spline, 'flex');
+  show(quickDepthLabel, extruded, 'flex');
+  if (extruded && document.activeElement !== quickDepthInput) {
+    const unit = displayUnit === 'cm' ? 10 : 1;
+    const v = String(Math.round(e.extrudeDepth / unit * 10) / 10);
+    if (quickDepthInput.value !== v) quickDepthInput.value = v;
+    document.getElementById('quickDepthUnit').textContent = displayUnit;
+  }
+}
+
+function extrudeSelectedSpline() {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!entry || entry.kind !== 'spline') return;
+  if (!entry.splinePoints || entry.splinePoints.length < 3) {
+    showToast('Hacen falta al menos 3 puntos para cerrar la forma y darle volumen.', 'error');
+    return;
+  }
+  applyExtrude(entry, EXTRUDE_DEFAULT_DEPTH, false, EXTRUDE_DEFAULT_BEVEL_SIZE);
+  if (toolMode === 'spline') setMode(lastObjectTransformMode || 'translate');
+  selectObject(entry.id);
+  pushHistory();
+}
+
+cornerStartBtn.addEventListener('click', startCornerMode);
+quickExtrudeBtn.addEventListener('click', extrudeSelectedSpline);
+// En la barra de Curvas: termina el trazo (si hay uno) y lo extruye
+document.getElementById('splineExtrudeBtn').addEventListener('click', () => {
+  if (splinePoints.length >= 3) finishSplineDraw();
+  else if (splinePoints.length) { showToast('Hacen falta al menos 3 puntos.', 'info'); return; }
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!entry || entry.kind !== 'spline') { showToast('Primero dibujá una curva o elegí una.', 'info'); return; }
+  extrudeSelectedSpline();
+});
+// Vista en vivo al arrastrar o usar las flechitas (el 'change' final guarda)
+quickDepthInput.addEventListener('scrub', () => {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const mm = parseFloat(quickDepthInput.value) * (displayUnit === 'cm' ? 10 : 1);
+  if (!entry || entry.kind !== 'extrude' || !(mm > 0)) return;
+  applyExtrude(entry, mm);
+  refreshDependentCloners(entry.id);
+});
+cornerRadiusNum.addEventListener('scrub', () => {
+  setCornerRadius(parseFloat(cornerRadiusNum.value) * (displayUnit === 'cm' ? 10 : 1));
+});
+quickDepthInput.addEventListener('change', () => {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const mm = parseFloat(quickDepthInput.value) * (displayUnit === 'cm' ? 10 : 1);
+  if (!entry || entry.kind !== 'extrude' || !(mm > 0)) return;
+  applyExtrude(entry, mm);
+  selectObject(entry.id);
+  refreshDependentCloners(entry.id);
+  pushHistory();
+});
+cornerRadiusInput.addEventListener('input', () => setCornerRadius(parseFloat(cornerRadiusInput.value)));
+cornerRadiusInput.addEventListener('change', () => pushHistory());
+cornerRadiusNum.addEventListener('change', () => {
+  setCornerRadius(parseFloat(cornerRadiusNum.value) * (displayUnit === 'cm' ? 10 : 1));
+  pushHistory();
+});
+document.getElementById('cornerAllBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (e) { setCorners(e, cornerAxis, [1, 1, 1, 1].map(() => cornerRadius)); pushHistory(); }
+});
+document.getElementById('cornerNoneBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (e && e.corners) { setCorners(e, cornerAxis, [0, 0, 0, 0]); pushHistory(); }
+});
+document.getElementById('cornerFaceBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  cornerAxis = { x: 'y', y: 'z', z: 'x' }[cornerAxis];
+  if (e.corners) { setCorners(e, cornerAxis, e.corners.r.slice()); pushHistory(); }
+  else updateCornerUI();
+});
+document.getElementById('cornerDoneBtn').addEventListener('click', exitCornerMode);
+// Elegir otra herramienta sale de las esquinas
+document.querySelectorAll('.tbtn[data-mode]').forEach(b => b.addEventListener('click', exitCornerMode));
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') exitCornerMode(); });
+
+// La mano apoyada mientras se usa el lapiz no cuenta como toque.
+let penId = null, penUpAt = -Infinity;
+const palmIds = new Set();
+['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(type => {
+  window.addEventListener(type, (e) => {
+    const ended = type === 'pointerup' || type === 'pointercancel';
+    if (e.pointerType === 'pen') {
+      if (type === 'pointerdown') penId = e.pointerId;
+      else if (ended && e.pointerId === penId) { penId = null; penUpAt = performance.now(); }
+      return;
+    }
+    if (e.pointerType !== 'touch') return;
+    if (type === 'pointerdown' && wrap.contains(e.target) && (penId != null || performance.now() - penUpAt < 300)) palmIds.add(e.pointerId);
+    if (!palmIds.has(e.pointerId)) return;
+    if (ended) palmIds.delete(e.pointerId);
+    e.stopImmediatePropagation();
+  }, { capture: true });
+});
+
+// Interacción de Tiradores Directos (Push-Pull Handles)
+// El tirador mas cercano al toque, medido en pantalla: con el lapiz alcanza
+// con tocar cerca. Si dos quedan encimados gana el de adelante.
+function handleAt(e) {
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  const reach = e.pointerType === 'mouse' ? 17 : 26;
+  let best = null;
+  handleMeshes.forEach(mesh => {
+    if (!mesh.visible) return;
+    const p = mesh.position.clone().project(cam);
+    if (p.z >= 1) return;
+    const d = Math.hypot(rect.left + (p.x + 1) / 2 * rect.width - e.clientX, rect.top + (1 - p.y) / 2 * rect.height - e.clientY);
+    if (d > reach) return;
+    if (!best || d < best.d - 4 || (d < best.d + 4 && p.z < best.z)) best = { mesh, d, z: p.z };
+  });
+  return best ? best.mesh : null;
+}
+wrap.addEventListener('pointerdown', (e) => {
+  if (handleGroup.visible && selectedId != null && !transform.dragging && toolMode !== 'sculpt' && toolMode !== 'hair') {
+    const mesh = e.button === 0 && !isDraggingHandle ? handleAt(e) : null;
+    if (mesh) {
+      e.stopPropagation();
+      handlePointerId = e.pointerId;
+      handleMoved = false;
+      startHandleDrag(mesh, e.clientX, e.clientY); // ← pasar coordenadas
+      return;
+    }
+  }
+}, { capture: true });
+
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'hair' || e.target !== renderer.domElement) return;
+  clearHairPreview();
+  hairPoints = [nextHairPoint(e.clientX, e.clientY)];
+  hairDragging = true;
+  orbit.enabled = false;
+  pendingHairPoint = { clientX: e.clientX, clientY: e.clientY };
+}, { capture: true });
+
+window.addEventListener('pointermove', (e) => {
+  if (isDraggingHandle) {
+    if (e.pointerId !== handlePointerId) return;
+    // el pulso al apoyar no cambia la medida
+    if (!handleMoved && Math.hypot(e.clientX - dragStartPointer.clientX, e.clientY - dragStartPointer.clientY) < (e.pointerType === 'mouse' ? 2 : 5)) return;
+    handleMoved = true;
+    onHandleDrag(e.clientX, e.clientY);
+    return;
+  }
+  if (splineDragging) {
+    onSplinePointDrag(e.clientX, e.clientY);
+    return;
+  }
+  if (!hairDragging && !sculptDragging && handleGroup.visible && selectedId != null) {
+    const mesh = handleAt(e);
+    if (mesh) {
+      const def = mesh.userData.def;
+      wrap.style.cursor = def.axis === 'y' ? 'ns-resize' : (def.axis === 'x' ? 'ew-resize' : 'nwse-resize');
+    } else {
+      wrap.style.cursor = 'default';
+    }
+  }
+  if (!hairDragging) return;
+  pendingHairPoint = { clientX: e.clientX, clientY: e.clientY };
+});
+
+window.addEventListener('pointercancel', () => { if (isDraggingHandle) stopHandleDrag(); });
+window.addEventListener('pointerup', (e) => {
+  if (isDraggingHandle && e.pointerId === handlePointerId) {
+    stopHandleDrag();
+  }
+  if (splineDragging) {
+    stopSplinePointDrag();
+  }
+  if (!hairDragging) return;
+  hairDragging = false;
+  pendingHairPoint = null;
+  orbit.enabled = true;
+  finishHairStroke();
+});
+
+function getAdjacency(geometry) {
+  let adj = adjacencyCache.get(geometry.uuid);
+  if (adj) return adj;
+  const count = geometry.attributes.position.count;
+  adj = new Array(count);
+  for (let i = 0; i < count; i++) adj[i] = new Set();
+  const index = geometry.index;
+  if (index) {
+    const arr = index.array;
+    for (let i = 0; i < arr.length; i += 3) {
+      const a = arr[i], b = arr[i + 1], c = arr[i + 2];
+      adj[a].add(b); adj[a].add(c);
+      adj[b].add(a); adj[b].add(c);
+      adj[c].add(a); adj[c].add(b);
+    }
+  }
+  adjacencyCache.set(geometry.uuid, adj);
+  return adj;
+}
+
+// THREE.SphereGeometry (y cualquier geometria con costura de UV) duplica a
+// PROPOSITO los vertices del polo y de la costura: varios indices distintos
+// que ocupan el MISMO lugar, para poder pintar UV distinta a cada lado. Se
+// calcula UNA sola vez por figura (la primera vez que se esculpe, cuando la
+// malla todavia esta en su forma original sin tocar) que grupos de indices
+// comparten lugar, y se cachea -- esto se usa despues de cada trazo para
+// "volver a pegar" esos grupos si el esculpido los separo (ver
+// applySculptStroke), evitando que se abra una grieta ahi.
+function getWeldMasterOf(geo) {
+  let masterOf = weldGroupsCache.get(geo.uuid);
+  if (masterOf) return masterOf;
+  const pos = geo.attributes.position;
+  const count = pos.count;
+  masterOf = new Int32Array(count);
+  const posToMaster = new Map();
+  for (let v = 0; v < count; v++) {
+    const key = Math.round(pos.getX(v) * 1000) + '_' + Math.round(pos.getY(v) * 1000) + '_' + Math.round(pos.getZ(v) * 1000);
+    let m = posToMaster.get(key);
+    if (m === undefined) { m = v; posToMaster.set(key, m); }
+    masterOf[v] = m;
+  }
+  weldGroupsCache.set(geo.uuid, masterOf);
+  return masterOf;
+}
+
+// Vuelve a pegar en el mismo lugar exacto cualquier grupo de vertices
+// "duplicados a proposito" (ver getWeldMasterOf) que el trazo de escultura
+// haya separado -- Empujar/Hundir/Pellizcar/Suavizar/Aplanar mueven cada
+// vertice segun SU PROPIA posicion/vecinos, y dos indices que arrancaron en
+// el mismo lugar (polo de una esfera, costura de UV) pueden terminar en
+// lugares apenas distintos despues de un trazo (mas notorio todavia con el
+// relajado automatico, que promedia vecinos DISTINTOS para cada copia). Si
+// eso pasa, la Subdivision Dinamica ya no los reconoce como "la misma
+// arista" y puede dejar una grieta -- pegarlos de nuevo aca, antes de
+// subdividir, lo evita de raiz.
+function weldDuplicatePositions(geo) {
+  const masterOf = getWeldMasterOf(geo);
+  const pos = geo.attributes.position;
+  const n = masterOf.length;
+  for (let v = 0; v < n; v++) {
+    const m = masterOf[v];
+    if (m === v) continue;
+    pos.setXYZ(v, pos.getX(m), pos.getY(m), pos.getZ(m));
+  }
+}
+
+function syncSymmetryMirrorsFor(srcId) {
+  const srcEntry = sceneObjects.get(srcId);
+  if (!srcEntry || !srcEntry.mesh || !srcEntry.mesh.geometry) return;
+  sceneObjects.forEach(e => {
+    if (e.isMirrorOf === srcId && e.mesh && e.mesh.geometry) {
+      // Igual que en animate(): que eje espejar lo dice symAxis del Nulo de
+      // Simetria (padre de este espejo), no siempre X. El orden de los
+      // triangulos (winding) ya quedo arreglado una vez al crear/rearmar el
+      // espejo (rebuildMirror) y no cambia al esculpir, asi que aca solo
+      // hace falta invertir la componente del eje correcto por vertice.
+      const symEntry = e.parentId != null ? sceneObjects.get(e.parentId) : null;
+      const ax = symAxisIndex(symEntry ? symEntry.symAxis : 'x');
+      const srcPos = srcEntry.mesh.geometry.attributes.position;
+      const dstPos = e.mesh.geometry.attributes.position;
+      if (srcPos && dstPos && srcPos.count === dstPos.count) {
+        // Camino rapido de siempre: misma cantidad de vertices (la
+        // topologia no cambio desde la ultima sincronizacion), alcanza con
+        // copiar posiciones espejadas por indice.
+        for (let i = 0; i < srcPos.count; i++) {
+          const vx = srcPos.getX(i), vy = srcPos.getY(i), vz = srcPos.getZ(i);
+          dstPos.setXYZ(i, ax === 0 ? -vx : vx, ax === 1 ? -vy : vy, ax === 2 ? -vz : vz);
+        }
+        dstPos.needsUpdate = true;
+        e.mesh.geometry.computeVertexNormals();
+        e.mesh.geometry.computeBoundingSphere();
+        e.sculpted = true;
+      } else if (srcPos) {
+        // La cantidad de vertices ya NO coincide -- la fuente se
+        // subdividio dinamicamente (Subdivision Dinamica del Esculpir, ver
+        // dyntopoSubdivideNearBrush mas abajo) desde la ultima vez que se
+        // sincronizo este espejo. Copiar por indice ya no tiene sentido
+        // con topologias distintas -- se clona la geometria ACTUAL de la
+        // fuente entera y se la vuelve a espejar de cero, mismo mecanismo
+        // que rebuildMirror() usa al cambiar de eje.
+        const geo = buildMirroredGeometry(srcEntry.mesh.geometry, ax);
+        e.mesh.geometry.dispose();
+        e.mesh.geometry = geo;
+        e.sculpted = true;
+      }
+    }
+  });
+}
+
+// --- Subdivision Dinamica del Esculpir (Dyntopo-lite, sept. 2026) ---
+// Andres mando capturas de Nomad Sculpt (una app de esculpir en iPad) y
+// pidio que la superficie se mantenga lisa/densa sin importar cuanto se
+// estire, en vez de dejar "aletas" finitas como pasaba antes (ver seccion
+// "Esculpir se rompia..." mas arriba, que solo mitigaba el problema con un
+// relajado automatico, sin agregar malla nueva de verdad). Nomad logra esto
+// con "voxel remeshing"; ac\u00e1 se implement\u00f3 la variante mucho m\u00e1s liviana
+// que usan los editores de terreno/FEM ("subdivision adaptativa por
+// arista"): mientras se esculpe, cualquier arista que quede mas ESTIRADA
+// que un largo objetivo (proporcional al tama\u00f1o del pincel) se corta al
+// medio, agregando triangulos nuevos justo donde hacen falta -- sin volver
+// a mallar toda la figura de cero en cada trazo.
+const DYNTOPO_MAX_TRIS = 50000; // limite de seguridad por figura (evita crecer sin fin)
+const DYNTOPO_DETAIL_DIVISOR = 5; // largo de arista objetivo = radio del pincel / esto
+
+function dynEdgeKey(a, b) { return a < b ? (a + '_' + b) : (b + '_' + a); }
+
+// Revisa las aristas de los triangulos cerca de cualquiera de los
+// `centers` (mismo arreglo {pt, signX} que ya arma applySculptStroke para
+// la Simetria X en vivo mientras se esculpe) y divide al medio las que
+// superen el largo objetivo para este `radius` de pincel. Divide por
+// ARISTA (no por triangulo) usando un mapa arista->vertice-nuevo, para que
+// los 1 o 2 triangulos que comparten esa arista usen SIEMPRE el mismo
+// vertice nuevo -- eso es lo que evita que aparezcan grietas/T-junctions
+// en el borde de la zona subdividida.
+function dyntopoSubdivideNearBrush(entry, geo, centers, radius) {
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const index = geo.index;
+  if (!index) return false; // geometria no indexada (no deberia pasar con los kinds esculpibles)
+  const triCount = index.count / 3;
+  if (triCount >= DYNTOPO_MAX_TRIS) {
+    if (!entry._dyntopoCapWarned) {
+      entry._dyntopoCapWarned = true;
+      showToast('Esta figura llegó al límite de detalle del Esculpir', 'info');
+    }
+    return false;
+  }
+
+  const targetEdge = Math.max(radius / DYNTOPO_DETAIL_DIVISOR, 0.6);
+  const targetEdgeSq = targetEdge * targetEdge;
+  // Un poco mas alla del radio del pincel, para que el borde de la zona
+  // tocada tambien quede refinado (si no, se nota una costura entre lo
+  // subdividido y lo que no).
+  const searchRadiusSq = (radius * 1.4) * (radius * 1.4);
+
+  const posArr = posAttr.array;
+  const idxArr = index.array;
+
+  // Canonicalizar por POSICION: en el polo de una esfera (y en cualquier
+  // costura de UV) THREE.SphereGeometry crea VARIOS indices de vertice
+  // distintos en el MISMO lugar (una copia "privada" por triangulo-abanico,
+  // para poder pintar UV distinta a cada lado del polo). dynEdgeKey por
+  // INDICE CRUDO no se da cuenta de que dos aristas son "la misma arista
+  // real" cuando los dos triangulos que la tocan usan cada uno su propia
+  // copia del vertice del polo -- eso generaba un vertice-medio DISTINTO
+  // para cada lado de la misma arista real, dejando una grieta angosta
+  // justo ahi, ya en la primerisima subdivision cerca del polo (el "se
+  // rompe mucho" que reporto Andres, sept. 2026). Se arregla canonicalizando
+  // por posicion antes de armar la clave de arista: dos indices que ocupan
+  // el mismo lugar comparten una sola clave => comparten el mismo vertice
+  // medio, y la grieta no llega a abrirse.
+  const vertCount = posArr.length / 3;
+  const canonOf = new Int32Array(vertCount);
+  {
+    const posToCanon = new Map();
+    for (let v = 0; v < vertCount; v++) {
+      const key = Math.round(posArr[v*3]*1000) + '_' + Math.round(posArr[v*3+1]*1000) + '_' + Math.round(posArr[v*3+2]*1000);
+      let c = posToCanon.get(key);
+      if (c === undefined) { c = v; posToCanon.set(key, c); }
+      canonOf[v] = c;
+    }
+  }
+  function dynEdgeKeyPos(p, q) {
+    const cp = canonOf[p], cq = canonOf[q];
+    return cp < cq ? (cp + '_' + cq) : (cq + '_' + cp);
+  }
+
+  function nearAnyCenter(i) {
+    const x = posArr[i * 3], y = posArr[i * 3 + 1], z = posArr[i * 3 + 2];
+    for (let c = 0; c < centers.length; c++) {
+      const cp = centers[c].pt;
+      const dx = x - cp.x, dy = y - cp.y, dz = z - cp.z;
+      if (dx * dx + dy * dy + dz * dz <= searchRadiusSq) return true;
+    }
+    return false;
+  }
+  function edgeLenSq(p, q) {
+    const dx = posArr[p * 3] - posArr[q * 3], dy = posArr[p * 3 + 1] - posArr[q * 3 + 1], dz = posArr[p * 3 + 2] - posArr[q * 3 + 2];
+    return dx * dx + dy * dy + dz * dz;
+  }
+  function triAreaSq(a, b, c) {
+    const abx = posArr[b*3]-posArr[a*3], aby = posArr[b*3+1]-posArr[a*3+1], abz = posArr[b*3+2]-posArr[a*3+2];
+    const acx = posArr[c*3]-posArr[a*3], acy = posArr[c*3+1]-posArr[a*3+1], acz = posArr[c*3+2]-posArr[a*3+2];
+    const crx = aby*acz-abz*acy, cry = abz*acx-abx*acz, crz = abx*acy-aby*acx;
+    return crx*crx + cry*cry + crz*crz;
+  }
+
+  // Paso rapido, todo sobre los TypedArray originales (sin convertir nada
+  // a arreglos comunes todavia): si ningun triangulo cerca del pincel
+  // tiene una arista mas larga que el objetivo, no hay nada para hacer y
+  // se corta aca -- la inmensa mayoria de los cuadros de un trazo comun
+  // caen en este caso, asi que conviene no pagar el costo de reconstruir
+  // la geometria si no hace falta. De paso, se aprovecha este mismo
+  // recorrido para notar si algun triangulo YA quedo con area
+  // practicamente cero (por ejemplo por el relajado automatico de
+  // Empujar/Hundir/Pellizcar, que mueve vertices por su cuenta) -- si es
+  // asi, igual conviene seguir hasta abajo para que el filtro de limpieza
+  // lo saque, aunque no haya ninguna arista para subdividir.
+  const edgeMidVertex = new Map(); // "a_b" -> indice del vertice nuevo (se completa mas abajo)
+  let remainingBudget = DYNTOPO_MAX_TRIS - triCount;
+  let foundDegenerateNear = false;
+  for (let t = 0; t < triCount && remainingBudget > 0; t++) {
+    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
+    if (!nearAnyCenter(a) && !nearAnyCenter(b) && !nearAnyCenter(c)) continue;
+    if (!foundDegenerateNear && (a === b || b === c || c === a || triAreaSq(a, b, c) < 1e-9)) foundDegenerateNear = true;
+    const pairs = [[a, b], [b, c], [c, a]];
+    for (let k = 0; k < 3; k++) {
+      const p = pairs[k][0], q = pairs[k][1];
+      if (edgeLenSq(p, q) <= targetEdgeSq) continue;
+      const key = dynEdgeKeyPos(p, q);
+      if (edgeMidVertex.has(key)) continue;
+      edgeMidVertex.set(key, -1); // se asigna el indice real recien abajo
+      remainingBudget--;
+    }
+  }
+  if (edgeMidVertex.size === 0 && !foundDegenerateNear) return false;
+
+  // Reci\u00e9n ac\u00e1 conviene pasar a arreglos comunes -- position/uv van a
+  // CRECER (un vertice nuevo por arista dividida).
+  const px = Array.from(posArr);
+  const uv = uvAttr ? Array.from(uvAttr.array) : null;
+  edgeMidVertex.forEach((_, key) => {
+    const sep = key.indexOf('_');
+    const p = +key.slice(0, sep), q = +key.slice(sep + 1);
+    const mIdx = px.length / 3;
+    px.push((posArr[p * 3] + posArr[q * 3]) / 2, (posArr[p * 3 + 1] + posArr[q * 3 + 1]) / 2, (posArr[p * 3 + 2] + posArr[q * 3 + 2]) / 2);
+    if (uv) uv.push((uvAttr.array[p * 2] + uvAttr.array[q * 2]) / 2, (uvAttr.array[p * 2 + 1] + uvAttr.array[q * 2 + 1]) / 2);
+    edgeMidVertex.set(key, mIdx);
+  });
+
+  // Reconstruir la lista de triangulos: cada triangulo original se
+  // reemplaza por 1, 2, 3 o 4 triangulos segun cuantas de sus 3 aristas
+  // tengan un vertice medio asignado (casos estandar de "subdivision
+  // adaptativa por arista" / refinamiento red-green, igual que usan los
+  // editores de terreno y las mallas de elementos finitos para evitar
+  // T-junctions).
+  const newIdx = [];
+  for (let t = 0; t < triCount; t++) {
+    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
+    const mAB = edgeMidVertex.get(dynEdgeKeyPos(a, b));
+    const mBC = edgeMidVertex.get(dynEdgeKeyPos(b, c));
+    const mCA = edgeMidVertex.get(dynEdgeKeyPos(c, a));
+    const splitCount = (mAB != null ? 1 : 0) + (mBC != null ? 1 : 0) + (mCA != null ? 1 : 0);
+    if (splitCount === 0) {
+      newIdx.push(a, b, c);
+    } else if (splitCount === 3) {
+      // 1 triangulo -> 4 (subdivision completa, el caso clasico)
+      newIdx.push(a, mAB, mCA);
+      newIdx.push(mAB, b, mBC);
+      newIdx.push(mCA, mBC, c);
+      newIdx.push(mAB, mBC, mCA);
+    } else if (splitCount === 1) {
+      // 1 -> 2, cortando por la unica arista dividida (se abanica desde el
+      // vertice opuesto a esa arista, que no se mueve)
+      if (mAB != null) { newIdx.push(a, mAB, c); newIdx.push(mAB, b, c); }
+      else if (mBC != null) { newIdx.push(a, b, mBC); newIdx.push(a, mBC, c); }
+      else { newIdx.push(a, b, mCA); newIdx.push(mCA, b, c); }
+    } else {
+      // 1 -> 3, dos de las tres aristas divididas. IMPORTANTE: el abanico
+      // tiene que salir de uno de los dos PUNTOS MEDIOS nuevos, NUNCA del
+      // vertice que las dos aristas divididas comparten -- abanicar desde
+      // el vertice compartido genera una diagonal que conecta los otros
+      // dos vertices originales, y esos dos vertices son justo los
+      // extremos de una de las aristas que se querian partir (quedaba
+      // reconstruida sin querer, como una arista de mas compartida por 4
+      // triangulos en vez de 2 -- el bug real que aparecia como
+      // "T-junctions" en las pruebas). Abanicando desde un punto medio se
+      // evita el problema: ningun triangulo nuevo vuelve a conectar
+      // directamente los dos extremos de una arista partida.
+      if (mAB != null && mBC != null) {
+        newIdx.push(mAB, b, mBC); newIdx.push(mAB, mBC, c); newIdx.push(mAB, c, a);
+      } else if (mBC != null && mCA != null) {
+        newIdx.push(mBC, c, mCA); newIdx.push(mBC, mCA, a); newIdx.push(mBC, a, b);
+      } else {
+        newIdx.push(mCA, a, mAB); newIdx.push(mCA, mAB, b); newIdx.push(mCA, b, c);
+      }
+    }
+  }
+
+  // Red de seguridad final: insistir MUCHO con Pellizcar/Empujar sobre el
+  // mismo punto (muchas pasadas, fuerza alta, sobre una malla ya densa)
+  // puede juntar 2 o 3 vertices casi en el mismo lugar -- si eso pasa justo
+  // donde se acaba de agregar un vertice nuevo, puede salir un triangulo de
+  // area practicamente cero.
+  //
+  // OJO (bug real, reportado por Andres como "se rompe mucho" / un agujero
+  // visible en la punta de una oreja tirada muy fuerte, sept. 2026): el
+  // razonamiento original de "sacarlos aca no deja agujeros visibles,
+  // porque un triangulo de area cero no ocupaba espacio" es FALSO en
+  // general -- un triangulo casi-degenerado SIGUE compartiendo sus 3
+  // aristas con sus vecinos normales, y sacarlo le resta un usuario a esas
+  // aristas; si alguna de esas aristas solo tenia 2 triangulos en total (el
+  // degenerado + 1 vecino real), sacar el degenerado deja esa arista con UN
+  // solo triangulo -- una grieta real, no solo un defecto cosmetico. Esto
+  // es justo lo que mas facil pasa en la punta de una figura estirada mucho
+  // (el lugar donde la malla ya esta mas retorcida y con mas triangulos
+  // casi-planos). Un chequeo con Playwright confirmo esto de forma directa:
+  // agrupando vertices por POSICION (para no confundir la costura de UV de
+  // una esfera, que duplica vertices a proposito, con una grieta de
+  // verdad), una esfera sin tocar da 0 aristas usadas una sola vez, pero
+  // despues de tirar fuerte de un solo punto aparecian ~400 aristas
+  // colgantes, TODAS concentradas a menos de 15mm de la punta esculpida.
+  //
+  // Arreglo: antes de decidir, se cuenta cuantos triangulos usa cada arista
+  // en TODO `newIdx` (no solo mirando el propio triangulo degenerado). Un
+  // triangulo casi-degenerado solo se saca si NINGUNA de sus 3 aristas
+  // quedaria con un solo usuario al sacarlo -- si sacarlo abriria una
+  // grieta, se prefiere dejarlo puesto (invisible, area ~0, no rompe nada)
+  // antes que abrir un agujero de verdad.
+  function edgeKeyIdx(p, q) { return p < q ? (p + '_' + q) : (q + '_' + p); }
+  const edgeUseCount = new Map();
+  for (let t = 0; t < newIdx.length; t += 3) {
+    const a = newIdx[t], b = newIdx[t + 1], c = newIdx[t + 2];
+    [[a, b], [b, c], [c, a]].forEach(([p, q]) => {
+      if (p === q) return; // arista degenerada en si misma (vertices repetidos): no es una arista real
+      const key = edgeKeyIdx(p, q);
+      edgeUseCount.set(key, (edgeUseCount.get(key) || 0) + 1);
+    });
+  }
+  const cleanIdx = [];
+  for (let t = 0; t < newIdx.length; t += 3) {
+    const a = newIdx[t], b = newIdx[t + 1], c = newIdx[t + 2];
+    if (a === b || b === c || c === a) continue; // sin aristas reales -- sacarlo nunca deja nada colgando
+    const abx = px[b * 3] - px[a * 3], aby = px[b * 3 + 1] - px[a * 3 + 1], abz = px[b * 3 + 2] - px[a * 3 + 2];
+    const acx = px[c * 3] - px[a * 3], acy = px[c * 3 + 1] - px[a * 3 + 1], acz = px[c * 3 + 2] - px[a * 3 + 2];
+    const crx = aby * acz - abz * acy, cry = abz * acx - abx * acz, crz = abx * acy - aby * acx;
+    if (crx * crx + cry * cry + crz * crz < 1e-9) {
+      const wouldCrack = [[a, b], [b, c], [c, a]].some(([p, q]) => (edgeUseCount.get(edgeKeyIdx(p, q)) || 0) <= 1);
+      if (!wouldCrack) continue; // area casi nula Y seguro sacarlo -- afuera
+    }
+    cleanIdx.push(a, b, c);
+  }
+
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(px, 3));
+  if (uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(cleanIdx);
+  adjacencyCache.delete(geo.uuid); // la topologia cambio -- la adyacencia vieja (para el pincel Suavizar) ya no sirve
+  return true;
+}
+
+// Relajado automatico compartido (ver applySculptStroke): se separo a una
+// funcion aparte para que los pinceles que "estiran" la malla -- Empujar/
+// Hundir/Pellizcar/Inflar/Arrastrar/Arcilla -- puedan reusarlo todos, en
+// vez de que solo el bloque de Empujar/Hundir lo tuviera.
+function applySculptAutoRelax(geo, posAttr, touchedFalloff, count, amountMul) {
+  const RELAX_AMOUNT = 0.18 * (amountMul || 1);
+  const adj = getAdjacency(geo);
+  const afterStroke = posAttr.array.slice();
+  for (let i = 0; i < count; i++) {
+    const w = touchedFalloff[i];
+    if (w <= 0) continue;
+    const neighbors = adj[i];
+    if (!neighbors || neighbors.size === 0) continue;
+    let ax = 0, ay = 0, az = 0;
+    neighbors.forEach(n => { ax += afterStroke[n * 3]; ay += afterStroke[n * 3 + 1]; az += afterStroke[n * 3 + 2]; });
+    const cnt = neighbors.size;
+    ax /= cnt; ay /= cnt; az /= cnt;
+    const vx = afterStroke[i * 3], vy = afterStroke[i * 3 + 1], vz = afterStroke[i * 3 + 2];
+    const k = w * RELAX_AMOUNT;
+    posAttr.setXYZ(i, vx + (ax - vx) * k, vy + (ay - vy) * k, vz + (az - vz) * k);
+  }
+}
+
+// Subdivide TODA la malla seleccionada una vez (cada triangulo -> 4), sin
+// importar donde este el pincel -- el boton "+ Densidad Malla" que pidio
+// Andres viendo Nomad Sculpt, sept. 2026. A diferencia de la Subdivision
+// Dinamica automatica (dyntopoSubdivideNearBrush, que solo refina CERCA de
+// donde se esta esculpiendo en ese momento), esto se usa ANTES de esculpir,
+// para dejar mas malla disponible en TODA la figura de una sola vez (por
+// ejemplo, antes de intentar estirar una oreja bien fina y larga).
+function subdivideMeshUniform(entry) {
+  const geo = entry.mesh.geometry;
+  const index = geo.index;
+  if (!index) return false; // geometria no indexada (no deberia pasar con los kinds esculpibles)
+  const triCount = index.count / 3;
+  if (triCount * 4 > DYNTOPO_MAX_TRIS) {
+    showToast('Esta figura ya está cerca del límite de detalle del Esculpir', 'info');
+    return false;
+  }
+
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const idxArr = index.array;
+  const posArr = posAttr.array;
+
+  // Misma canonicalizacion por POSICION que dyntopoSubdivideNearBrush (ver
+  // el comentario largo ahi): evita que el polo/costura de UV de una
+  // esfera -- vertices DISTINTOS que ocupan el MISMO lugar -- terminen con
+  // dos vertices-medio distintos para lo que es, en el espacio, la misma
+  // arista real (eso es justo lo que dejaba una grieta angosta apenas se
+  // subdividia cerca del polo).
+  const vertCount = posArr.length / 3;
+  const canonOf = new Int32Array(vertCount);
+  {
+    const posToCanon = new Map();
+    for (let v = 0; v < vertCount; v++) {
+      const key = Math.round(posArr[v * 3] * 1000) + '_' + Math.round(posArr[v * 3 + 1] * 1000) + '_' + Math.round(posArr[v * 3 + 2] * 1000);
+      let c = posToCanon.get(key);
+      if (c === undefined) { c = v; posToCanon.set(key, c); }
+      canonOf[v] = c;
+    }
+  }
+  function edgeKey(p, q) {
+    const cp = canonOf[p], cq = canonOf[q];
+    return cp < cq ? (cp + '_' + cq) : (cq + '_' + cp);
+  }
+
+  // Acá se subdivide CADA arista (a diferencia de dyntopoSubdivideNearBrush,
+  // que solo subdivide las que superan un largo objetivo), asi que cada
+  // triangulo original siempre termina en el caso clasico 1 -> 4 -- no hace
+  // falta el manejo especial de 1->2/1->3 de la version adaptativa.
+  const px = Array.from(posArr);
+  const uv = uvAttr ? Array.from(uvAttr.array) : null;
+  const edgeMidVertex = new Map();
+  for (let t = 0; t < triCount; t++) {
+    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
+    [[a, b], [b, c], [c, a]].forEach(([p, q]) => {
+      const key = edgeKey(p, q);
+      if (edgeMidVertex.has(key)) return;
+      const mIdx = px.length / 3;
+      px.push((posArr[p * 3] + posArr[q * 3]) / 2, (posArr[p * 3 + 1] + posArr[q * 3 + 1]) / 2, (posArr[p * 3 + 2] + posArr[q * 3 + 2]) / 2);
+      if (uv) uv.push((uvAttr.array[p * 2] + uvAttr.array[q * 2]) / 2, (uvAttr.array[p * 2 + 1] + uvAttr.array[q * 2 + 1]) / 2);
+      edgeMidVertex.set(key, mIdx);
+    });
+  }
+
+  const newIdx = [];
+  for (let t = 0; t < triCount; t++) {
+    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
+    const mAB = edgeMidVertex.get(edgeKey(a, b));
+    const mBC = edgeMidVertex.get(edgeKey(b, c));
+    const mCA = edgeMidVertex.get(edgeKey(c, a));
+    newIdx.push(a, mAB, mCA);
+    newIdx.push(mAB, b, mBC);
+    newIdx.push(mCA, mBC, c);
+    newIdx.push(mAB, mBC, mCA);
+  }
+
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(px, 3));
+  if (uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(newIdx);
+  adjacencyCache.delete(geo.uuid); // la topologia cambio -- la adyacencia vieja (Suavizar/relajado) ya no sirve
+  // OJO: weldGroupsCache NO se borra a proposito -- los vertices
+  // ORIGINALES quedan en los mismos indices/lugares de siempre (solo se
+  // agregaron vertices nuevos al final), asi que los grupos ya calculados
+  // siguen valiendo (ver getWeldMasterOf).
+  weldDuplicatePositions(geo);
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  entry.sculpted = true;
+  syncSymmetryMirrorsFor(entry.id);
+  return true;
+}
+
+function applySculptStroke(entry, localPoint, brush, size, strength) {
+  if (entry.boolOp || isBoolOperand(entry)) return;
+  const centers = [{ pt: localPoint, signX: 1 }];
+  if (symmetryXInput && symmetryXInput.checked) {
+    centers.push({ pt: new THREE.Vector3(-localPoint.x, localPoint.y, localPoint.z), signX: -1 });
+  }
+
+  const geo = entry.mesh.geometry;
+  const posAttr = geo.attributes.position;
+  const normAttr = geo.attributes.normal;
+  const radius = size;
+  const count = posAttr.count;
+
+  // Empujar/Hundir/Arcilla usan una direccion FIJA para TODO el trazo (ver
+  // sculptStrokeNormal mas arriba) en vez de la normal EN VIVO de cada
+  // vertice -- se calcula una sola vez, en el primer dab del trazo,
+  // promediando las normales bajo el pincel en ESE momento (antes de que
+  // el pincel mismo empiece a deformar la zona). Bug real reportado por
+  // Andres ("se rompe mucho", un agujero oscuro o una bifurcacion en la
+  // punta de una figura estirada mucho, sept. 2026): reusar la normal EN
+  // VIVO de cada vertice en cada dab hace que, apenas la punta empieza a
+  // alargarse, esa normal se vuelva inestable (casi paralela a la
+  // superficie, o de plano invertida si la malla se pliega apenas un poco
+  // sobre si misma) -- el siguiente dab entonces empuja para cualquier
+  // lado en vez de seguir estirando en linea recta, lo que abre la punta
+  // en 2 (bifurcacion) o la dobla sobre si misma (normal invertida = se ve
+  // la cara de ADENTRO de la malla, sin luz directa = una mancha oscura
+  // que parece un agujero, aunque la malla siga cerrada). Fijar la
+  // direccion en el primer dab (cuando la superficie todavia es la
+  // original, sin distorsionar) y reusarla evita esa realimentacion,
+  // igual que el brush "estandar" de Blender/ZBrush. Inflar y Arrastrar NO
+  // entran aca a proposito: Inflar quiere seguir la forma actual en cada
+  // dab (infla TODA la zona pareja, no estira un solo punto, asi que no
+  // sufre el mismo problema) y Arrastrar usa la diferencia entre dabs, no
+  // una normal.
+  if ((brush === 'push' || brush === 'pull' || brush === 'clay') && !sculptStrokeNormal) {
+    let anx = 0, any = 0, anz = 0, acnt = 0;
+    const c0 = centers[0].pt;
+    if (normAttr) {
+      for (let i = 0; i < count; i++) {
+        const dx = posAttr.getX(i) - c0.x, dy = posAttr.getY(i) - c0.y, dz = posAttr.getZ(i) - c0.z;
+        if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+        anx += normAttr.getX(i); any += normAttr.getY(i); anz += normAttr.getZ(i);
+        acnt++;
+      }
+    }
+    const alen = Math.sqrt(anx * anx + any * any + anz * anz);
+    sculptStrokeNormal = (acnt > 0 && alen > 1e-6)
+      ? new THREE.Vector3(anx / alen, any / alen, anz / alen)
+      : new THREE.Vector3(0, 1, 0); // nada bajo el pincel (caso raro) -- direccion de respaldo
+  }
+
+  if (brush === 'smooth') {
+    const adj = getAdjacency(geo);
+    const original = posAttr.array.slice();
+    for (let i = 0; i < count; i++) {
+      const vx = original[i * 3], vy = original[i * 3 + 1], vz = original[i * 3 + 2];
+      let maxFalloff = 0;
+      centers.forEach(c => {
+        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist <= radius) maxFalloff = Math.max(maxFalloff, 1 - dist / radius);
+      });
+      if (maxFalloff <= 0) continue;
+      const neighbors = adj[i];
+      if (!neighbors || neighbors.size === 0) continue;
+      let ax = 0, ay = 0, az = 0;
+      neighbors.forEach(n => { ax += original[n * 3]; ay += original[n * 3 + 1]; az += original[n * 3 + 2]; });
+      const cnt = neighbors.size;
+      ax /= cnt; ay /= cnt; az /= cnt;
+      const k = maxFalloff * strength * 0.15;
+      posAttr.setXYZ(i, vx + (ax - vx) * k, vy + (ay - vy) * k, vz + (az - vz) * k);
+    }
+  } else if (brush === 'flatten') {
+    centers.forEach(c => {
+      let avgX = 0, avgY = 0, avgZ = 0;
+      let avgNx = 0, avgNy = 0, avgNz = 0;
+      let cnt = 0;
+      for (let i = 0; i < count; i++) {
+        const vx = posAttr.getX(i), vy = posAttr.getY(i), vz = posAttr.getZ(i);
+        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
+        if (Math.sqrt(dx * dx + dy * dy + dz * dz) <= radius) {
+          avgX += vx; avgY += vy; avgZ += vz;
+          if (normAttr) { avgNx += normAttr.getX(i); avgNy += normAttr.getY(i); avgNz += normAttr.getZ(i); }
+          cnt++;
+        }
+      }
+      if (cnt > 0) {
+        avgX /= cnt; avgY /= cnt; avgZ /= cnt;
+        let norm = new THREE.Vector3(avgNx, avgNy, avgNz).normalize();
+        if (norm.lengthSq() < 0.001) norm.set(0, 1, 0);
+        for (let i = 0; i < count; i++) {
+          const vx = posAttr.getX(i), vy = posAttr.getY(i), vz = posAttr.getZ(i);
+          const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dist > radius) continue;
+          const t = 1 - dist / radius;
+          const falloff = t * t * (3 - 2 * t);
+          const distToPlane = (vx - avgX) * norm.x + (vy - avgY) * norm.y + (vz - avgZ) * norm.z;
+          const k = falloff * strength * 0.2;
+          posAttr.setXYZ(i, vx - norm.x * distToPlane * k, vy - norm.y * distToPlane * k, vz - norm.z * distToPlane * k);
+        }
+      }
+    });
+  } else if (brush === 'clay') {
+    // Arcilla (Clay Buildup, pedido por Andres viendo Nomad Sculpt, sept.
+    // 2026): como Aplanar, pero en vez de emparejar hacia el plano
+    // PROMEDIO actual de la zona, junta material hacia un plano CORRIDO
+    // una distancia fija en la direccion FIJA del trazo (sculptStrokeNormal,
+    // igual que Empujar/Hundir) -- asi "amontona" una capa pareja en vez de
+    // solo estirar un pico, el efecto clasico de esta herramienta en
+    // ZBrush/Nomad. Usa el mismo relajado automatico que Empujar/Hundir
+    // (ver applySculptAutoRelax) porque tambien puede estirar la malla.
+    const origPos = posAttr.array.slice();
+    const touchedFalloff = new Float32Array(count);
+    const OFFSET = radius * 0.35; // cuanto se "amontona" por encima del promedio
+    centers.forEach(c => {
+      let avgX = 0, avgY = 0, avgZ = 0, cnt = 0;
+      for (let i = 0; i < count; i++) {
+        const dx = origPos[i * 3] - c.pt.x, dy = origPos[i * 3 + 1] - c.pt.y, dz = origPos[i * 3 + 2] - c.pt.z;
+        if (dx * dx + dy * dy + dz * dz <= radius * radius) {
+          avgX += origPos[i * 3]; avgY += origPos[i * 3 + 1]; avgZ += origPos[i * 3 + 2]; cnt++;
+        }
+      }
+      if (cnt === 0) return;
+      avgX /= cnt; avgY /= cnt; avgZ /= cnt;
+      const nx = sculptStrokeNormal.x * c.signX, ny = sculptStrokeNormal.y, nz = sculptStrokeNormal.z;
+      const planeX = avgX + nx * OFFSET, planeY = avgY + ny * OFFSET, planeZ = avgZ + nz * OFFSET;
+      for (let i = 0; i < count; i++) {
+        const vx = origPos[i * 3], vy = origPos[i * 3 + 1], vz = origPos[i * 3 + 2];
+        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist > radius) continue;
+        const t = 1 - dist / radius;
+        const falloff = t * t * (3 - 2 * t);
+        const distToPlane = (vx - planeX) * nx + (vy - planeY) * ny + (vz - planeZ) * nz;
+        const k = falloff * strength * 0.35;
+        // A diferencia de Empujar/Hundir (paso FIJO por dab, acotado por
+        // falloff*strength), este paso es proporcional a distToPlane, que
+        // puede ser grande si el vertice quedo lejos del plano (por
+        // ejemplo, la zona tocada quedo dispareja tras varios dabs
+        // seguidos) -- sin un tope, un paso grande de golpe puede estirar
+        // demasiado una arista respecto de sus vecinas y dejar una grieta
+        // en la Subdivision Dinamica. Se limita el paso maximo por dab
+        // (proporcional al tamano del pincel), igual de eficaz para
+        // "amontonar" en varios dabs seguidos pero sin el salto brusco.
+        const maxStep = radius * 0.08;
+        const step = Math.max(-maxStep, Math.min(maxStep, distToPlane * k));
+        posAttr.setXYZ(i, vx - nx * step, vy - ny * step, vz - nz * step);
+        if (falloff > touchedFalloff[i]) touchedFalloff[i] = falloff;
+      }
+    });
+    // Arcilla relaja un poco MAS fuerte que Empujar/Hundir/Arrastrar (2x):
+    // el paso de cada vertice depende de que tan lejos este del plano, asi
+    // que dos vertices vecinos pueden recibir empujones bastante distintos
+    // en el mismo dab (a diferencia del paso PAREJO de Empujar/Hundir) --
+    // el relajado extra ayuda a que esa diferencia no deje la malla
+    // demasiado dispareja para la Subdivision Dinamica de mas abajo.
+    applySculptAutoRelax(geo, posAttr, touchedFalloff, count, 3);
+  } else {
+    const origPos = posAttr.array.slice();
+    const origNorm = normAttr ? normAttr.array.slice() : null;
+    // Guarda, por vertice, cuanto "peso" (falloff) le toco en este trazo --
+    // se reusa abajo para la pasada de relajado, en vez de recalcularlo.
+    const touchedFalloff = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const vx = origPos[i * 3], vy = origPos[i * 3 + 1], vz = origPos[i * 3 + 2];
+      let totalDx = 0, totalDy = 0, totalDz = 0;
+      let maxFalloff = 0;
+      centers.forEach(c => {
+        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist > radius) return;
+        const t = 1 - dist / radius;
+        const falloff = t * t * (3 - 2 * t);
+        if (falloff > maxFalloff) maxFalloff = falloff;
+        if (brush === 'pinch') {
+          const k = falloff * strength * 0.08;
+          totalDx += (c.pt.x - vx) * k;
+          totalDy += (c.pt.y - vy) * k;
+          totalDz += (c.pt.z - vz) * k;
+        } else if (brush === 'inflate') {
+          // Inflar: cada vertice se infla a lo largo de SU PROPIA normal
+          // actual (recalculada al principio de este dab), no de una
+          // direccion fija de trazo -- a diferencia de Empujar/Hundir,
+          // Inflar mueve TODA la zona tocada pareja hacia afuera de su
+          // propia forma, como un globo, en vez de estirar un solo punto,
+          // asi que no sufre la misma inestabilidad y puede seguir la
+          // normal en vivo sin problema.
+          if (origNorm) {
+            const k = falloff * strength * 0.5;
+            totalDx += origNorm[i * 3] * k;
+            totalDy += origNorm[i * 3 + 1] * k;
+            totalDz += origNorm[i * 3 + 2] * k;
+          }
+        } else if (brush === 'drag') {
+          // Arrastrar: desliza la superficie tocada segun hacia donde se
+          // movio el lapiz desde el dab anterior (sculptLastDragPoint,
+          // ver mas arriba) -- como correr arcilla de costado con el
+          // dedo, no como inflarla/hundirla. El PRIMER dab de cada trazo
+          // no mueve nada (todavia no hay "hacia donde" moverse).
+          if (sculptLastDragPoint) {
+            const ddx = (c.pt.x - sculptLastDragPoint.x) * c.signX;
+            const ddy = c.pt.y - sculptLastDragPoint.y;
+            const ddz = c.pt.z - sculptLastDragPoint.z;
+            const k = falloff * strength * 0.15;
+            totalDx += ddx * k;
+            totalDy += ddy * k;
+            totalDz += ddz * k;
+          }
+        } else {
+          // Direccion FIJA del trazo (ver arriba) -- espejada en X para el
+          // centro de Simetria en vivo (signX === -1), igual que ya se
+          // espeja el propio punto de contacto mas arriba.
+          const nx = sculptStrokeNormal.x * c.signX;
+          const ny = sculptStrokeNormal.y;
+          const nz = sculptStrokeNormal.z;
+          const dir = brush === 'pull' ? -1 : 1;
+          const k = falloff * strength * 0.6 * dir;
+          totalDx += nx * k;
+          totalDy += ny * k;
+          totalDz += nz * k;
+        }
+      });
+      if (totalDx !== 0 || totalDy !== 0 || totalDz !== 0) {
+        posAttr.setXYZ(i, vx + totalDx, vy + totalDy, vz + totalDz);
+      }
+      touchedFalloff[i] = maxFalloff;
+    }
+
+    // Relajado automatico (reporte de Andres: "se rompe si modificas
+    // mucho, no tienen que seguir las mallas rellenandose?"): esta app no
+    // tiene subdivision dinamica de verdad para todos los casos -- varios
+    // pinceles solo MUEVEN los vertices que ya existen. Estirar una zona
+    // chica muy lejos de su forma original (una "oreja" arrastrando el
+    // lapiz, o pasando muchas veces por el mismo lugar) hace que esos
+    // pocos vertices formen triangulos cada vez mas finos y estirados
+    // respecto de sus vecinos que quedaron atras sin moverse -- en algun
+    // punto se pliegan sobre si mismos o sobre el resto de la figura, lo
+    // que se ve como una "aleta" rota o un hueco (no es un agujero de
+    // verdad, es la propia malla doblada mostrando su cara de adentro).
+    // Cada trazo relaja un poco la zona tocada hacia el promedio de sus
+    // vecinos -- como un "Suavizar" chiquito mezclado en cada pincel que
+    // estira -- asi la zona estirada se reparte mas parecido a como se
+    // rellenaria con mas malla, en vez de quedar una punta finita y
+    // aislada (ver applySculptAutoRelax, compartido con Arcilla).
+    applySculptAutoRelax(geo, posAttr, touchedFalloff, count);
+  }
+
+  // Volver a pegar los vertices "duplicados a proposito" (polo/costura de
+  // UV, ver weldDuplicatePositions) ANTES de subdividir -- si el trazo los
+  // separo un poco, es aca donde hay que corregirlo, para que la
+  // Subdivision Dinamica de abajo los siga viendo como el mismo punto.
+  weldDuplicatePositions(geo);
+
+  // Subdivision Dinamica (Dyntopo-lite, ver dyntopoSubdivideNearBrush mas
+  // arriba): solo tiene sentido para los pinceles que ESTIRAN la malla
+  // (Empujar/Hundir/Pellizcar) -- Suavizar/Aplanar no alargan ninguna
+  // arista, asi que revisarlos en cada trazo seria trabajo de mas sin
+  // ningun efecto.
+  if (brush !== 'smooth' && brush !== 'flatten') {
+    dyntopoSubdivideNearBrush(entry, geo, centers, radius);
+  }
+
+  geo.attributes.position.needsUpdate = true;
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  entry.sculpted = true;
+
+  // Recordar este punto de contacto para el PROXIMO dab del pincel
+  // Arrastrar (ver sculptLastDragPoint mas arriba) -- se guarda pase lo
+  // que pase el pincel actual, asi cambiar de pincel a mitad de trazo no
+  // deja a Arrastrar con un punto de partida viejo/salteado.
+  sculptLastDragPoint = localPoint.clone();
+
+  syncSymmetryMirrorsFor(entry.id);
+}
+
+// Detectar el inicio de un trazo de escultura ANTES de que OrbitControls/
+// TransformControls procesen el mismo toque (mismo truco que ya se usa
+// para el enrutado de cuadrantes en "4 vistas": un listener en fase de
+// "captura" sobre #canvasWrap, un ancestro del canvas).
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'sculpt' || selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind === 'null') return; // un Nulo no tiene superficie para esculpir
+  if (!sculptRayHit(entry, e.clientX, e.clientY)) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
+  sculptDragging = true;
+  sculptStrokeNormal = null; // trazo nuevo -- se vuelve a fijar en el primer dab
+  sculptLastDragPoint = null; // trazo nuevo -- el pincel Arrastrar recien tiene "de donde partir" en el 2do dab
+  orbit.enabled = false;
+  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY };
+}, { capture: true });
+
+window.addEventListener('pointermove', (e) => {
+  if (!sculptDragging) return;
+  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY };
+});
+
+function endSculptStroke() {
+  if (!sculptDragging) return;
+  sculptDragging = false;
+  sculptStrokeNormal = null;
+  sculptLastDragPoint = null;
+  pendingSculptPoint = null;
+  orbit.enabled = true;
+  pushHistory(); // guarda el estado esculpido para poder deshacerlo
+}
+window.addEventListener('pointerup', endSculptStroke);
+window.addEventListener('pointercancel', endSculptStroke); // la tablet puede cortar el toque sin avisar con pointerup
+
+// --- Brocha visible del Esculpir ---
+// Un circulo apoyado sobre la figura marca donde esta el lapiz y cuanto
+// abarca el Radio; el circulo chico de adentro es la Fuerza. Con Simetria X
+// aparece otro, mas suave, del lado espejado. El color dice que hace:
+// verde saca, azul hunde, blanco acomoda. Punteado = ahi no se esculpe
+// (fondo, u otra figura sin elegir). Muchas tablets no avisan donde esta el
+// lapiz hasta que toca: por eso, sin puntero, queda suave en el ultimo lugar.
+// Se dibuja en un SVG encima de la vista: no sale en las imagenes exportadas.
+const BRUSH_COLORS = { push: '#7dff6a', clay: '#7dff6a', inflate: '#7dff6a', pull: '#4db8ff' };
+const BRUSH_SEGMENTS = 56;
+const BRUSH_HOVER_MAX_TRIS = 20000; // en mallas mas pesadas, al pasar por encima no se prueba alrededor del puntero
+const BRUSH_REST_OPACITY = 0.6;
+const brushSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+brushSvg.id = 'brushCursor';
+const [brushMirrorMark, brushMark] = [0, 1].map(() => {
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const mark = { g };
+  ['halo', 'ring', 'force', 'dot'].forEach(name => {
+    mark[name] = document.createElementNS('http://www.w3.org/2000/svg', name === 'dot' ? 'circle' : 'path');
+    mark[name].setAttribute('class', name);
+    g.appendChild(mark[name]);
+  });
+  mark.dot.setAttribute('r', '3');
+  brushSvg.appendChild(g);
+  return mark;
+});
+wrap.appendChild(brushSvg);
+
+let brushHover = null;      // { clientX, clientY } mientras el puntero pasa por encima sin apretar
+let brushHoverMoved = false;
+let brushOnFigure = false;  // el puntero esta sobre la figura elegida
+let brushSpot = null;       // ultimo lugar tocado: { id, geo, point, normal }, en el espacio propio de la figura
+let brushShowUntil = 0;     // al mover Radio o Fuerza se ve fuerte un momento
+let brushHoverSelected = null;
+const brushHoverView = new THREE.Matrix4();
+
+wrap.addEventListener('pointermove', (e) => {
+  if (toolMode !== 'sculpt' || sculptDragging) return;
+  brushHover = e.buttons === 0 && e.target === renderer.domElement ? { clientX: e.clientX, clientY: e.clientY } : null;
+  brushHoverMoved = true;
+});
+wrap.addEventListener('pointerdown', () => { brushHover = null; });
+wrap.addEventListener('pointerleave', () => { brushHover = null; });
+[brushSizeInput, brushStrengthInput].forEach(input => {
+  if (input) input.addEventListener('input', () => { brushShowUntil = performance.now() + 1200; });
+});
+
+// La direccion de la superficie se promedia en la zona: con la de un solo
+// triangulo el circulo temblaria al pasar de una cara a la otra.
+function setBrushSpot(entry, hit) {
+  const geo = entry.mesh.geometry, P = geo.attributes.position, N = geo.attributes.normal;
+  const reach = (parseFloat(brushSizeInput.value) * 0.5) ** 2, n = hit.normal, sum = n.clone();
+  for (let i = 0; N && i < P.count; i++) {
+    const dx = P.getX(i) - hit.point.x, dy = P.getY(i) - hit.point.y, dz = P.getZ(i) - hit.point.z;
+    if (dx * dx + dy * dy + dz * dz > reach) continue;
+    const nx = N.getX(i), ny = N.getY(i), nz = N.getZ(i);
+    if (nx * n.x + ny * n.y + nz * n.z > 0.2) { sum.x += nx; sum.y += ny; sum.z += nz; }
+  }
+  brushSpot = { id: entry.id, geo, point: hit.point, normal: sum.normalize() };
+}
+
+function hoverBrush(entry, view) {
+  const { clientX, clientY } = brushHover;
+  const { rect, cam } = view;
+  pointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(pointer, cam);
+  const solids = Array.from(sceneObjects.values()).filter(o => o.visible && o.kind !== 'null' && !isAncestorHidden(o)).map(o => o.pickMesh);
+  const front = raycaster.intersectObjects(solids, false).find(h => h.object.userData.ownerId != null);
+  brushOnFigure = false;
+  if (!entry || (front && front.object.userData.ownerId !== entry.id)) return; // otra figura delante: tocar la elige
+  const geo = entry.mesh.geometry;
+  const tris = (geo.index ? geo.index.count : geo.attributes.position.count) / 3;
+  const hit = sculptRayHit(entry, clientX, clientY, tris > BRUSH_HOVER_MAX_TRIS);
+  if (hit) { setBrushSpot(entry, hit); brushOnFigure = true; }
+}
+
+// Sin un ultimo lugar (recien se entra a Esculpir, o se deshizo algo): el
+// centro de la figura tal como se ve.
+function restBrushSpot(entry, view) {
+  if (brushSpot && brushSpot.id === entry.id && brushSpot.geo === entry.mesh.geometry) return;
+  const c = entryWorldBox(entry).getCenter(new THREE.Vector3()).project(view.cam);
+  const hit = sculptRayHit(entry, view.rect.left + (c.x + 1) / 2 * view.rect.width, view.rect.top + (1 - c.y) / 2 * view.rect.height);
+  if (hit) setBrushSpot(entry, hit);
+}
+
+function drawBrushMark(mark, center, u, v, view, off) {
+  const toScreen = (p) => {
+    p.project(view.cam);
+    return p.z < 1 ? [(p.x + 1) / 2 * view.rect.width, (1 - p.y) / 2 * view.rect.height] : null;
+  };
+  const circle = (k) => {
+    let d = '';
+    for (let i = 0; i < BRUSH_SEGMENTS; i++) {
+      const a = i / BRUSH_SEGMENTS * Math.PI * 2;
+      const q = toScreen(center.clone().addScaledVector(u, Math.cos(a) * k).addScaledVector(v, Math.sin(a) * k));
+      if (!q) return '';
+      d += (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1);
+    }
+    return d + 'Z';
+  };
+  const c = toScreen(center.clone()), outer = circle(1);
+  mark.g.style.display = c && outer ? '' : 'none';
+  if (!c || !outer) return;
+  mark.g.classList.toggle('off', off);
+  mark.halo.setAttribute('d', outer);
+  mark.ring.setAttribute('d', outer);
+  mark.force.setAttribute('d', off ? '' : circle(parseFloat(brushStrengthInput.value) / 100));
+  mark.dot.setAttribute('cx', c[0].toFixed(1));
+  mark.dot.setAttribute('cy', c[1].toFixed(1));
+}
+
+function updateBrushCursor() {
+  const sculpting = toolMode === 'sculpt';
+  renderer.domElement.style.cursor = sculpting ? 'crosshair' : '';
+  if (!sculpting) { brushSvg.style.display = 'none'; brushHover = null; brushSpot = null; return; }
+  const chosen = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const entry = chosen && chosen.kind !== 'null' && chosen.mesh.geometry && chosen.visible && !isAncestorHidden(chosen) ? chosen : null;
+  const at = sculptDragging ? pendingSculptPoint : brushHover;
+  const view = at ? getPointerRayContext(at.clientX, at.clientY)
+    : fourViewMode ? { rect: quadrantRectDOM(activeQuadrant), cam: GRID_CAMS[activeQuadrant] }
+    : { rect: renderer.domElement.getBoundingClientRect(), cam: activeCamera };
+  view.cam.updateMatrixWorld();
+
+  if (at && !sculptDragging) {
+    const now = new THREE.Matrix4().multiplyMatrices(view.cam.projectionMatrix, view.cam.matrixWorldInverse);
+    if (brushHoverMoved || brushHoverSelected !== selectedId || !now.equals(brushHoverView)) hoverBrush(entry, view);
+    brushHoverMoved = false;
+    brushHoverSelected = selectedId;
+    brushHoverView.copy(now);
+  }
+  if (!at && entry) restBrushSpot(entry, view);
+
+  const size = parseFloat(brushSizeInput.value);
+  const onFigure = entry && brushSpot && brushSpot.id === entry.id && (!at || brushOnFigure);
+  if (!onFigure && !at) { brushSvg.style.display = 'none'; return; }
+
+  const base = wrap.getBoundingClientRect();
+  brushSvg.style.display = 'block';
+  brushSvg.style.left = (view.rect.left - base.left) + 'px';
+  brushSvg.style.top = (view.rect.top - base.top) + 'px';
+  brushSvg.style.width = view.rect.width + 'px';
+  brushSvg.style.height = view.rect.height + 'px';
+  brushSvg.style.opacity = at || performance.now() < brushShowUntil ? 1 : BRUSH_REST_OPACITY;
+  brushSvg.style.setProperty('--brush-color', onFigure ? (BRUSH_COLORS[brushType] || '#ffffff') : '#c8c8c8');
+
+  if (onFigure) {
+    // El radio se mide en el espacio propio de la figura, igual que en
+    // applySculptStroke: si esta estirada, el circulo se estira con ella.
+    entry.mesh.updateWorldMatrix(true, false);
+    const M = entry.mesh.matrixWorld;
+    const draw = (mark, point, normal) => {
+      const side = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+      const u = side.cross(normal).normalize(), v = normal.clone().cross(u);
+      const center = point.clone().applyMatrix4(M);
+      const axis = (d) => point.clone().addScaledVector(d, size).applyMatrix4(M).sub(center);
+      drawBrushMark(mark, center, axis(u), axis(v), view, false);
+    };
+    draw(brushMark, brushSpot.point, brushSpot.normal);
+    if (symmetryXInput && symmetryXInput.checked) {
+      const flip = new THREE.Vector3(-1, 1, 1);
+      draw(brushMirrorMark, brushSpot.point.clone().multiply(flip), brushSpot.normal.clone().multiply(flip));
+      brushMirrorMark.g.style.opacity = 0.55;
+    } else brushMirrorMark.g.style.display = 'none';
+    return;
+  }
+
+  // Fuera de la figura: circulo plano bajo el puntero, a la distancia de la
+  // figura elegida para que el tamano no salte al entrar en ella.
+  brushMirrorMark.g.style.display = 'none';
+  const depth = (entry ? entryWorldBox(entry).getCenter(new THREE.Vector3()) : orbit.target.clone()).project(view.cam).z;
+  const center = new THREE.Vector3(((at.clientX - view.rect.left) / view.rect.width) * 2 - 1, -((at.clientY - view.rect.top) / view.rect.height) * 2 + 1, Math.min(depth, 0.9999)).unproject(view.cam);
+  const s = entry ? entry.mesh.getWorldScale(new THREE.Vector3()) : new THREE.Vector3(1, 1, 1);
+  const r = size * (Math.abs(s.x) + Math.abs(s.y) + Math.abs(s.z)) / 3;
+  const u = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(r);
+  const v = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 1).setLength(r);
+  drawBrushMark(brushMark, center, u, v, view, true);
+}
+
+
+brushRow.querySelectorAll('[data-brush]').forEach(b => {
+  b.addEventListener('click', () => {
+    brushType = b.dataset.brush;
+    brushRow.querySelectorAll('[data-brush]').forEach(bb => bb.classList.toggle('active', bb === b));
+  });
+});
+
+// Mostrar el valor actual al lado de Tamaño/Fuerza (pedido por Andres
+// viendo Nomad Sculpt, sept. 2026: sus sliders siempre muestran el numero,
+// no solo la posicion de la perilla). Fuerza ahora es un slider de 1 a 100
+// (en vez de 1 a 10 entero) para que se sienta mas suave/continuo al
+// arrastrarlo -- se muestra como porcentaje y se divide /10 antes de
+// pasarla a applySculptStroke, asi el rango real que usan las formulas de
+// los pinceles (1-10) no cambia, solo la resolucion del control.
+function updateBrushSizeLabel() {
+  if (brushSizeValueEl) brushSizeValueEl.textContent = parseFloat(brushSizeInput.value).toFixed(1).replace(/\.0$/, '') + ' mm';
+}
+function updateBrushStrengthLabel() {
+  if (brushStrengthValueEl) brushStrengthValueEl.textContent = Math.round(parseFloat(brushStrengthInput.value)) + '%';
+}
+if (brushSizeInput) {
+  brushSizeInput.addEventListener('input', updateBrushSizeLabel);
+  updateBrushSizeLabel();
+}
+if (brushStrengthInput) {
+  brushStrengthInput.addEventListener('input', updateBrushStrengthLabel);
+  updateBrushStrengthLabel();
+}
+
+if (densityBtn) {
+  densityBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || entry.kind === 'null') return; // un Nulo no tiene superficie para esculpir
+    const before = entry.mesh.geometry.index ? entry.mesh.geometry.index.count / 3 : 0;
+    const ok = subdivideMeshUniform(entry);
+    if (ok) {
+      const after = entry.mesh.geometry.index.count / 3;
+      showToast(`Malla más densa: ${before} → ${after} triángulos`, 'success');
+      pushHistory(); // que Ctrl+Z pueda deshacer el aumento de densidad
+    }
+  });
+}
+
+if (hairRootRadiusInput) {
+  hairRootRadiusInput.addEventListener('input', () => {
+    HAIR_ROOT_RADIUS = parseFloat(hairRootRadiusInput.value);
+    updateHairPreview(); // si hay un trazo en curso, se ve el grosor nuevo al toque
+  });
+}
+if (hairTipRadiusInput) {
+  hairTipRadiusInput.addEventListener('input', () => {
+    HAIR_TIP_RADIUS = parseFloat(hairTipRadiusInput.value);
+    updateHairPreview();
+  });
+}
+
+// La pieza se elige al SOLTAR, y solo si fue un toque: antes se elegia al
+// apoyar, y con el lapiz cada giro de la vista cambiaba la seleccion.
+let tap = null;
+const TAP_SLOP = { mouse: 5, pen: 10, touch: 12 };
+// timeStamp es el momento real del toque, aunque la tablet venga lenta dibujando
+const isTap = (t, up) => t.travel <= (TAP_SLOP[t.type] || 10) && up.timeStamp - t.time < (t.onGizmo ? 350 : 700);
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  if (tap && tap.id !== e.pointerId) { tap = null; return; } // dos dedos: es zoom, no un toque
+  if (['translate', 'rotate', 'scale'].includes(toolMode)) {
+    tap = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, travel: 0, time: e.timeStamp, onGizmo: transform.dragging };
+    return;
+  }
+  if (transform.dragging) return;
+  if (toolMode === 'hair' || toolMode === 'spline') return; // en modo Pelo/Curva, tocar dibuja -- no selecciona
+  if (toolMode === 'edit') {
+    if (editEntryId == null || !sceneObjects.has(editEntryId)) {
+      setMode(lastObjectTransformMode || 'translate');
+      onPick(e.clientX, e.clientY);
+      return;
+    }
+    handleEditModePick(e.clientX, e.clientY, e.shiftKey);
+    return;
+  }
+  if (toolMode === 'rig') {
+    if (rigEntryId == null || !sceneObjects.has(rigEntryId)) {
+      setMode(lastObjectTransformMode || 'translate');
+      onPick(e.clientX, e.clientY);
+      return;
+    }
+    handleRigModePick(e.clientX, e.clientY);
+    return;
+  }
+  onPick(e.clientX, e.clientY, e);
+});
+window.addEventListener('pointermove', (e) => {
+  if (tap && e.pointerId === tap.id) tap.travel = Math.max(tap.travel, Math.hypot(e.clientX - tap.x, e.clientY - tap.y));
+}, { capture: true });
+// Un toque corto sobre el gizmo no es un arrastre: la pieza vuelve a su
+// lugar exacto (el pulso del lapiz la corria) y se elige lo que hay debajo.
+window.addEventListener('pointerup', (e) => {
+  if (tap && e.pointerId === tap.id && tap.onGizmo && transform.dragging && !altKeyHeld && isTap(tap, e)) {
+    snapPaused = true;
+    transform.reset();
+  }
+}, { capture: true });
+window.addEventListener('pointerup', (e) => {
+  snapPaused = false;
+  if (!tap || e.pointerId !== tap.id) return;
+  const t = tap;
+  tap = null;
+  if (!isTap(t, e) || (t.onGizmo && altKeyHeld)) return;
+  onPick(t.x, t.y, e, t.onGizmo);
+});
+window.addEventListener('pointercancel', () => { tap = null; snapPaused = false; });
+
+// En modo "4 vistas", antes de que OrbitControls/TransformControls procesen
+// el mismo toque hay que decidir a que camara (cuadrante) corresponde --
+// por eso este listener va en la fase de "captura" sobre #canvasWrap (un
+// ancestro del canvas), que se dispara ANTES de que el evento llegue al
+// canvas donde estan enganchados esos controles.
+wrap.addEventListener('pointerdown', (e) => {
+  if (!fourViewMode) return;
+  // Si ya hay un dedo abajo (por ejemplo, arrastrando/orbitando en otro
+  // cuadrante) y llega un SEGUNDO toque simultaneo (un pellizco de zoom, o
+  // un dedo de mas apoyado sin querer junto al lapiz), ese segundo toque
+  // NO es "isPrimary" -- no debe cambiar de camara activa a mitad de un
+  // gesto que todavia esta en curso. Cambiarla ahi (reasignando
+  // orbit.object) deja pendiente el giro/paneo que se estaba acumulando
+  // para la camara VIEJA y se lo aplica de golpe a la camara NUEVA cuando
+  // useCamera() llama a orbit.update() -- eso desalineaba para siempre una
+  // de las camaras fijas (Frente/Izquierda/Arriba), que no se supone que
+  // roten nunca.
+  if (!e.isPrimary) return;
+  const q = quadrantAt(e.clientX, e.clientY);
+  if (q !== activeQuadrant) setActiveQuadrant(q);
+}, { capture: true });
+
+// --- Botonera de modos (mover / rotar / escalar / esculpir / pelo) ---
+const modeButtons = document.querySelectorAll('.tbtn[data-mode]');
+const defaultToolOptions = document.getElementById('defaultToolOptions');
+const statusInfo = document.getElementById('statusInfo');
+const activeModeText = document.getElementById('activeModeText');
+const activeModeDot = document.querySelector('.active-mode-dot');
+const workspaceTabs = document.querySelectorAll('.ws-tab');
+const quickAddMenu = document.getElementById('quickAddMenu');
+const quickAddTriggerBtn = document.getElementById('quickAddTriggerBtn');
+const leftQuickAddBtn = document.getElementById('leftQuickAddBtn');
+const leftFocusBtn = document.getElementById('leftFocusBtn');
+
+function closeQuickAddMenu() {
+  if (quickAddMenu) quickAddMenu.classList.remove('open');
+}
+function toggleQuickAddMenu(forceOpen) {
+  if (!quickAddMenu) return;
+  const open = forceOpen != null ? forceOpen : !quickAddMenu.classList.contains('open');
+  quickAddMenu.classList.toggle('open', open);
+}
+if (quickAddTriggerBtn) {
+  quickAddTriggerBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleQuickAddMenu(); });
+}
+if (leftQuickAddBtn) {
+  leftQuickAddBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleQuickAddMenu(); });
+}
+if (leftFocusBtn) {
+  leftFocusBtn.addEventListener('click', focusCameraOnSelection);
+}
+if (quickAddMenu) {
+  quickAddMenu.querySelectorAll('.qa-item').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const kind = btn.dataset.qaAdd;
+      closeQuickAddMenu();
+      if (kind === 'decal') { if (decalFileInput) decalFileInput.click(); return; }
+      addPrimitive(kind);
+    });
+  });
+}
+window.addEventListener('click', closeQuickAddMenu);
+
+const MODE_NAMES = {
+  translate: 'Mover (G)',
+  rotate: 'Rotar (R)',
+  scale: 'Escalar (S)',
+  edit: 'Edición (Caras / Tab)',
+  rig: 'Huesos & Pose',
+  sculpt: 'Esculpir (Pincel)',
+  hair: 'Dibujar Pelo',
+  spline: 'Curva / Spline'
+};
+
+// --- Huesos: ponerle un esqueleto a un "mono", moverlo y mandarlo al video ---
+// Una figura con esqueleto guarda en entry.rig: { on, bones, pose, keys, attach }
+//   on      = esta activado (la malla se dobla)
+//   bones   = articulaciones, en las medidas propias de la figura
+//   pose    = como esta parado ahora; keys = poses guardadas de "Mi movimiento"
+//   attach  = piezas sueltas del mismo grupo (ojos, gorro...) y que hueso siguen
+// entry._rig es lo calculado (no se guarda): la malla sin doblar, la doblada y
+// cuanto obedece cada vertice. Al editar o esculpir se vuelve a la malla sin
+// doblar, y al salir se recalcula solo.
+const rigRow = document.getElementById('rigRow');
+const rigStatusLabel = document.getElementById('rigStatusLabel');
+const rigMoveSelect = document.getElementById('rigMoveSelect');
+const rigPlayBtn = document.getElementById('rigPlayBtn');
+const rigSymX = document.getElementById('rigSymX');
+
+let rigEntryId = null;
+let selectedRigBone = null;
+let rigAddJointMode = false;
+let rigPlay = null;   // { name, start }
+let rigDrag = null;
+
+const rigEntry = () => (rigEntryId != null ? sceneObjects.get(rigEntryId) || null : null);
+const hasRig = (entry) => !!(entry && entry.rig);
+
+// --- calculo ---
+function rigScaleOf(entry) { return entry.mesh.scale; }
+
+// Huesos y poses guardadas, ya con la escala de la figura aplicada.
+function rigBody(entry) {
+  const s = rigScaleOf(entry).toArray(), mul = v => v && v.map((x, k) => x * s[k]);
+  return {
+    bones: entry.rig.bones.map(b => ({ ...b, pos: mul(b.pos), tip: mul(b.tip), fill: (b.fill || []).map(s => s.map(mul)) })),
+    keys: entry.rig.keys.map(k => ({ q: k.q, p: mul(k.p) }))
+  };
+}
+function rigPoseBody(entry) {
+  const s = rigScaleOf(entry).toArray(), p = entry.rig.pose || emptyPose();
+  return { q: p.q, p: p.p.map((x, k) => x * s[k]) };
+}
+function setRigPose(entry, bodyPose) {
+  const s = rigScaleOf(entry).toArray(), pose = clonePose(bodyPose);
+  pose.p = pose.p.map((x, k) => x / (s[k] || 1));
+  entry.rig.pose = pose;
+}
+
+// Ejes de la figura sin su escala: el espacio donde viven los huesos.
+function rigBodyMatrix(entry) {
+  entry.mesh.updateWorldMatrix(true, false);
+  const s = rigScaleOf(entry);
+  return entry.mesh.matrixWorld.clone().scale(new THREE.Vector3(1 / (s.x || 1), 1 / (s.y || 1), 1 / (s.z || 1)));
+}
+
+// Piezas sueltas que acompañan al cuerpo: las del mismo grupo.
+function rigPieces(entry) {
+  const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  return Array.from(sceneObjects.values()).filter(e => e.id !== entry.id && !isLightKind(e.kind) &&
+    (e.parentId === entry.id || (parent && !isGenerator(parent) && e.parentId === parent.id && !hasRig(e))));
+}
+
+function syncRigAttach(entry) {
+  const rig = entry.rig, known = new Map(rig.attach.map(a => [a.id, a])), pieces = rigPieces(entry);
+  const inv = rigBodyMatrix(entry).invert(), bones = rigBody(entry).bones, mats = entry._rig ? entry._rig.mats : null;
+  rig.attach = pieces.map(p => {
+    if (known.has(p.id)) return known.get(p.id);
+    const c = entryWorldBox(p).getCenter(new THREE.Vector3()).applyMatrix4(inv);
+    // Si el mono ya esta en una pose, se busca el hueso donde esta ahora.
+    if (mats) {
+      let best = 0, d = Infinity;
+      mats.forEach((m, i) => {
+        const r = c.clone().applyMatrix4(m.clone().invert());
+        const q = distToBone(bones, i, r.toArray());
+        if (q < d) { d = q; best = i; }
+      });
+      return { id: p.id, key: bones[best].key };
+    }
+    return { id: p.id, key: bones[nearestBone(bones, c.toArray())].key };
+  });
+}
+
+const rigCache = new Map(); // los ultimos calculos, para que deshacer sea inmediato
+function rigCompute(entry) {
+  const geo = entry.mesh.geometry, s = rigScaleOf(entry), P = geo.attributes.position.array, bones = rigBody(entry).bones;
+  let hash = 0;
+  for (let i = 0; i < P.length; i++) hash = (hash * 31 + Math.round(P[i] * 100)) | 0;
+  if (geo.index) for (let i = 0; i < geo.index.count; i++) hash = (hash * 31 + geo.index.getX(i)) | 0;
+  const key = `${hash}|${P.length}|${s.toArray().map(v => v.toFixed(4))}|${bones.map(b => b.key + b.pos.map(v => v.toFixed(2)) + (b.tip || []).map(v => v.toFixed(2))).join(';')}`;
+  let hit = rigCache.get(key);
+  if (!hit) {
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const size = geo.boundingBox.getSize(new THREE.Vector3()).multiply(s);
+    const dense = densify(geo, s, Math.max(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z)) / 24);
+    const body = new Float32Array(dense.attributes.position.array);
+    for (let i = 0; i < body.length; i += 3) { body[i] *= s.x; body[i + 1] *= s.y; body[i + 2] *= s.z; }
+    hit = { dense, rest: { position: dense.attributes.position.array, normal: dense.attributes.normal.array }, skin: computeWeights(body, bones) };
+    rigCache.set(key, hit);
+    if (rigCache.size > 4) rigCache.delete(rigCache.keys().next().value);
+  }
+  return hit;
+}
+
+// Pasa a mostrar la malla doblada. `atRest`: las piezas sueltas estan todavia
+// en su lugar de reposo (y no en el de la pose guardada).
+function showRig(entry, atRest = false) {
+  if (!hasRig(entry) || !entry.rig.on || entry._rig) return;
+  const c = rigCompute(entry), bones = rigBody(entry).bones;
+  const base = entry.mesh.geometry, geo = c.dense.clone();
+  entry._rig = { base, geo, rest: c.rest, skin: c.skin, mats: skinMatrices(bones, atRest ? null : rigPoseBody(entry)) };
+  entry.mesh.geometry = geo;
+  syncRigAttach(entry);
+  applyRigPose(entry);
+}
+
+// Vuelve a la malla sin doblar (para editarla), con sus piezas en reposo.
+function hideRig(entry) {
+  if (!entry._rig) return;
+  applyRigPose(entry, emptyPose());
+  const rt = entry._rig;
+  entry._rig = null;
+  if (entry.mesh.geometry === rt.geo) entry.mesh.geometry = rt.base;
+  rt.geo.dispose();
+}
+function hideAllRigs() { sceneObjects.forEach(hideRig); }
+function showAllRigs() { sceneObjects.forEach(e => showRig(e, true)); }
+
+function applyRigPose(entry, bodyPose, live = false) {
+  const rt = entry._rig;
+  if (!rt) return;
+  const bones = rigBody(entry).bones, mats = skinMatrices(bones, bodyPose || rigPoseBody(entry)), body = rigBodyMatrix(entry), inv = body.clone().invert();
+  entry.rig.attach.forEach(a => {
+    const piece = sceneObjects.get(a.id), k = bones.findIndex(b => b.key === a.key);
+    if (!piece || k < 0) return;
+    piece.mesh.updateWorldMatrix(true, false);
+    const now = inv.clone().multiply(piece.mesh.matrixWorld), last = rt.last && rt.last.get(a.id);
+    // Donde va en reposo; si la movieron a mano, vale el lugar nuevo.
+    const rest = last && now.elements.every((v, i) => Math.abs(v - last.set.elements[i]) < 1e-4) ? last.rest : rt.mats[k].clone().invert().multiply(now);
+    const next = mats[k].clone().multiply(rest);
+    new THREE.Matrix4().copy(piece.mesh.parent.matrixWorld).invert().multiply(body).multiply(next).decompose(piece.mesh.position, piece.mesh.quaternion, piece.mesh.scale);
+    piece.mesh.updateWorldMatrix(true, true);
+    (rt.last || (rt.last = new Map())).set(a.id, { set: next, rest });
+  });
+  rt.mats = mats;
+  deform(rt.geo, rt.rest, rt.skin, mats, rigScaleOf(entry));
+  if (live) {
+    if (!rt.geo.boundingSphere) rt.geo.computeBoundingSphere();
+    rt.geo.boundingSphere.radius = Math.max(rt.geo.boundingSphere.radius, 1e5); // en movimiento no se recorta de la vista
+  } else {
+    rt.geo.computeBoundingBox();
+    rt.geo.computeBoundingSphere();
+  }
+}
+
+// La malla doblada pasa a ser la figura y el esqueleto se va.
+function bakeRig(entry) {
+  if (!hasRig(entry)) return;
+  if (entry._rig) { if (entry.mesh.geometry === entry._rig.geo) entry._rig.base.dispose(); entry._rig = null; }
+  entry.rig = null;
+  entry.sculpted = true;
+  entry.primParams = undefined;
+}
+
+// Si otra herramienta cambio la malla mientras estaba doblada (un corte, un
+// booleano), lo que se ve es lo que queda: el esqueleto ya no le corresponde.
+function dropStaleRigs() {
+  sceneObjects.forEach(e => {
+    if (!e._rig || e.mesh.geometry === e._rig.geo) return;
+    e._rig.base.dispose();
+    e._rig = null;
+    e.rig = null;
+    showToast('La figura cambió de forma: ponle el esqueleto de nuevo en Huesos.', 'info');
+    updateRigUI();
+  });
+}
+
+// --- bolitas y palitos ---
+const rigOverlay = new THREE.Group();
+rigOverlay.userData.isEditorOverlay = true;
+rigOverlay.matrixAutoUpdate = false;
+rigOverlay.visible = false;
+scene.add(rigOverlay);
+const rigProxy = new THREE.Object3D(); // lo que agarra el gizmo de girar
+rigOverlay.add(rigProxy);
+const rigBallGeo = new THREE.SphereGeometry(1, 18, 14);
+const rigLines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.75 }));
+rigLines.renderOrder = 19;
+rigLines.frustumCulled = false;
+rigLines.raycast = () => {};
+rigOverlay.add(rigLines);
+let rigBalls = [];
+
+function shownRigPose(entry) {
+  if (!entry.rig.on) return null;
+  return rigPlay && entry.id === rigEntryId ? movePoseOf(entry) : rigPoseBody(entry);
+}
+
+function rebuildRigOverlay() {
+  rigBalls.forEach(b => { b.removeFromParent(); b.material.dispose(); });
+  rigBalls = [];
+  const entry = rigEntry();
+  rigOverlay.visible = toolMode === 'rig' && hasRig(entry);
+  if (!hasRig(entry)) return;
+  rigBalls = entry.rig.bones.map(b => {
+    const m = new THREE.Mesh(rigBallGeo, new THREE.MeshBasicMaterial({ depthTest: false, transparent: true, opacity: 0.95 }));
+    m.renderOrder = 20;
+    m.raycast = () => {};
+    m.userData.rigKey = b.key;
+    rigOverlay.add(m);
+    return m;
+  });
+  updateRigOverlay();
+}
+
+function updateRigOverlay() {
+  const entry = rigEntry();
+  if (!rigOverlay.visible || !hasRig(entry)) return;
+  const { bones } = rigBody(entry), at = solve(bones, shownRigPose(entry)), body = rigBodyMatrix(entry), pts = [];
+  rigOverlay.matrix.copy(body);
+  rigOverlay.matrixWorldNeedsUpdate = true;
+  bones.forEach((b, i) => {
+    const ball = rigBalls[i];
+    if (!ball) return;
+    ball.position.copy(entry.rig.on ? handlePoint(bones, at, b) : at.get(b.key).pos);
+    const on = b.key === selectedRigBone;
+    ball.material.color.setHex(on ? 0xff5252 : b.parent == null ? 0xffd54f : 0x00e5ff);
+    const px = (on ? 10 : 7.5) * rigPixelSize(ball.position.clone().applyMatrix4(body));
+    ball.scale.setScalar(px / (body.getMaxScaleOnAxis() || 1));
+    if (b.parent != null) pts.push(at.get(b.parent).pos, at.get(b.key).pos);
+    if (b.tip) pts.push(at.get(b.key).pos, new THREE.Vector3().fromArray(b.tip).sub(at.get(b.key).rest).applyQuaternion(at.get(b.key).quat).add(at.get(b.key).pos));
+  });
+  if (rigLines.geometry.attributes.position && rigLines.geometry.attributes.position.count === pts.length) rigLines.geometry.setFromPoints(pts);
+  else { rigLines.geometry.dispose(); rigLines.geometry = new THREE.BufferGeometry().setFromPoints(pts); }
+  if (selectedRigBone && !transform.dragging) placeRigProxy(entry, at);
+}
+
+// Milimetros que mide un pixel de pantalla a la altura de un punto.
+function rigPixelSize(world) {
+  const cam = activeCamera, hpx = renderer.domElement.clientHeight || 600;
+  if (cam.isOrthographicCamera) return (cam.top - cam.bottom) / (cam.zoom || 1) / hpx;
+  const depth = Math.max(1, -world.clone().applyMatrix4(cam.matrixWorldInverse).z);
+  return 2 * depth * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom || 1) / hpx;
+}
+
+function placeRigProxy(entry, at) {
+  const s = at.get(selectedRigBone);
+  if (!s) return;
+  rigProxy.position.copy(s.pos);
+  rigProxy.quaternion.copy(s.quat);
+}
+
+function selectRigBone(key) {
+  selectedRigBone = key;
+  const entry = rigEntry();
+  if (key == null || !hasRig(entry) || toolMode !== 'rig') { transform.detach(); }
+  else {
+    updateRigOverlay();
+    transform.setMode(entry.rig.on ? 'rotate' : 'translate');
+    transform.attach(rigProxy);
+  }
+  updateRigUI();
+}
+
+// El gizmo movio el proxy: pasarlo al hueso.
+function onRigGizmoChange() {
+  const entry = rigEntry();
+  if (!hasRig(entry) || !selectedRigBone || !transform.dragging) return;
+  if (!entry.rig.on) { moveRigJoint(entry, selectedRigBone, rigProxy.position); updateRigOverlay(); return; }
+  const { bones } = rigBody(entry), pose = clonePose(rigPoseBody(entry)), bone = bones.find(b => b.key === selectedRigBone);
+  const up = bone.parent != null ? solve(bones, pose).get(bone.parent).quat : new THREE.Quaternion();
+  pose.q[bone.key] = up.clone().invert().multiply(rigProxy.quaternion).normalize().toArray();
+  setRigPose(entry, pose);
+  applyRigPose(entry);
+  updateRigOverlay();
+}
+
+// Acomodar una articulacion antes de activar (con su par del otro lado).
+function moveRigJoint(entry, key, bodyPos) {
+  const s = rigScaleOf(entry).toArray(), bones = entry.rig.bones, bone = bones.find(b => b.key === key);
+  const next = bodyPos.toArray().map((v, k) => v / (s[k] || 1));
+  const shift = (b, d) => {
+    const add = p => p.map((v, k) => v + d[k]);
+    b.pos = add(b.pos);
+    if (b.tip) b.tip = add(b.tip);
+    if (b.fill) b.fill = b.fill.map(s => s.map(add));
+  };
+  const d = next.map((v, k) => v - bone.pos[k]);
+  const other = rigSymX.checked && mirrorKey(key) ? bones.find(b => b.key === mirrorKey(key)) : null;
+  shift(bone, d);
+  if (other) {
+    const cx = (bones.find(b => b.parent == null) || bone).pos[0];
+    shift(other, [2 * cx - bone.pos[0] - other.pos[0], bone.pos[1] - other.pos[1], bone.pos[2] - other.pos[2]]);
+  }
+}
+
+// --- tocar y arrastrar las bolitas ---
+function rigBallAt(clientX, clientY, type) {
+  const entry = rigEntry();
+  if (!hasRig(entry) || !rigOverlay.visible) return null;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  cam.updateMatrixWorld();
+  let best = null, reach = type === 'mouse' ? 13 : 24;
+  rigBalls.forEach(b => {
+    const p = b.position.clone().applyMatrix4(rigOverlay.matrix).project(cam);
+    const d = Math.hypot(rect.left + (p.x + 1) / 2 * rect.width - clientX, rect.top + (1 - p.y) / 2 * rect.height - clientY);
+    if (d < reach) { reach = d; best = b; }
+  });
+  return best;
+}
+
+function rigPointOnPlane(clientX, clientY, plane) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+}
+
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'rig' || rigAddJointMode || rigDrag || e.button !== 0 || !e.isPrimary || e.target !== renderer.domElement) return;
+  const ball = rigBallAt(e.clientX, e.clientY, e.pointerType);
+  if (!ball) return;
+  // La bolita gana: ni el gizmo ni el giro de la vista ven este toque.
+  e.stopPropagation();
+  e.preventDefault();
+  stopRigPlay();
+  const { cam } = getPointerRayContext(e.clientX, e.clientY), world = ball.position.clone().applyMatrix4(rigOverlay.matrix);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(cam.getWorldDirection(new THREE.Vector3()), world);
+  const hit = rigPointOnPlane(e.clientX, e.clientY, plane) || world.clone();
+  rigDrag = { id: e.pointerId, key: ball.userData.rigKey, plane, grab: world.clone().sub(hit), x: e.clientX, y: e.clientY, slop: e.pointerType === 'mouse' ? 3 : 7, moved: false };
+  orbit.enabled = false;
+}, { capture: true });
+
+window.addEventListener('pointermove', (e) => {
+  if (!rigDrag || e.pointerId !== rigDrag.id) return;
+  const entry = rigEntry();
+  if (!hasRig(entry)) return;
+  if (!rigDrag.moved) {
+    if (Math.hypot(e.clientX - rigDrag.x, e.clientY - rigDrag.y) < rigDrag.slop) return;
+    rigDrag.moved = true;
+    selectRigBone(null);
+    selectedRigBone = rigDrag.key;
+  }
+  const p = rigPointOnPlane(e.clientX, e.clientY, rigDrag.plane);
+  if (!p) return;
+  p.add(rigDrag.grab).applyMatrix4(rigOverlay.matrix.clone().invert());
+  if (entry.rig.on) {
+    setRigPose(entry, dragBone(rigBody(entry).bones, rigPoseBody(entry), rigDrag.key, p));
+    applyRigPose(entry);
+  } else moveRigJoint(entry, rigDrag.key, p);
+  updateRigOverlay();
+});
+function endRigDrag(e) {
+  if (!rigDrag || e.pointerId !== rigDrag.id) return;
+  const d = rigDrag;
+  rigDrag = null;
+  orbit.enabled = true;
+  selectRigBone(d.key);
+  if (d.moved) pushHistory();
+}
+window.addEventListener('pointerup', endRigDrag);
+window.addEventListener('pointercancel', endRigDrag);
+
+// "Añadir punto": un hueso mas (una cola, una oreja), por dentro de la figura.
+function handleRigModePick(clientX, clientY) {
+  const entry = rigEntry();
+  if (!rigAddJointMode || !entry) return false;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const front = raycaster.intersectObject(entry.mesh, false)[0];
+  if (!front) return false;
+  const dir = raycaster.ray.direction.clone();
+  raycaster.set(front.point.clone().addScaledVector(dir, 1e5), dir.negate());
+  const back = raycaster.intersectObject(entry.mesh, false)[0];
+  const p = entry.mesh.worldToLocal(back ? front.point.clone().add(back.point).multiplyScalar(0.5) : front.point.clone());
+  if (!hasRig(entry)) entry.rig = { on: false, bones: [], pose: null, keys: [], attach: [] };
+  const bones = entry.rig.bones;
+  const n = bones.reduce((m, b) => Math.max(m, /^x\d+$/.test(b.key) ? +b.key.slice(1) : 0), 0) + 1;
+  const parent = bones.length ? (bones.some(b => b.key === selectedRigBone) ? selectedRigBone : bones[0].key) : null;
+  bones.push({ key: 'x' + n, name: 'Punto ' + n, bone: 'Punto' + n, parent, pos: p.toArray(), tip: null });
+  selectedRigBone = 'x' + n;
+  rebuildRigOverlay();
+  updateRigUI();
+  pushHistory();
+  return true;
+}
+
+// --- entrar y salir ---
+// Que figura lleva el esqueleto: la elegida, o el cuerpo de su grupo.
+function rigBodyFor(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry) return null;
+  if (hasRig(entry)) return entry;
+  const volume = e => { const s = entryWorldBox(e).getSize(new THREE.Vector3()); return s.x * s.y * s.z; };
+  const parent = entry.kind === 'null' ? entry : (entry.parentId != null ? sceneObjects.get(entry.parentId) : null);
+  if (!parent || isGenerator(parent)) return isSolidBooleanCandidate(entry) ? entry : null;
+  const mates = Array.from(sceneObjects.values()).filter(e => e.parentId === parent.id && isSolidBooleanCandidate(e));
+  const rigged = mates.find(hasRig);
+  if (rigged) return rigged;
+  const largest = mates.sort((a, b) => volume(b) - volume(a))[0] || null;
+  return isSolidBooleanCandidate(entry) && largest && volume(entry) > volume(largest) * 0.25 ? entry : largest;
+}
+
+function enterRigMode(entry) {
+  const body = entry ? rigBodyFor(entry.id) : null;
+  if (!body) {
+    showToast('Toca primero tu mono. Si no tienes, usa Agregar > Mono listo.', 'info');
+    return false;
+  }
+  if (isLocked(body)) { showToast('Está bloqueado: desbloquéalo con el candado.', 'info'); return false; }
+  rigEntryId = body.id;
+  selectedRigBone = null;
+  rigAddJointMode = false;
+  if (body._rig) syncRigAttach(body);
+  return true;
+}
+
+function exitRigMode() {
+  stopRigPlay();
+  transform.detach();
+  rigDrag = null;
+  rigAddJointMode = false;
+  selectedRigBone = null;
+  rigOverlay.visible = false;
+}
+
+function updateRigUI() {
+  if (!rigRow) return;
+  const entry = rigEntry(), rig = entry && entry.rig, state = !rig ? 'none' : rig.on ? 'on' : 'fit';
+  rigRow.querySelectorAll('[data-rig-state]').forEach(el => { el.style.display = el.dataset.rigState.split(' ').includes(state) ? '' : 'none'; });
+  document.getElementById('rigAddJointBtn').classList.toggle('active', rigAddJointMode);
+  if (rig) {
+    const human = isHuman(rig.bones), names = [...(rig.keys.length > 1 ? [MY_MOVE] : []), ...(human ? MOVES.map(m => m[0]) : [])], cur = rigMoveSelect.value;
+    if (Array.from(rigMoveSelect.options).map(o => o.value).join() !== names.join()) {
+      rigMoveSelect.replaceChildren(...names.map(n => new Option(n, n)));
+      if (names.includes(cur)) rigMoveSelect.value = cur;
+    }
+    rigMoveSelect.disabled = rigPlayBtn.disabled = !names.length;
+    document.getElementById('rigKeyBtn').textContent = `＋ Guardar pose${rig.keys.length ? ` (${rig.keys.length})` : ''}`;
+    document.getElementById('rigKeysClearBtn').style.display = state === 'on' && rig.keys.length ? '' : 'none';
+  }
+  rigPlayBtn.textContent = rigPlay ? '■ Parar' : '▶ Probar';
+  rigPlayBtn.classList.toggle('active', !!rigPlay);
+  const sel = rig && rig.bones.find(b => b.key === selectedRigBone);
+  rigStatusLabel.textContent = state === 'none' ? 'Tu mono de pie, mirando al frente' : sel ? sel.name :
+    state === 'fit' ? 'Arrastra la bolita que quedó corrida' : 'Arrastra manos, pies o cabeza';
+}
+
+// --- movimiento ---
+function movePoseOf(entry) {
+  return movePose(rigBody(entry), rigPlay.name, (performance.now() - rigPlay.start) / 1000);
+}
+function startRigPlay(name) {
+  const entry = rigEntry();
+  if (!entry || !entry._rig || !name) return;
+  selectRigBone(null);
+  rigPlay = { name, start: performance.now() };
+  updateRigUI();
+}
+function stopRigPlay() {
+  if (!rigPlay) return;
+  rigPlay = null;
+  const entry = rigEntry();
+  if (entry) applyRigPose(entry);
+  updateRigOverlay();
+  updateRigUI();
+}
+function tickRig() { // cada cuadro, desde animate()
+  if (toolMode !== 'rig') return;
+  const entry = rigEntry();
+  if (rigPlay && entry && entry._rig) applyRigPose(entry, movePoseOf(entry), true);
+  updateRigOverlay();
+}
+
+// --- botones ---
+// Triangulos del cuerpo y sus piezas, en el espacio de los huesos.
+function rigTriangles(entry) {
+  const inv = rigBodyMatrix(entry).invert(), out = [], v = new THREE.Vector3();
+  const ids = [entry.id, ...rigPieces(entry).flatMap(p => getSubtreeIds(p.id))];
+  ids.map(id => sceneObjects.get(id)).filter(e => isSolidBooleanCandidate(e)).forEach(e => {
+    e.mesh.updateWorldMatrix(true, false);
+    const m = inv.clone().multiply(e.mesh.matrixWorld), P = e.mesh.geometry.attributes.position, idx = e.mesh.geometry.index;
+    for (let i = 0, n = idx ? idx.count : P.count; i < n; i++) { v.fromBufferAttribute(P, idx ? idx.getX(i) : i).applyMatrix4(m); out.push(v.x, v.y, v.z); }
+  });
+  return out;
+}
+
+function placeSkeleton(entry) {
+  const s = rigScaleOf(entry).toArray(), div = v => v && v.map((x, k) => x / (s[k] || 1));
+  const bones = fitHumanoid(rigTriangles(entry)).map(b => ({ ...b, pos: div(b.pos), tip: div(b.tip), fill: b.fill.map(s => s.map(div)) }));
+  entry.rig = { on: false, bones, pose: null, keys: [], attach: [] };
+}
+
+function activateRig(entry) {
+  entry.rig.on = true;
+  entry.rig.pose = entry.rig.pose || emptyPose();
+  entry.sculpted = true; // la forma queda guardada tal cual, no como "cubo de fabrica"
+  showRig(entry, true);
+}
+
+const onRigClick = (id, run) => {
+  const b = document.getElementById(id);
+  if (b) b.addEventListener('click', () => { const entry = rigEntry(); if (entry) run(entry); });
+};
+const rigChanged = () => { rebuildRigOverlay(); selectRigBone(null); pushHistory(); };
+
+onRigClick('rigQuickBtn', (entry) => {
+  rigAddJointMode = false;
+  placeSkeleton(entry);
+  rigChanged();
+  showToast('Esqueleto puesto. Si las bolitas están en su lugar, toca "Activar".', 'success');
+});
+onRigClick('rigAddJointBtn', () => {
+  rigAddJointMode = !rigAddJointMode;
+  updateRigUI();
+  if (rigAddJointMode) showToast('Toca la figura donde va el hueso nuevo. Sale del que esté elegido.', 'info');
+});
+onRigClick('rigBindBtn', (entry) => {
+  if (!hasRig(entry) || !entry.rig.bones.length) return;
+  rigAddJointMode = false;
+  activateRig(entry);
+  rigChanged();
+  showToast('¡Listo! Arrastra una mano o un pie, o toca "Probar".', 'success');
+});
+onRigClick('rigAdjustBtn', (entry) => {
+  stopRigPlay();
+  hideRig(entry);
+  entry.rig.on = false;
+  rigChanged();
+});
+onRigClick('rigResetBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.pose = emptyPose();
+  applyRigPose(entry);
+  rigChanged();
+});
+onRigClick('rigKeyBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.keys.push(clonePose(entry.rig.pose));
+  pushHistory();
+  updateRigUI();
+  if (entry.rig.keys.length > 1) rigMoveSelect.value = MY_MOVE;
+  showToast(entry.rig.keys.length > 1 ? 'Pose guardada. Toca "Probar" para ver tu movimiento.' : 'Primera pose guardada. Cambia la postura y guarda otra.', 'success');
+});
+onRigClick('rigKeysClearBtn', (entry) => {
+  stopRigPlay();
+  entry.rig.keys = [];
+  pushHistory();
+  updateRigUI();
+});
+onRigClick('rigBakeBtn', (entry) => {
+  stopRigPlay();
+  bakeRig(entry);
+  setMode(lastObjectTransformMode);
+  pushHistory();
+  showToast('La pose quedó fija y el mono ya no tiene huesos.', 'success');
+});
+onRigClick('rigClearBtn', (entry) => {
+  stopRigPlay();
+  hideRig(entry);
+  entry.rig = null;
+  rigChanged();
+});
+onRigClick('rigVideoBtn', (entry) => { stopRigPlay(); exportMonoForVideo(entry); });
+rigPlayBtn.addEventListener('click', () => { if (rigPlay) stopRigPlay(); else startRigPlay(rigMoveSelect.value); });
+rigMoveSelect.addEventListener('change', () => { if (rigPlay) startRigPlay(rigMoveSelect.value); });
+document.getElementById('rigExitBtn').addEventListener('click', () => setMode(lastObjectTransformMode));
+
+// --- exportar con esqueleto ---
+// Lo que necesita el exportador GLB para una figura que se mueve con huesos
+// (el cuerpo, o una pieza suelta pegada a un hueso). null = figura normal.
+const rigExportCache = new Map();
+function rigSkinForExport(entry) {
+  let owner = entry._rig ? entry : null, bone = -1, unit = null;
+  if (!owner) {
+    for (const e of sceneObjects.values()) {
+      if (!e._rig) continue;
+      for (let cur = entry; cur; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+        const a = e.rig.attach.find(x => x.id === cur.id);
+        if (a) { owner = e; unit = cur; bone = e.rig.bones.findIndex(b => b.key === a.key); break; }
+      }
+      if (owner) break;
+    }
+  }
+  if (!owner) return null;
+  const body = rigBodyMatrix(owner);
+  if (!rigExportCache.has(owner.id)) {
+    const rigged = rigBody(owner), bones = rigged.bones, prefix = 'mixamorig' + (rigExportCache.size || '') + ':';
+    const turn = new THREE.Quaternion(), pos = new THREE.Vector3(), scl = new THREE.Vector3();
+    body.decompose(pos, turn, scl);
+    const back = turn.clone().invert(), world = p => new THREE.Vector3().fromArray(p).applyMatrix4(body).toArray();
+    const frame = (t, pose) => ({
+      t, root: world(bones[0].pos.map((v, k) => v + pose.p[k])),
+      q: bones.map(b => turn.clone().multiply(new THREE.Quaternion().fromArray(pose.q[b.key] || [0, 0, 0, 1])).multiply(back).toArray())
+    });
+    const clips = [];
+    if (rigged.keys.length > 1) clips.push({ name: MY_MOVE, frames: clipFrames(rigged).map(f => frame(f.t, f.pose)) });
+    const now = rigPoseBody(owner);
+    if (!isRestPose(now)) clips.push({ name: 'Mi pose', frames: [frame(0, now), frame(1, now)] });
+    rigExportCache.set(owner.id, { bones: bones.map(b => ({ name: prefix + b.bone, parent: bones.findIndex(q => q.key === b.parent), pos: world(b.pos) })), clips });
+  }
+  const rig = rigExportCache.get(owner.id);
+  if (entry === owner) {
+    const rest = new THREE.BufferGeometry();
+    rest.setAttribute('position', new THREE.BufferAttribute(owner._rig.rest.position, 3));
+    rest.setAttribute('normal', new THREE.BufferAttribute(owner._rig.rest.normal, 3));
+    if (owner._rig.geo.attributes.uv) rest.setAttribute('uv', owner._rig.geo.attributes.uv);
+    return { rig, geometry: rest, matrix: owner.mesh.matrixWorld.clone(), index: owner._rig.skin.index, weight: owner._rig.skin.weight };
+  }
+  // Pieza suelta: vuelve a su lugar de reposo y obedece a un solo hueso.
+  const geometry = entry.mesh.geometry, n = geometry.attributes.position.count, index = new Uint16Array(n * 4), weight = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { index[i * 4] = bone; weight[i * 4] = 1; }
+  entry.mesh.updateWorldMatrix(true, false);
+  const matrix = body.clone().multiply(owner._rig.mats[bone].clone().invert()).multiply(body.clone().invert()).multiply(entry.mesh.matrixWorld);
+  return { rig, geometry, matrix, index, weight };
+}
+
+function exportMonoForVideo(entry) {
+  const ids = [entry.id, ...rigPieces(entry).flatMap(p => getSubtreeIds(p.id))];
+  const group = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  exportToGLB(new Map(ids.map(id => [id, sceneObjects.get(id)])), baseName(getOutlinerDisplayName(group || entry)));
+}
+
+// --- monos para empezar ---
+// El cuerpo del "Mono listo" sale de las mismas extrusiones que enseña la guia.
+function monoCubeGeometry() {
+  return new THREE.BoxGeometry(66, 66, 40, 3, 3, 1);
+}
+function buildMonoGeometry() {
+  let geo = monoCubeGeometry(), sel = null;
+  const pick = (nx, ny, nz, best) => {
+    const list = buildFaceGroups(geo).groups.filter(g => g.normal.x * nx + g.normal.y * ny + g.normal.z * nz > 0.9);
+    sel = new Set([list.sort((a, b) => best(b) - best(a))[0].id]);
+  };
+  const step = (fn, ...a) => { const r = fn(geo, sel, ...a, true); geo.dispose(); geo = r.geometry; sel = r.selectedGroupIds; };
+  pick(0, -1, 0, g => g.center.x); step(extrudeSelectedFaces, 42); step(extrudeSelectedFaces, 14); // piernas
+  pick(0, 0, 1, g => g.center.x - g.center.y * 10); step(extrudeSelectedFaces, 12);  // pies
+  pick(1, 0, 0, g => g.center.y); step(scaleSelectedFaces, 0.82); step(extrudeSelectedFaces, 56); // brazos
+  pick(0, 1, 0, g => -Math.abs(g.center.x)); step(extrudeSelectedFaces, 8);           // cuello
+  step(extrudeSelectedFaces, 6); step(scaleSelectedFaces, 2.1);                      // cabeza
+  step(extrudeSelectedFaces, 44); step(scaleSelectedFaces, 0.82);
+  return geo;
+}
+
+function addSolid(geometry, color, position, name, parentId = null) {
+  const built = buildObject('cube', color, {});
+  built.node.geometry.dispose();
+  built.node.geometry = geometry;
+  built.node.position.copy(position);
+  parentNodeOf(parentId).add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, { id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId, sculpted: true, name, collapsed: false });
+  return id;
+}
+
+function addMono(kind) {
+  const at = nextPlacement();
+  if (kind === 'mono-cube') {
+    // En el aire, para que las piernas lleguen justo al piso.
+    selectObject(addSolid(monoCubeGeometry(), 0x4f9d8f, new THREE.Vector3(at.x, 89, at.z), 'Cuerpo'));
+  } else {
+    const ids = [addSolid(buildMonoGeometry(), 0x4f9d8f, new THREE.Vector3(at.x, 89, at.z), 'Cuerpo')];
+    [[-1, 'Ojo der'], [1, 'Ojo izq']].forEach(([s, name]) => ids.push(addSolid(new THREE.SphereGeometry(5.5, 20, 14), 0x1c1c22, new THREE.Vector3(at.x + s * 11, 89 + 72, at.z + 38), name)));
+    const gid = createGroupFromIds(ids);
+    sceneObjects.get(gid).name = 'Mono';
+    selectObject(gid);
+  }
+  renderLayerList();
+  focusCameraOnSelection();
+  pushHistory();
+}
+
+const MONO_STEPS = [
+  ['Pon el cubo', 'Toca <b>Agregar › Cubo para mono</b>. Ya viene con las caras cortadas para sacar brazos y piernas.'],
+  ['Entra a Edición', 'Con el cubo elegido, toca la pestaña <b>Edición</b>. Deja marcada <b>Simetría X</b>: lo que haces en un lado se hace en el otro.'],
+  ['Piernas', 'Gira la vista para verlo por abajo. Toca <b>una cara de la orilla</b>, pon <b>Dist en 42</b> y toca <b>Extruir</b>. Salen las dos piernas. Baja a 14 y extruye otra vez.'],
+  ['Pies', 'Toca la cara de adelante <b>de más abajo</b> y extruye 12.'],
+  ['Brazos', 'Toca la cara <b>de arriba del costado</b> toca <b>Esc−</b> para que salga más delgado y extruye 56.'],
+  ['Cuello y cabeza', 'Toca la cara <b>del centro de arriba</b>. Extruye 8 para el cuello y 6 más. Toca <b>Esc+</b> cuatro veces para ensanchar, y extruye 44 para la cabeza.'],
+  ['Ojos y gorro (si quieres)', 'Agrega esferas y ponlas en la cara. Marca todo y toca <b>Agrupar</b>: después siguen a la cabeza solas.'],
+  ['Esqueleto', 'Toca tu mono, abre la pestaña <b>Huesos</b> y toca <b>Poner esqueleto</b>. Si una bolita quedó corrida, arrástrala.'],
+  ['¡A moverlo!', 'Toca <b>Activar</b>. Arrastra una mano o un pie, o elige un movimiento y toca <b>Probar</b>.'],
+  ['Al editor de video', 'Toca <b>Para el video</b>: baja un archivo .glb. Ábrelo en tu editor y elige ahí el movimiento.']
+];
+let monoStep = 0;
+const monoGuide = document.getElementById('monoGuide');
+function showMonoGuide(step) {
+  if (step == null) { monoGuide.style.display = 'none'; return; }
+  monoStep = Math.max(0, Math.min(MONO_STEPS.length - 1, step));
+  monoGuide.style.display = 'block';
+  document.getElementById('monoGuideTitle').textContent = `${monoStep + 1} de ${MONO_STEPS.length} · ${MONO_STEPS[monoStep][0]}`;
+  document.getElementById('monoGuideText').innerHTML = MONO_STEPS[monoStep][1];
+  document.getElementById('monoGuidePrev').disabled = monoStep === 0;
+  document.getElementById('monoGuideNext').textContent = monoStep === MONO_STEPS.length - 1 ? 'Terminar' : 'Siguiente';
+}
+document.getElementById('monoGuidePrev').addEventListener('click', () => showMonoGuide(monoStep - 1));
+document.getElementById('monoGuideNext').addEventListener('click', () => showMonoGuide(monoStep === MONO_STEPS.length - 1 ? null : monoStep + 1));
+document.getElementById('monoGuideClose').addEventListener('click', () => showMonoGuide(null));
+
+// --- Edit Mode (Caras / Quads / Extrusión / Inset) ---
+const editRow = document.getElementById('editRow');
+const editExtrudeBtn = document.getElementById('editExtrudeBtn');
+const editExtrudeDist = document.getElementById('editExtrudeDist');
+const editExtrudeDistVal = document.getElementById('editExtrudeDistVal');
+const editInsetBtn = document.getElementById('editInsetBtn');
+const editScaleDownBtn = document.getElementById('editScaleDownBtn');
+const editScaleUpBtn = document.getElementById('editScaleUpBtn');
+const editPushInBtn = document.getElementById('editPushInBtn');
+const editPushOutBtn = document.getElementById('editPushOutBtn');
+const editSubdivBtn = document.getElementById('editSubdivBtn');
+const editDeleteFaceBtn = document.getElementById('editDeleteFaceBtn');
+const editSymX = document.getElementById('editSymX');
+const editSelCount = document.getElementById('editSelCount');
+const editExitBtn = document.getElementById('editExitBtn');
+
+let editEntryId = null;
+let editTopo = null;
+let editSelectedGroups = new Set();
+let editWireMesh = null;
+let editHighlightMesh = null;
+let editBorderMesh = null;
+
+function clearEditOverlays() {
+  if (editWireMesh) {
+    editWireMesh.removeFromParent();
+    if (editWireMesh.geometry) editWireMesh.geometry.dispose();
+    if (editWireMesh.material) editWireMesh.material.dispose();
+    editWireMesh = null;
+  }
+  if (editHighlightMesh) {
+    editHighlightMesh.removeFromParent();
+    if (editHighlightMesh.geometry) editHighlightMesh.geometry.dispose();
+    if (editHighlightMesh.material) editHighlightMesh.material.dispose();
+    editHighlightMesh = null;
+  }
+  if (editBorderMesh) {
+    editBorderMesh.removeFromParent();
+    if (editBorderMesh.geometry) editBorderMesh.geometry.dispose();
+    if (editBorderMesh.material) editBorderMesh.material.dispose();
+    editBorderMesh = null;
+  }
+}
+
+function updateEditSelLabel() {
+  if (!editSelCount) return;
+  const n = editSelectedGroups.size;
+  editSelCount.textContent = n === 1 ? '1 cara' : `${n} caras`;
+}
+
+function refreshEditOverlays() {
+  clearEditOverlays();
+  if (toolMode !== 'edit' || editEntryId == null) { updateEditSelLabel(); return; }
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !entry.mesh.geometry) { updateEditSelLabel(); return; }
+
+  editTopo = buildFaceGroups(entry.mesh.geometry);
+  const sym = editSymX ? editSymX.checked : true;
+
+  const wireGeo = buildCleanQuadWireGeometry(editTopo);
+  const wireMat = new THREE.LineBasicMaterial({ color: 0x161920, transparent: true, opacity: 0.85, depthTest: true });
+  editWireMesh = new THREE.LineSegments(wireGeo, wireMat);
+  editWireMesh.userData.isEditorOverlay = true;
+  editWireMesh.renderOrder = 10;
+  editWireMesh.raycast = () => {};
+  entry.mesh.add(editWireMesh);
+
+  if (editSelectedGroups.size > 0) {
+    const hiGeo = buildEditHighlightGeometry(editTopo, editSelectedGroups, sym);
+    const hiMat = new THREE.MeshBasicMaterial({
+      color: 0x00e5ff,
+      transparent: true,
+      opacity: 0.56,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
+    });
+    editHighlightMesh = new THREE.Mesh(hiGeo, hiMat);
+    editHighlightMesh.userData.isEditorOverlay = true;
+    editHighlightMesh.renderOrder = 11;
+    editHighlightMesh.raycast = () => {};
+    entry.mesh.add(editHighlightMesh);
+
+    const bGeo = buildEditSelectionBorderGeometry(editTopo, editSelectedGroups, sym);
+    const bMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: true });
+    editBorderMesh = new THREE.LineSegments(bGeo, bMat);
+    editBorderMesh.userData.isEditorOverlay = true;
+    editBorderMesh.renderOrder = 12;
+    editBorderMesh.raycast = () => {};
+    entry.mesh.add(editBorderMesh);
+  }
+  updateEditSelLabel();
+}
+
+function enterEditMode(entry) {
+  if (boolBlocksEdit(entry)) return false;
+  if (!entry || !isSolidBooleanCandidate(entry)) {
+    showToast('Elegí una figura sólida (Cubo, Esfera, Cilindro...) para entrar en Edición.', 'info');
+    return false;
+  }
+  editEntryId = entry.id;
+  editSelectedGroups = new Set();
+  refreshEditOverlays();
+  return true;
+}
+
+function exitEditMode() {
+  clearEditOverlays();
+  editEntryId = null;
+  editTopo = null;
+  editSelectedGroups = new Set();
+  updateEditSelLabel();
+}
+
+function applyEditResult(res, label) {
+  if (!res || editEntryId == null) return false;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh) return false;
+  if (entry.mesh.geometry) entry.mesh.geometry.dispose();
+  entry.mesh.geometry = res.geometry;
+  entry.sculpted = true;
+  entry.primParams = undefined;
+  editSelectedGroups = res.selectedGroupIds || new Set();
+  refreshEditOverlays();
+  renderPrimParamsSection(entry);
+  updateTransformInputs();
+  updateHandles(entry.id);
+  refreshDependentCloners(entry.id);
+  pushHistory();
+  if (label) showToast(label, 'success');
+  return true;
+}
+
+function runEditExtrude() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para extruir.', 'info'); return; }
+  const dist = editExtrudeDist ? (parseFloat(editExtrudeDist.value) || 20) : 20;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = extrudeSelectedFaces(entry.mesh.geometry, editSelectedGroups, dist, sym);
+  applyEditResult(res, `Extruir ${dist} mm`);
+}
+
+function runEditInset() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para hacer Inset.', 'info'); return; }
+  const sym = editSymX ? editSymX.checked : true;
+  const res = insetSelectedFaces(entry.mesh.geometry, editSelectedGroups, 0.28, sym);
+  applyEditResult(res, 'Inset aplicado');
+}
+
+function runEditScale(factor) {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = scaleSelectedFaces(entry.mesh.geometry, editSelectedGroups, factor, sym);
+  applyEditResult(res);
+}
+
+function runEditNormalNudge(dist) {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = nudgeSelectedFacesNormal(entry.mesh.geometry, editSelectedGroups, dist, sym);
+  applyEditResult(res);
+}
+
+function runEditDelete() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editSelectedGroups.size) return;
+  const sym = editSymX ? editSymX.checked : true;
+  const res = deleteSelectedFaces(entry.mesh.geometry, editSelectedGroups, sym);
+  applyEditResult(res, 'Caras borradas');
+}
+
+function runEditSubdiv() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry) return;
+  applySubdivisionSurface(entry);
+  editSelectedGroups = new Set();
+  refreshEditOverlays();
+}
+
+function handleEditModePick(clientX, clientY, isShift) {
+  if (editEntryId == null) return false;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh) return false;
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const hits = raycaster.intersectObject(entry.mesh, false);
+  if (!hits.length || hits[0].faceIndex == null) {
+    if (!isShift) { editSelectedGroups.clear(); refreshEditOverlays(); }
+    return false;
+  }
+  if (!editTopo) editTopo = buildFaceGroups(entry.mesh.geometry);
+  const gid = editTopo.triToGroup[hits[0].faceIndex];
+  if (gid == null || gid < 0) return false;
+  if (isShift) {
+    if (editSelectedGroups.has(gid)) editSelectedGroups.delete(gid);
+    else editSelectedGroups.add(gid);
+  } else {
+    editSelectedGroups = new Set([gid]);
+  }
+  refreshEditOverlays();
+  return true;
+}
+
+if (editExtrudeDist) {
+  editExtrudeDist.addEventListener('input', () => {
+    if (editExtrudeDistVal) editExtrudeDistVal.textContent = `${editExtrudeDist.value} mm`;
+  });
+}
+if (editExtrudeBtn) editExtrudeBtn.addEventListener('click', runEditExtrude);
+if (editInsetBtn) editInsetBtn.addEventListener('click', runEditInset);
+if (editScaleDownBtn) editScaleDownBtn.addEventListener('click', () => runEditScale(0.82));
+if (editScaleUpBtn) editScaleUpBtn.addEventListener('click', () => runEditScale(1.18));
+if (editPushInBtn) editPushInBtn.addEventListener('click', () => runEditNormalNudge(-6));
+if (editPushOutBtn) editPushOutBtn.addEventListener('click', () => runEditNormalNudge(6));
+if (editSubdivBtn) editSubdivBtn.addEventListener('click', runEditSubdiv);
+if (editDeleteFaceBtn) editDeleteFaceBtn.addEventListener('click', runEditDelete);
+if (editSymX) editSymX.addEventListener('change', refreshEditOverlays);
+if (editExitBtn) editExitBtn.addEventListener('click', () => setMode(lastObjectTransformMode));
+
+let lastObjectTransformMode = 'translate';
+
+function syncCanvasTop() {
+  handleResize();
+}
+
+function setMode(mode) {
+  const prevMode = toolMode;
+  if (prevMode === 'edit' && mode !== 'edit') {
+    exitEditMode();
+  }
+  if (prevMode === 'rig' && mode !== 'rig') {
+    exitRigMode();
+  }
+  if (mode === 'sculpt' && selectedId != null && boolBlocksEdit(sceneObjects.get(selectedId))) return;
+  // Editar y esculpir trabajan sobre la malla sin doblar.
+  if (mode === 'edit' || mode === 'sculpt') hideAllRigs();
+  else showAllRigs();
+  if (prevMode === 'spline' && mode !== 'spline') {
+    clearSplinePreview();
+    splinePoints = [];
+    splineDraftSharp = [];
+    splineDraftHistory = [];
+    splineDraftHistoryIndex = -1;
+    stopSplinePointEdit();
+  }
+  if (mode === 'edit') {
+    const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+    if (!enterEditMode(entry)) { if (prevMode !== 'sculpt') showAllRigs(); return; }
+  }
+  if (mode === 'rig') {
+    const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+    if (!enterRigMode(entry)) return;
+  }
+  toolMode = mode;
+  if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
+    lastObjectTransformMode = mode;
+  }
+  modeButtons.forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  const wsTarget = (mode === 'edit' || mode === 'rig' || mode === 'sculpt' || mode === 'spline' || mode === 'hair') ? mode : 'object';
+  workspaceTabs.forEach(t => t.classList.toggle('active', t.dataset.ws === wsTarget));
+  if (activeModeText) activeModeText.textContent = MODE_NAMES[mode] || mode;
+  if (activeModeDot) {
+    activeModeDot.style.background =
+      mode === 'edit' ? '#00e5ff' :
+      mode === 'rig' ? '#ffd54f' :
+      mode === 'sculpt' ? '#ff6b9d' :
+      mode === 'spline' ? '#6cd48c' :
+      mode === 'hair' ? '#e0b458' : '#e8944a';
+  }
+  if (statusInfo) statusInfo.textContent = `Editor 3D - Modo ${MODE_NAMES[mode] || mode}`;
+
+  if (editRow) editRow.style.display = mode === 'edit' ? 'flex' : 'none';
+  if (rigRow) rigRow.style.display = mode === 'rig' ? 'flex' : 'none';
+
+  if (mode === 'rig') { rebuildRigOverlay(); updateRigUI(); }
+
+  if (mode === 'edit' || mode === 'rig') {
+    transform.detach();
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+  } else if (mode === 'sculpt') {
+    transform.detach();
+    brushRow.style.display = 'flex';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+  } else if (mode === 'hair') {
+    transform.detach();
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'flex';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+  } else if (mode === 'spline') {
+    transform.detach();
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'flex';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+    if (selectedId != null) {
+      const entry = sceneObjects.get(selectedId);
+      if (canEditSplinePoints(entry)) startSplinePointEdit(selectedId);
+      else { syncSplineClosedCheckbox(); updateHistoryButtons(); }
+    } else {
+      syncSplineClosedCheckbox();
+      updateHistoryButtons();
+    }
+  } else if (mode === 'scale') {
+    transform.detach();
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'flex';
+  } else {
+    brushRow.style.display = 'none';
+    if (hairRow) hairRow.style.display = 'none';
+    if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'flex';
+    transform.setMode(mode);
+    if (selectedId != null) {
+      const entry = sceneObjects.get(selectedId);
+      if (entry) syncTransformGizmo(entry);
+    }
+  }
+  updateHandles(selectedId);
+  updateAxisGuideVisibility();
+  syncCanvasTop();
+}
+modeButtons.forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+workspaceTabs.forEach(tab => {
+  tab.addEventListener('click', () => {
+    const ws = tab.dataset.ws;
+    setMode(ws === 'object' ? lastObjectTransformMode : ws);
+  });
+});
+setMode('translate');
+
+// --- Vistas de camara (Frente/Atras/Izquierda/Derecha/Arriba/Abajo + 3D) ---
+// "3D" usa la camara de perspectiva de siempre (rotar libre con el dedo).
+// Las otras seis usan la camara ortografica -- sin distorsion de
+// perspectiva, para que sirvan para alinear cosas con precision (por eso
+// las pidio Andres: "diseños perfectos"). Se puede seguir orbitando desde
+// cualquiera de ellas, no quedan bloqueadas; el boton solo las encuadra.
+const VIEW_TARGET = new THREE.Vector3(0, 20, 0);
+const VIEWS = {
+  perspective: { ortho: false, pos: [180, 160, 260], up: [0, 1, 0] },
+  front:       { ortho: true,  pos: [0, 20, 5000],   up: [0, 1, 0] },
+  back:        { ortho: true,  pos: [0, 20, -5000],  up: [0, 1, 0] },
+  left:        { ortho: true,  pos: [-5000, 20, 0],  up: [0, 1, 0] },
+  right:       { ortho: true,  pos: [5000, 20, 0],   up: [0, 1, 0] },
+  top:         { ortho: true,  pos: [0, 5000, 0.001], up: [0, 0, -1] },
+  bottom:      { ortho: true,  pos: [0, -5000, 0.001], up: [0, 0, 1] }
+};
+
+const viewButtons = document.querySelectorAll('.vbtn');
+
+// Reasigna la camara "activa" (la que usan el orbitado, el gizmo y la
+// seleccion por toque) -- centraliza el ajuste del _quat/_quatInverse de
+// OrbitControls que antes vivia solo dentro de setView(), para poder
+// reusarlo tambien cuando se cambia de cuadrante en modo "4 vistas".
+function useCamera(cam) {
+  // Cada camara recuerda hacia donde estaba mirando (despues de desplazarla o
+  // hacer zoom hacia el mouse), para que no se tuerza al volver a ella.
+  if (orbit.object !== cam) orbit.object.userData.target = orbit.target.clone();
+  activeCamera = cam;
+  orbit.object = cam;
+  // OrbitControls calcula su matematica de orbita en un espacio donde
+  // "arriba" siempre es +Y, usando una rotacion (_quat/_quatInverse) que
+  // arma UNA SOLA VEZ en el constructor a partir del up de la camara
+  // original -- no se recalcula sola si despues le cambiamos el objeto o
+  // el up (como pasa en Arriba/Abajo, que usan un up distinto para no caer
+  // justo en el "polo"). Se rearma a mano ahora, replicando lo mismo que
+  // hace el constructor, para que orbitar desde esas vistas no se sienta
+  // raro/inestable.
+  orbit._quat.setFromUnitVectors(cam.up, new THREE.Vector3(0, 1, 0));
+  orbit._quatInverse.copy(orbit._quat).invert();
+  orbit.target.copy(cam.userData.target || VIEW_TARGET);
+  // Con "enableDamping" prendido (para que orbitar se sienta suave),
+  // OrbitControls NUNCA descarta de golpe el giro/paneo/zoom que quedo "en
+  // el aire" al soltar el dedo (_sphericalDelta/_panOffset/_scale) -- los
+  // va apagando de a poco, multiplicandolos por (1-dampingFactor) en CADA
+  // cuadro de animate(), durante varios cuadros mas despues de soltar. Si
+  // se cambia de camara ANTES de que ese resto termine de apagarse (por
+  // ejemplo: orbitar la vista 3D, soltar, y enseguida tocar el cuadrante
+  // Izquierda para trabajar ahi -- un gesto de lo mas normal), la porcion
+  // de giro/paneo que todavia quedaba pendiente de la camara VIEJA se le
+  // aplica de golpe a la camara NUEVA en el proximo cuadro -- y como las
+  // camaras fijas (Frente/Izquierda/Arriba/etc.) nunca se vuelven a
+  // reposicionar solas, quedan desalineadas PARA SIEMPRE con ese empujon,
+  // aunque nunca se las haya tocado a proposito (bug reportado: "el
+  // izquierdo aun se mueve"). Ya se habia arreglado un caso parecido de
+  // esto mismo (un segundo dedo simultaneo cambiando de cuadrante a mitad
+  // de gesto, ver mas abajo) pero ese arreglo no cubria ESTE camino, mucho
+  // mas comun, de un giro ya TERMINADO (dedo levantado) cuyo resto por
+  // amortiguar todavia no llego a cero. Se descarta ese resto de una vez
+  // (en vez de dejar que seguir decayendo solo) cada vez que se cambia de
+  // camara, para que un cambio de vista/cuadrante siempre arranque "limpio".
+  orbit._sphericalDelta.set(0, 0, 0);
+  orbit._panOffset.set(0, 0, 0);
+  orbit._scale = 1;
+  orbit.update();
+  transform.camera = cam;
+
+  // Las camaras ortograficas (Frente/Izquierda/Arriba/Atras/Derecha/Abajo)
+  // son vistas "planas" para alinear con precision -- no tiene sentido
+  // poder rotarlas fuera de ese encuadre, si no dejan de servir para eso.
+  // Solo la camara de perspectiva (vista libre) se puede orbitar; en las
+  // demas, arrastrar con un dedo desplaza la vista (pan) en vez de
+  // rotarla, y el pellizco/rueda sigue haciendo zoom igual que antes.
+  const isPersp = (cam === perspCam);
+  orbit.enableRotate = isPersp;
+  orbit.touches.ONE = isPersp ? THREE.TOUCH.ROTATE : THREE.TOUCH.PAN;
+  orbit.mouseButtons.LEFT = isPersp ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+}
+
+const camPillBtns = document.querySelectorAll('.vp-pill-btn[data-cam-pill]');
+const vpQuadBtn = document.getElementById('vpQuadBtn');
+const vpFocusBtn = document.getElementById('vpFocusBtn');
+const axisGizmoSvg = document.getElementById('axisGizmoSvg');
+const gizmoAxisBtns = Array.from(document.querySelectorAll('.gizmo-axis-btn'));
+const _gizmoInvQuat = new THREE.Quaternion();
+const _gizmoVec = new THREE.Vector3();
+const GIZMO_AXES_SPEC = [
+  { view: 'left',   dir: [-1,  0,  0], color: '#5b3030', line: false },
+  { view: 'bottom', dir: [ 0, -1,  0], color: '#39572a', line: false },
+  { view: 'back',   dir: [ 0,  0, -1], color: '#2b476b', line: false },
+  { view: 'right',  dir: [ 1,  0,  0], color: '#e35c5c', line: true  },
+  { view: 'top',    dir: [ 0,  1,  0], color: '#77c247', line: true  },
+  { view: 'front',  dir: [ 0,  0,  1], color: '#4a90e2', line: true  }
+];
+
+function updateAxisGizmo() {
+  if (!axisGizmoSvg || fourViewMode || !activeCamera) return;
+  _gizmoInvQuat.copy(activeCamera.quaternion).invert();
+  const cx = 38, cy = 38, r = 24;
+  const projected = GIZMO_AXES_SPEC.map((spec, idx) => {
+    _gizmoVec.set(spec.dir[0], spec.dir[1], spec.dir[2]).applyQuaternion(_gizmoInvQuat);
+    return {
+      idx,
+      spec,
+      sx: cx + _gizmoVec.x * r,
+      sy: cy - _gizmoVec.y * r,
+      z: _gizmoVec.z
+    };
+  });
+  projected.sort((a, b) => a.z - b.z);
+  let linesHtml = '';
+  projected.forEach(p => {
+    if (p.spec.line) {
+      linesHtml += `<line x1="${cx}" y1="${cy}" x2="${p.sx.toFixed(1)}" y2="${p.sy.toFixed(1)}" stroke="${p.spec.color}" stroke-width="2" stroke-linecap="round" opacity="0.9"/>`;
+    }
+    const btn = gizmoAxisBtns[p.idx];
+    if (btn) {
+      btn.style.left = p.sx.toFixed(1) + 'px';
+      btn.style.top = p.sy.toFixed(1) + 'px';
+      btn.style.zIndex = String(Math.round((p.z + 1) * 10) + 1);
+      btn.style.opacity = p.z < -0.15 ? '0.65' : '1';
+    }
+  });
+  axisGizmoSvg.innerHTML = linesHtml;
+}
+
+function switchCameraPreset(viewKey) {
+  if (fourViewMode) {
+    fourViewMode = false;
+    wrap.classList.remove('four-view');
+    if (fourViewBtn) fourViewBtn.classList.remove('active');
+    if (vpQuadBtn) vpQuadBtn.classList.remove('active');
+    restoreQuadView();
+  }
+  setView(viewKey);
+}
+
+function setView(key) {
+  const v = VIEWS[key];
+  if (!v) return;
+  const cam = v.ortho ? orthoCam : perspCam;
+  cam.up.set(v.up[0], v.up[1], v.up[2]);
+  cam.position.set(v.pos[0], v.pos[1], v.pos[2]);
+  cam.lookAt(VIEW_TARGET);
+  delete cam.userData.target; // vista recien puesta: mira al centro
+
+  transform.viewport = null;
+  useCamera(cam);
+  currentViewKey = key;
+
+  viewButtons.forEach(b => b.classList.toggle('active', b.dataset.view === key));
+  camPillBtns.forEach(b => b.classList.toggle('active', b.dataset.camPill === key));
+}
+
+viewButtons.forEach(b => b.addEventListener('click', () => switchCameraPreset(b.dataset.view)));
+camPillBtns.forEach(b => b.addEventListener('click', () => switchCameraPreset(b.dataset.camPill)));
+gizmoAxisBtns.forEach(b => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  switchCameraPreset(b.dataset.gizmoView);
+}));
+if (vpFocusBtn) vpFocusBtn.addEventListener('click', focusCameraOnSelection);
+if (vpQuadBtn) vpQuadBtn.addEventListener('click', () => { if (fourViewBtn) fourViewBtn.click(); });
+
+// --- Modo "4 vistas a la vez" (como Cinema4D): Perspectiva / Frente /
+// Izquierda / Arriba, todas dibujadas juntas en un solo canvas dividido en
+// cuatro. Las camaras de Frente/Izquierda/Arriba quedan fijas (no son las
+// mismas que usa el boton de una sola vista); tocar dentro de un cuadrante
+// hace que ese pase a ser el "activo" para orbitar/seleccionar/mover.
+function setupGridCam(cam, viewKey) {
+  const v = VIEWS[viewKey];
+  cam.up.set(v.up[0], v.up[1], v.up[2]);
+  cam.position.set(v.pos[0], v.pos[1], v.pos[2]);
+  cam.lookAt(VIEW_TARGET);
+}
+setupGridCam(gridFrontCam, 'front');
+setupGridCam(gridLeftCam, 'left');
+setupGridCam(gridTopCam, 'top');
+
+const GRID_CAMS = { tl: perspCam, tr: gridFrontCam, bl: gridLeftCam, br: gridTopCam };
+
+// Si no es null, ESE cuadrante ocupa todo el canvas (los otros 3 quedan
+// escondidos, no destruidos) -- el boton "⛶" de cada cuadrante lo prende,
+// "Volver a 4 vistas" lo apaga. Sigue siendo "modo 4 vistas" por dentro
+// (fourViewMode no cambia), solo que se dibuja/toca uno solo por vez.
+let maximizedQuadrant = null;
+
+function quadrantAt(clientX, clientY) {
+  if (maximizedQuadrant) return maximizedQuadrant;
+  const rect = wrap.getBoundingClientRect();
+  const isRight = (clientX - rect.left) >= rect.width / 2;
+  const isBottom = (clientY - rect.top) >= rect.height / 2;
+  if (!isRight && !isBottom) return 'tl';
+  if (isRight && !isBottom) return 'tr';
+  if (!isRight && isBottom) return 'bl';
+  return 'br';
+}
+
+function quadrantRectDOM(q) {
+  const rect = wrap.getBoundingClientRect();
+  if (maximizedQuadrant) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  const halfW = rect.width / 2, halfH = rect.height / 2;
+  const left = (q === 'tr' || q === 'br') ? rect.left + halfW : rect.left;
+  const top = (q === 'bl' || q === 'br') ? rect.top + halfH : rect.top;
+  return { left, top, width: halfW, height: halfH };
+}
+
+// Mismo rectangulo que quadrantRectDOM pero en el sistema de coordenadas
+// que usan renderer.setViewport/setScissor y TransformControls.viewport:
+// pixeles CSS con origen abajo-izquierda (WebGL), no arriba-izquierda
+// (DOM). Se comparte entre el render de las 4 vistas y el ajuste de
+// TransformControls para que nunca queden desincronizados.
+function quadrantGLRect(q, w, h) {
+  if (maximizedQuadrant) return { x: 0, y: 0, w, h };
+  const hw = Math.round(w / 2), hh = Math.round(h / 2);
+  switch (q) {
+    case 'tl': return { x: 0,  y: hh, w: hw,     h: h - hh };
+    case 'tr': return { x: hw, y: hh, w: w - hw, h: h - hh };
+    case 'bl': return { x: 0,  y: 0,  w: hw,     h: hh };
+    default:   return { x: hw, y: 0,  w: w - hw, h: hh }; // 'br'
+  }
+}
+
+function setActiveQuadrant(q) {
+  const cam = GRID_CAMS[q];
+  if (!cam) return;
+  activeQuadrant = q;
+  useCamera(cam);
+  // TransformControls trae de fabrica una propiedad "viewport" pensada
+  // justo para esto (varias camaras compartiendo un canvas con
+  // setViewport/setScissor) -- sin ella, calcula donde toca el dedo usando
+  // el canvas COMPLETO, entonces el gizmo se arrastraba mal en cualquier
+  // cuadrante que no fuera el canvas entero.
+  const r = quadrantGLRect(q, wrap.clientWidth, wrap.clientHeight);
+  transform.viewport = new THREE.Vector4(r.x, r.y, r.w, r.h);
+  // El gizmo (TransformControls) recalcula la posicion/escala REAL de sus
+  // manijas (la que se usa para detectar el arrastre) recien cuando se lo
+  // renderiza -- eso pasa una vez por cuadro, en el prox requestAnimationFrame.
+  // Si el dedo toca justo el gizmo en el MISMO toque que cambia de
+  // cuadrante (antes de que corra ese proximo cuadro), todavia estaria
+  // calibrado para el cuadrante ANTERIOR y el arrastre fallaria o agarraria
+  // el eje que no es. Se fuerza el recalculo aca mismo, en el momento de
+  // cambiar de cuadrante (este listener corre en fase de captura, ANTES
+  // que TransformControls procese el mismo toque), para que ya este listo.
+  if (transformHelper.parent !== scene) scene.add(transformHelper);
+  transformHelper.updateMatrixWorld();
+}
+
+// OrbitControls calcula cuanto paneas dividiendo el arrastre del dedo por
+// el ANCHO/ALTO COMPLETO del canvas (asume que la camara siempre llena toda
+// la pantalla). En el modo "4 vistas" cada camara solo dibuja en un cuarto
+// del canvas, asi que sin corregir esto el paneo queda mucho mas duro/lento
+// de lo que se ve en pantalla (a veces ni se nota que se movio). Se "parcha"
+// _pan (metodo privado, pero accesible, mismo truco que ya se usa con
+// _quat/_quatInverse) para escalarlo segun el tamano real del cuadrante
+// activo.
+const orbitPanOriginal = orbit._pan.bind(orbit);
+orbit._pan = function (deltaX, deltaY) {
+  if (!fourViewMode) { orbitPanOriginal(deltaX, deltaY); return; }
+  const r = quadrantGLRect(activeQuadrant, wrap.clientWidth, wrap.clientHeight);
+  orbitPanOriginal(deltaX * (wrap.clientWidth / r.w), deltaY * (wrap.clientHeight / r.h));
+};
+
+// La rueda actua sobre la vista que esta bajo el mouse, sin tocarla antes
+// (como en Blender y Cinema 4D). Va en captura sobre #canvasWrap para elegir
+// la camara ANTES de que OrbitControls reciba la rueda en el canvas. Con un
+// boton apretado (arrastrando algo) no se cambia de vista.
+wrap.addEventListener('wheel', (e) => {
+  if (!fourViewMode || e.buttons || e.target !== renderer.domElement) return;
+  const q = quadrantAt(e.clientX, e.clientY);
+  if (q !== activeQuadrant) setActiveQuadrant(q);
+}, { capture: true, passive: true });
+
+// Zoom hacia donde apunta el mouse. OrbitControls mide el puntero contra el
+// canvas completo; en "4 vistas" hay que medirlo contra el cuadrante activo.
+orbit.zoomToCursor = true;
+const orbitZoomParamsOriginal = orbit._updateZoomParameters.bind(orbit);
+orbit._updateZoomParameters = function (x, y) {
+  if (fourViewMode) {
+    const q = quadrantRectDOM(activeQuadrant), c = renderer.domElement.getBoundingClientRect();
+    x = c.left + (x - q.left) * (c.width / q.width);
+    y = c.top + (y - q.top) * (c.height / q.height);
+  }
+  orbitZoomParamsOriginal(x, y);
+};
+
+const fourViewBtn = document.getElementById('fourViewBtn');
+fourViewBtn.addEventListener('click', () => {
+  fourViewMode = !fourViewMode;
+  wrap.classList.toggle('four-view', fourViewMode);
+  fourViewBtn.classList.toggle('active', fourViewMode);
+  if (vpQuadBtn) vpQuadBtn.classList.toggle('active', fourViewMode);
+  if (fourViewMode) {
+    viewButtons.forEach(b => b.classList.remove('active'));
+    camPillBtns.forEach(b => b.classList.remove('active'));
+    setActiveQuadrant('tl');
+  } else {
+    restoreQuadView();
+    setView(currentViewKey);
+  }
+});
+
+// Boton "⛶" en la esquina de cada cuadrante: lo agranda a pantalla
+// completa sin salir del modo 4 vistas (las otras 3 camaras siguen ahi,
+// solo escondidas) -- "Volver a 4 vistas" deshace esto.
+document.querySelectorAll('.vp-max-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const q = btn.dataset.q;
+    maximizedQuadrant = q;
+    wrap.classList.add('quad-maximized');
+    setActiveQuadrant(q);
+    handleResize(); // recalcula transform.viewport para el rect a pantalla completa
+  });
+});
+function restoreQuadView() {
+  if (!maximizedQuadrant) return;
+  maximizedQuadrant = null;
+  wrap.classList.remove('quad-maximized');
+  handleResize(); // vuelve transform.viewport al cuarto que le toca al cuadrante activo
+}
+const quadRestoreBtn = document.getElementById('quadRestoreBtn');
+if (quadRestoreBtn) quadRestoreBtn.addEventListener('click', restoreQuadView);
+
+// --- Resize ---
+function handleResize() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  const aspect = w / h;
+  perspCam.aspect = aspect;
+  perspCam.updateProjectionMatrix();
+  // Los cuadrantes del modo "4 vistas" miden la mitad de ancho y la mitad
+  // de alto que el canvas completo, asi que conservan el mismo aspect --
+  // por eso orthoCam y las tres camaras fijas de la grilla usan el mismo
+  // calculo de encuadre.
+  [orthoCam, gridFrontCam, gridLeftCam, gridTopCam].forEach(cam => {
+    cam.left = -ORTHO_HALF_HEIGHT * aspect;
+    cam.right = ORTHO_HALF_HEIGHT * aspect;
+    cam.top = ORTHO_HALF_HEIGHT;
+    cam.bottom = -ORTHO_HALF_HEIGHT;
+    cam.updateProjectionMatrix();
+  });
+  renderer.setSize(w, h);
+  if (fourViewMode) {
+    const r = quadrantGLRect(activeQuadrant, w, h);
+    transform.viewport = new THREE.Vector4(r.x, r.y, r.w, r.h);
+  }
+}
+window.addEventListener('resize', handleResize);
+
+// El gizmo de mover/rotar/escalar (TransformControls) es UN SOLO objeto
+// compartido -- no hay una copia independiente por camara. Su geometria de
+// verdad (la que se usa para detectar el arrastre, no solo como se dibuja)
+// se recalcula cada vez que se lo renderiza, segun la camara que tenga
+// asignada en ESE instante (`transform.camera`). El bug original (arreglado
+// antes) era que ese `transform.camera` se REASIGNABA a cada una de las 4
+// camaras por turno dentro de este mismo barrido de render -- asi que al
+// terminar el cuadro, siempre quedaba calibrado para la ULTIMA camara del
+// barrido fijo ('br' = "Arriba"), sin importar en que cuadrante estuviera
+// tocando el dedo. `setActiveQuadrant()` es el UNICO lugar que cambia
+// `transform.camera` ahora (ver esa funcion) -- por eso ya no hace falta
+// sacar el gizmo de la escena durante este barrido para evitar que se
+// recalibre mal: como `transform.camera` nunca se toca aca, se lo puede
+// dejar SIEMPRE en la escena y que las 4 camaras lo dibujen, sin volver a
+// romper el arrastre (que sigue funcionando solo en el cuadrante activo,
+// que es el unico al que _pan/viewport/transform.camera estan calibrados).
+// Antes (sept. 2026) el gizmo se sacaba de la escena en los otros 3
+// cuadrantes como forma de garantizar la calibracion -- pero eso lo hacia
+// "desaparecer" cada vez que se miraba un cuadrante que no fuera el activo,
+// que es justo lo que Andres reporto como molesto ("se sale", "no se ve en
+// todas las camaras a la vez"). Como la calibracion ya no depende de este
+// barrido, mostrarlo en los 4 a la vez es seguro.
+function renderFourView() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  if (maximizedQuadrant) {
+    // Un cuadrante "maximizado" dibuja solo, a pantalla completa -- las
+    // otras 3 camaras ni se renderizan (no hace falta scissor de sobra).
+    const cam = GRID_CAMS[maximizedQuadrant];
+    transform.camera = cam;
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, w, h);
+    renderer.render(scene, cam);
+    if (transform.camera !== activeCamera) {
+      transform.camera = activeCamera;
+      transformHelper.updateMatrixWorld();
+    }
+    return;
+  }
+  renderer.setScissorTest(true);
+  ['tl', 'tr', 'bl', 'br'].forEach(q => {
+    const r = quadrantGLRect(q, w, h);
+    const cam = GRID_CAMS[q];
+    // Calibra el gizmo para la camara de ESTE cuadrante al dibujarlo, asi
+    // ningun cuadrante hereda ejes ocultos o escala de otro (ej. X oculto
+    // en Izquierda desapareciendo tambien en 3D, Frente y Arriba).
+    transform.camera = cam;
+    renderer.setViewport(r.x, r.y, r.w, r.h);
+    renderer.setScissor(r.x, r.y, r.w, r.h);
+    renderer.render(scene, cam);
+  });
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, w, h);
+  // Restaura inmediatamente la camara del cuadrante activo y sus matrices
+  // antes de que termine el cuadro, para que el arrastre/picking siga
+  // calibrado solo al cuadrante activo.
+  transform.camera = activeCamera;
+  transformHelper.updateMatrixWorld();
+}
+
+function syncMirrorTransform(entry) {
+  const srcEntry = sceneObjects.get(entry.isMirrorOf);
+  // El Nulo de Simetria (padre de este espejo) guarda que eje usar
+  // (symAxis) y cuanta separacion extra del centro pedir (symOffset) --
+  // antes esto se leia en ningun lado y siempre se espejaba fijo sobre X
+  // sin separacion, por eso "Eje de Espejo" y "Separacion Centro" no
+  // hacian nada visible.
+  const symEntry = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+  const ax = symAxisIndex(symEntry ? symEntry.symAxis : 'x');
+  const offset = (symEntry && symEntry.symOffset) ? symEntry.symOffset : 0;
+  // Mirror position: invertir SOLO el eje elegido, y sumarle la separacion
+  // pedida hacia el mismo lado en el que ya esta el original (o hacia +
+  // si el original esta justo en el centro, offset 0 en ese eje).
+  const srcP = [srcEntry.mesh.position.x, srcEntry.mesh.position.y, srcEntry.mesh.position.z];
+  const side = Math.sign(srcP[ax]) || 1;
+  const mirrorP = srcP.slice();
+  mirrorP[ax] = -srcP[ax] - side * offset;
+  entry.mesh.position.set(mirrorP[0], mirrorP[1], mirrorP[2]);
+  // Mirror rotation: negar los DOS componentes que no son el eje elegido
+  // (el mismo truco que antes, pero generalizado: espejar sobre X negaba
+  // Y/Z, espejar sobre Y negaria X/Z, espejar sobre Z negaria X/Y).
+  const srcR = [srcEntry.mesh.rotation.x, srcEntry.mesh.rotation.y, srcEntry.mesh.rotation.z];
+  const mirrorR = srcR.map((v, i) => (i === ax ? v : -v));
+  entry.mesh.rotation.set(mirrorR[0], mirrorR[1], mirrorR[2]);
+  // Mirror scale: positive scale (no negative scale culling)
+  entry.mesh.scale.set(
+    srcEntry.mesh.scale.x,
+    srcEntry.mesh.scale.y,
+    srcEntry.mesh.scale.z
+  );
+}
+
+// ===================== Guías de centro (estilo InDesign) =====================
+let guidesOn = localStorage.getItem('editor3d.centerGuides') !== 'off';
+const guidesToggleBtn = document.getElementById('guidesToggleBtn');
+function showGuidesState() {
+  guidesToggleBtn.querySelector('span').textContent = guidesOn ? 'Centros: ON' : 'Centros: OFF';
+  guidesToggleBtn.classList.toggle('active-cyan', guidesOn);
+}
+guidesToggleBtn.addEventListener('click', () => {
+  guidesOn = !guidesOn;
+  localStorage.setItem('editor3d.centerGuides', guidesOn ? 'on' : 'off');
+  centerLines.clear();
+  showGuidesState();
+});
+showGuidesState();
+
+// Cuántos mm mide un píxel a la altura de "point".
+function mmPerPixelAt(point) {
+  const h = (fourViewMode ? quadrantRectDOM(activeQuadrant).height : wrap.clientHeight) || 1;
+  const cam = activeCamera;
+  return cam.isPerspectiveCamera
+    ? 2 * cam.position.distanceTo(point) * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom * h)
+    : (cam.top - cam.bottom) / (cam.zoom * h);
+}
+
+function applyCenterGuides(id) {
+  const entry = sceneObjects.get(id);
+  centerLines.clear();
+  if (!guidesOn || !entry || snapPaused || toolMode !== 'translate' || isLightKind(entry.kind)) return;
+  const boxA = entryWorldBox(entry);
+  if (boxA.isEmpty()) return;
+  const others = [];
+  sceneObjects.forEach((other, otherId) => {
+    if (otherId === id || other.kind === 'null' || other.kind === 'spline' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return;
+    if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId) || isOwnCopy(otherId, id) || isBoolOperand(other)) return;
+    other.mesh.updateMatrixWorld(true);
+    others.push(entryWorldBox(other));
+  });
+  const free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+  const px = mmPerPixelAt(boxA.getCenter(new THREE.Vector3()));
+  const found = findCenters(boxA, others, free, (COARSE_POINTER ? 14 : 9) * px);
+  const move = new THREE.Vector3();
+  Object.keys(found).forEach(a => { move[a] = -found[a].diff; });
+  moveEntryWorld(entry, move.x, move.y, move.z);
+  drawCenters(centerLines, boxA.translate(move), found, px);
+}
+
+// ===================== Calcomanías sobre el color =====================
+const stickerInput = document.getElementById('stickerInput');
+const stickerBlock = document.getElementById('stickerBlock');
+const stickerEdit = document.getElementById('stickerEdit');
+const stickerList = document.getElementById('stickerList');
+const stickerSize = document.getElementById('stickerSize');
+const stickerRot = document.getElementById('stickerRot');
+const stickerMoveBtn = document.getElementById('stickerMoveBtn');
+const stickerDelBtn = document.getElementById('stickerDelBtn');
+const stickerRow = document.getElementById('stickerRow');
+let stickerActive = null; // id de la calcomanía que editan los controles
+let stickerDrag = null;
+const stickerLoading = new Set();
+
+const takesStickers = (e) => !!(e && e.mesh.isMesh && e.mesh.material && e.mesh.geometry && e.mesh.geometry.attributes.position &&
+  e.kind !== 'null' && e.kind !== 'spline' && e.kind !== 'decal' && !isLightKind(e.kind));
+
+function stickerTexture(src) {
+  if (textureImageCache[src]) return textureImageCache[src];
+  if (!stickerLoading.has(src)) {
+    stickerLoading.add(src);
+    loadTextureFromDataUrl(src).catch(err => console.error('No se pudo cargar la calcomanía:', err));
+  }
+  return null;
+}
+
+// Escala acumulada de la pieza y sus grupos (sin mezclar los giros).
+function stickerScale(mesh) {
+  const s = mesh.scale.clone();
+  for (let p = mesh.parent; p && p !== scene; p = p.parent) s.multiply(p.scale);
+  return s;
+}
+
+function updateStickers() {
+  if (stickerMoveId != null) {
+    const e = sceneObjects.get(stickerMoveId);
+    if (selectedId !== stickerMoveId || !e || !e.stickers || !e.stickers.length || !['translate', 'rotate', 'scale'].includes(toolMode)) stopStickerMove();
+  }
+  sceneObjects.forEach(entry => {
+    if (!entry.mesh.isMesh || (!entry.stickers && !entry.mesh.userData.stickerState)) return;
+    syncStickers(entry.mesh, entry.stickers, {
+      scale: stickerScale(entry.mesh),
+      getTexture: stickerTexture,
+      opacity: xrayOf(entry),
+      restPosition: entry._rig ? entry._rig.rest.position : null
+    });
+  });
+}
+
+function activeSticker(entry) {
+  const list = (entry && entry.stickers) || [];
+  return list.find(k => k.id === stickerActive) || list[list.length - 1] || null;
+}
+
+// Las listas se comparten con las copias de Clonador/Simetría: se reemplazan, no se tocan.
+function changeSticker(entry, changes) {
+  const cur = activeSticker(entry);
+  if (cur) entry.stickers = entry.stickers.map(k => (k === cur ? { ...k, ...changes } : k));
+}
+
+function syncStickerUI(entry) {
+  stickerBlock.style.display = takesStickers(entry) ? 'flex' : 'none';
+  const cur = activeSticker(entry);
+  stickerEdit.style.display = cur ? 'flex' : 'none';
+  stickerList.textContent = '';
+  if (!cur) return;
+  stickerActive = cur.id;
+  if (entry.stickers.length > 1) entry.stickers.forEach(k => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.style.cssText = `width:40px;height:40px;padding:2px;border-radius:4px;cursor:pointer;background:#555;border:2px solid ${k === cur ? '#c79bff' : '#333'};`;
+    const img = document.createElement('img');
+    img.src = k.src;
+    img.alt = 'Calcomanía';
+    img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
+    b.appendChild(img);
+    b.addEventListener('click', () => { stickerActive = k.id; syncStickerUI(entry); });
+    stickerList.appendChild(b);
+  });
+  const cm = typeof displayUnit !== 'undefined' && displayUnit === 'cm';
+  document.getElementById('stickerUnit').textContent = cm ? 'cm' : 'mm';
+  if (document.activeElement !== stickerSize) stickerSize.value = +(cm ? cur.size / 10 : cur.size).toFixed(1);
+  stickerRot.value = cur.rot;
+  stickerMoveBtn.textContent = stickerMoveId === entry.id ? '✓ Listo' : '✥ Mover calcomanía';
+}
+
+function startStickerMove(entry) {
+  if (isLocked(entry)) return;
+  if (!['translate', 'rotate', 'scale'].includes(toolMode)) setMode('translate');
+  stickerMoveId = entry.id;
+  transform.detach();
+  updateHandles(entry.id);
+  stickerRow.style.display = '';
+  document.getElementById('defaultToolOptions').style.display = 'none';
+  syncStickerUI(entry);
+}
+
+function stopStickerMove() {
+  if (stickerMoveId == null) return;
+  stickerMoveId = null;
+  stickerDrag = null;
+  orbit.enabled = true;
+  centerLines.clear();
+  stickerRow.style.display = 'none';
+  document.getElementById('defaultToolOptions').style.display = '';
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (entry) {
+    syncTransformGizmo(entry);
+    updateHandles(entry.id);
+    syncStickerUI(entry);
+  }
+}
+
+function stickerHit(entry, clientX, clientY) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  entry.mesh.updateWorldMatrix(true, false);
+  const hit = raycaster.intersectObject(entry.mesh, false)[0];
+  return hit ? { hit, cam } : null;
+}
+
+// Punto, normal y "arriba" de la calcomanía donde se tocó. Cerca del centro
+// de la cara se pega ahí y muestra las guías.
+function stickerSpot(entry, { hit, cam }, previous) {
+  const mesh = entry.mesh;
+  const p = mesh.worldToLocal(hit.point.clone());
+  const n = hit.face.normal.clone().normalize();
+  centerLines.clear();
+  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+  const box = mesh.geometry.boundingBox, center = box.getCenter(new THREE.Vector3());
+  const axes = ['x', 'y', 'z'];
+  const k = axes.reduce((a, b) => (Math.abs(n[b]) > Math.abs(n[a]) ? b : a));
+  const px = mmPerPixelAt(hit.point), scale = stickerScale(mesh);
+  const snapped = p.clone(), on = [];
+  axes.filter(a => a !== k).forEach(a => {
+    if (guidesOn && Math.abs(p[a] - center[a]) * Math.abs(scale[a]) < 9 * px) { snapped[a] = center[a]; on.push(a); }
+  });
+  if (on.length) {
+    // Solo si ese punto sigue estando sobre la pieza.
+    const out = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)).normalize();
+    const at = mesh.localToWorld(snapped.clone());
+    raycaster.set(at.clone().addScaledVector(out, 5), out.clone().negate());
+    const again = raycaster.intersectObject(mesh, false)[0];
+    if (again && Math.abs(again.distance - 5) < 1) {
+      p.copy(snapped);
+      on.forEach(a => {
+        const t = axes.find(o => o !== k && o !== a);
+        const from = p.clone(), to = p.clone();
+        from[t] = box.min[t];
+        to[t] = box.max[t];
+        centerLines.line(mesh.localToWorld(from).addScaledVector(out, 0.5), mesh.localToWorld(to).addScaledVector(out, 0.5), px);
+      });
+    }
+  }
+  let u;
+  if (previous && previous.n && n.dot(new THREE.Vector3().fromArray(previous.n)) > 0.95) {
+    u = previous.u;
+  } else {
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    u = up.applyMatrix3(new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld).invert()).normalize().toArray();
+  }
+  return { p: p.toArray(), n: n.toArray(), u };
+}
+
+stickerInput.addEventListener('change', async () => {
+  const file = stickerInput.files && stickerInput.files[0];
+  stickerInput.value = '';
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!file || !takesStickers(entry)) return;
+  let loaded;
+  try {
+    loaded = await loadTextureFromFile(file);
+  } catch (err) {
+    console.error('No se pudo cargar la calcomanía:', err);
+    showToast('No se pudo cargar esa imagen. ¿Es un PNG válido?', 'error');
+    return;
+  }
+  // Primero va a la cara que se está mirando, al centro.
+  entry.mesh.updateWorldMatrix(true, false);
+  if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+  const box = entry.mesh.geometry.boundingBox;
+  const target = entry.mesh.localToWorld(box.getCenter(new THREE.Vector3()));
+  const s = target.clone().project(activeCamera);
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : renderer.domElement.getBoundingClientRect();
+  const found = stickerHit(entry, rect.left + (s.x + 1) / 2 * rect.width, rect.top + (1 - s.y) / 2 * rect.height);
+  let spot;
+  if (found) {
+    // Centrada en la cara aunque la cámara la mire de costado.
+    const n = found.hit.face.normal, k = ['x', 'y', 'z'].reduce((a, b) => (Math.abs(n[b]) > Math.abs(n[a]) ? b : a));
+    const mid = box.getCenter(new THREE.Vector3());
+    mid[k] = entry.mesh.worldToLocal(found.hit.point.clone())[k];
+    const out = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(entry.mesh.matrixWorld)).normalize();
+    raycaster.set(entry.mesh.localToWorld(mid).addScaledVector(out, 5), out.clone().negate());
+    const centred = raycaster.intersectObject(entry.mesh, false)[0];
+    spot = stickerSpot(entry, { hit: centred && Math.abs(centred.distance - 5) < 1 ? centred : found.hit, cam: found.cam });
+    centerLines.clear();
+  } else {
+    spot = { p: [(box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z], n: [0, 0, 1], u: [0, 1, 0] };
+  }
+  // Tamaño inicial: algo más de la mitad de la cara.
+  const scale = stickerScale(entry.mesh), size = box.getSize(new THREE.Vector3());
+  const face = ['x', 'y', 'z']
+    .filter((a, i) => i !== spot.n.map(Math.abs).indexOf(Math.max(...spot.n.map(Math.abs))))
+    .map(a => size[a] * Math.abs(scale[a]));
+  const aspect = loaded.width / loaded.height;
+  const width = Math.max(1, Math.round(Math.min(face[0], face[1]) * 0.6 * Math.min(1, aspect)));
+  const sticker = { id: Date.now(), src: loaded.dataUrl, aspect, size: width, rot: 0, ...spot };
+  entry.stickers = [...(entry.stickers || []), sticker];
+  stickerActive = sticker.id;
+  startStickerMove(entry);
+  pushHistory();
+});
+
+function selectedStickerEntry() {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  return entry && entry.stickers && entry.stickers.length ? entry : null;
+}
+stickerSize.addEventListener('input', () => {
+  const entry = selectedStickerEntry(), v = parseFloat(stickerSize.value);
+  if (!entry || !(v > 0)) return;
+  changeSticker(entry, { size: typeof displayUnit !== 'undefined' && displayUnit === 'cm' ? v * 10 : v });
+});
+stickerRot.addEventListener('input', () => {
+  const entry = selectedStickerEntry();
+  if (entry) changeSticker(entry, { rot: parseFloat(stickerRot.value) || 0 });
+});
+[stickerSize, stickerRot].forEach(inp => inp.addEventListener('change', () => pushHistory()));
+stickerMoveBtn.addEventListener('click', () => {
+  const entry = selectedStickerEntry();
+  if (!entry) return;
+  if (stickerMoveId === entry.id) stopStickerMove(); else startStickerMove(entry);
+});
+document.getElementById('stickerDoneBtn').addEventListener('click', stopStickerMove);
+stickerDelBtn.addEventListener('click', () => {
+  const entry = selectedStickerEntry();
+  if (!entry) return;
+  const cur = activeSticker(entry);
+  entry.stickers = entry.stickers.filter(k => k !== cur);
+  if (!entry.stickers.length) stopStickerMove();
+  syncStickerUI(entry);
+  pushHistory();
+});
+
+// Arrastrar sobre la pieza mueve la calcomanía; fuera de ella, la vista gira como siempre.
+wrap.addEventListener('pointerdown', (e) => {
+  if (stickerMoveId == null || e.target !== renderer.domElement || e.button !== 0 || !e.isPrimary) return;
+  const entry = sceneObjects.get(stickerMoveId);
+  const found = entry && stickerHit(entry, e.clientX, e.clientY);
+  if (!found) return;
+  e.stopPropagation();
+  orbit.enabled = false;
+  stickerDrag = { pointer: e.pointerId };
+  changeSticker(entry, stickerSpot(entry, found, activeSticker(entry)));
+}, { capture: true });
+window.addEventListener('pointermove', (e) => {
+  if (!stickerDrag || e.pointerId !== stickerDrag.pointer) return;
+  const entry = sceneObjects.get(stickerMoveId);
+  const found = entry && stickerHit(entry, e.clientX, e.clientY);
+  if (found) changeSticker(entry, stickerSpot(entry, found, activeSticker(entry)));
+});
+['pointerup', 'pointercancel'].forEach(type => window.addEventListener(type, (e) => {
+  if (!stickerDrag || e.pointerId !== stickerDrag.pointer) return;
+  stickerDrag = null;
+  orbit.enabled = true;
+  centerLines.clear();
+  pushHistory();
+}));
+
+// Para "Para el video" y Exportar GLB: cada calcomanía sale como una malla más.
+function stickerExportEntries(objects) {
+  updateStickers();
+  const out = [];
+  objects.forEach(([id, host]) => {
+    const state = host.mesh.userData.stickerState;
+    if (!host.visible || !state) return;
+    state.meshes.forEach((mesh, i) => {
+      if (mesh.material.map) out.push([`${id}-s${i}`, { id: `${id}-s${i}`, kind: 'sticker', visible: true, mesh, host }]);
+    });
+  });
+  return out;
+}
+
+const stickerSkinCache = new Map();
+function stickerSkinForExport(entry) {
+  if (entry.kind !== 'sticker') return rigSkinForExport(entry);
+  const skin = rigSkinForExport(entry.host);
+  if (!skin) return null;
+  if (!stickerSkinCache.has(entry.mesh)) {
+    // Sobre el cuerpo en reposo, con los mismos huesos que la piel de abajo.
+    const host = skin.geometry;
+    const base = new THREE.BufferGeometry();
+    base.setAttribute('position', host.attributes.position);
+    if (host.attributes.normal) base.setAttribute('normal', host.attributes.normal);
+    base.setIndex(entry.host.mesh.geometry.index);
+    const geometry = stickerGeometry(base, stickerScale(entry.host.mesh), entry.mesh.userData.sticker) || entry.mesh.geometry;
+    const near = nearestVertices(geometry, host.attributes.position.array);
+    const index = new Uint16Array(near.length * 4), weight = new Float32Array(near.length * 4);
+    near.forEach((v, i) => {
+      for (let j = 0; j < 4; j++) { index[i * 4 + j] = skin.index[v * 4 + j]; weight[i * 4 + j] = skin.weight[v * 4 + j]; }
+    });
+    stickerSkinCache.set(entry.mesh, { geometry, index, weight });
+  }
+  return { ...stickerSkinCache.get(entry.mesh), rig: skin.rig, matrix: skin.matrix };
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  orbit.update();
+  tickRig();
+  if (sculptDragging && pendingSculptPoint && selectedId != null) {
+    const entry = sceneObjects.get(selectedId);
+    if (entry && entry.kind !== 'null') {
+      const hit = sculptRayHit(entry, pendingSculptPoint.clientX, pendingSculptPoint.clientY);
+      if (hit) setBrushSpot(entry, hit);
+      brushOnFigure = !!hit;
+      // brushStrengthInput ahora es 1-100% en el HTML (mas suave al
+      // arrastrar) -- se reescala /10 aca para que quede en el mismo rango
+      // 1-10 que ya esperan las formulas de cada pincel en
+      // applySculptStroke (ver updateBrushStrengthLabel mas abajo).
+      if (hit) applySculptStroke(entry, hit.point, brushType, parseFloat(brushSizeInput.value), parseFloat(brushStrengthInput.value) / 10);
+    }
+  }
+  if (hairDragging && pendingHairPoint) {
+    const p = nextHairPoint(pendingHairPoint.clientX, pendingHairPoint.clientY);
+    const last = hairPoints[hairPoints.length - 1];
+    if (!last || last.distanceTo(p) >= HAIR_MIN_SPACING) {
+      hairPoints.push(p);
+      updateHairPreview();
+    }
+  }
+  // Live symmetry: for every mirror object, track the original's local transform
+  sceneObjects.forEach(entry => {
+    if (!entry.isMirrorOf) return;
+    const srcEntry = sceneObjects.get(entry.isMirrorOf);
+    if (!srcEntry) return;
+    syncMirrorTransform(entry);
+    entry.stickers = srcEntry.stickers;
+    if (srcEntry.mesh.material && entry.mesh.material) {
+      // Una Calcomania extruida tiene DOS materiales (frente y lados, ver
+      // applyDecalExtrusion) -- se emparejan por indice para que cada uno
+      // mantenga su PROPIO color (el "DoubleSide" de siempre solo aplica al
+      // caso de un solo material: una figura solida ya tiene sus dos caras
+      // reales, forzar DoubleSide ahi no hace falta).
+      const srcMats = Array.isArray(srcEntry.mesh.material) ? srcEntry.mesh.material : [srcEntry.mesh.material];
+      const dstMats = Array.isArray(entry.mesh.material) ? entry.mesh.material : [entry.mesh.material];
+      if (!Array.isArray(entry.mesh.material)) entry.mesh.material.side = THREE.DoubleSide;
+      for (let i = 0; i < srcMats.length && i < dstMats.length; i++) {
+        const sm = srcMats[i], dm = dstMats[i];
+        dm.opacity = sm.opacity;
+        dm.transparent = !!sm.map || sm.opacity < 1.0;
+        dm.color.copy(sm.color);
+        dm.roughness = sm.roughness;
+        dm.metalness = sm.metalness;
+        dm.wireframe = sm.wireframe;
+      }
+    }
+  });
+
+  // Live clonador: los hijos existentes del clonador (matriz/lineal/circular)
+  // siguen al objeto original en posicion/rotacion/escala/material SIN
+  // destruir y recrear nada -- eso queda solo para cuando se toca un
+  // parametro propio del clonador (cantidad, separacion, radio, modo).
+  sceneObjects.forEach(entry => {
+    if (entry.clonerMode == null) return;
+    syncClonerChildrenLive(entry);
+  });
+
+  // Live "adaptar a curva": si el objetivo se mueve/rota/escala con el
+  // gizmo (no que cambie de FORMA, eso ya lo cubre regenerateEntryFromPoints
+  // -> relayoutTextsAttachedTo), el Texto 3D pegado a el lo sigue al
+  // instante sin rearmar las letras en cada cuadro.
+  sceneObjects.forEach(entry => {
+    if (entry.kind !== 'text' || entry.textSplineTargetId == null) return;
+    const target = sceneObjects.get(entry.textSplineTargetId);
+    if (!target) return;
+    entry.mesh.position.copy(target.mesh.position);
+    entry.mesh.quaternion.copy(target.mesh.quaternion);
+    entry.mesh.scale.copy(target.mesh.scale);
+  });
+
+  updateBooleans(false);
+  updateBooleanView();
+  updateStickers();
+  applyXray();
+  if (fourViewMode) {
+    renderFourView();
+    transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
+  } else {
+    renderer.render(scene, activeCamera);
+    updateAxisGizmo();
+  }
+  restoreXray();
+  tickShapes();
+  updateHUDPositions();
+  updateBrushCursor();
+}
+animate();
+
+syncCanvasTop(); // deja el alto del canvas acorde a la barra de arriba (2 o 3 filas) y los limites de orthoCam listos
+setView('perspective');
+pushHistory(); // estado inicial (escena vacía), para poder deshacer hasta el principio
+offerAutosaveRecovery();
+
+// --- PWA: registrar el service worker para que se pueda instalar ---
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+// =====================================================================
+// CLONADOR DE MATRIZ (Linear / Circular / Grid)
+// =====================================================================
+const arrayModal   = document.getElementById('arrayModal');
+const arrayMode    = document.getElementById('arrayMode');
+const arrayCount   = document.getElementById('arrayCount');
+const arrayLinearOpts   = document.getElementById('arrayLinearOpts');
+const arrayCircularOpts = document.getElementById('arrayCircularOpts');
+const arrayGridOpts     = document.getElementById('arrayGridOpts');
+const arraySplineOpts   = document.getElementById('arraySplineOpts');
+const arraySplineTarget = document.getElementById('arraySplineTarget');
+const arraySplineAlign  = document.getElementById('arraySplineAlign');
+const arrayObjectOpts   = document.getElementById('arrayObjectOpts');
+const arrayObjTarget    = document.getElementById('arrayObjTarget');
+const arrayObjDist      = document.getElementById('arrayObjDist');
+const arrayObjAlign     = document.getElementById('arrayObjAlign');
+const arrayApplyBtn  = document.getElementById('arrayApplyBtn');
+const arrayCancelBtn = document.getElementById('arrayCancelBtn');
+const arrayCloneBtn  = document.getElementById('arrayCloneBtn');
+
+// Show/hide sub-options when mode changes
+if (arrayMode) {
+  arrayMode.addEventListener('change', () => {
+    arrayLinearOpts.style.display   = arrayMode.value === 'linear'   ? 'flex' : 'none';
+    arrayCircularOpts.style.display = arrayMode.value === 'circular' ? 'flex' : 'none';
+    arrayGridOpts.style.display     = arrayMode.value === 'grid'     ? 'flex' : 'none';
+    document.getElementById('arrayCountField').style.display = arrayMode.value === 'corners' ? 'none' : '';
+    if (arraySplineOpts) arraySplineOpts.style.display = arrayMode.value === 'spline' ? 'flex' : 'none';
+    if (arrayObjectOpts) arrayObjectOpts.style.display = arrayMode.value === 'object' ? 'flex' : 'none';
+    if (arrayCount) {
+      arrayCount.max = arrayMode.value === 'object' ? '250' : '100';
+      if (arrayMode.value === 'object' && parseInt(arrayCount.value, 10) <= 8) arrayCount.value = '36';
+    }
+  });
+}
+
+if (arrayCloneBtn) {
+  arrayCloneBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const existing = getActiveCloner();
+    if (existing) {
+      if (existing.id !== selectedId) selectObject(existing.id);
+      setPropCategory('modifiers');
+      activateRightMobileTab('tabAttributes');
+      showToast('Esta figura ya tiene un Clonador aplicado. Editá sus parámetros en Modificadores.', 'info');
+      return;
+    }
+    if (arraySplineTarget) {
+      arraySplineTarget.innerHTML = '';
+      let hasCurve = false;
+      sceneObjects.forEach(cand => {
+        if (!cand.splinePoints || cand.splinePoints.length < 2) return;
+        hasCurve = true;
+        const opt = document.createElement('option');
+        opt.value = String(cand.id);
+        opt.textContent = getOutlinerDisplayName(cand);
+        arraySplineTarget.appendChild(opt);
+      });
+      if (!hasCurve) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No hay curvas en la escena';
+        arraySplineTarget.appendChild(opt);
+      }
+    }
+    if (arrayObjTarget) {
+      arrayObjTarget.innerHTML = '';
+      const blockedIds = new Set(getSubtreeIds(selectedId));
+      let hasTarget = false;
+      sceneObjects.forEach(cand => {
+        if (blockedIds.has(cand.id) || !isSolidBooleanCandidate(cand) || generatorOfCopy(cand.id) != null) return;
+        hasTarget = true;
+        const opt = document.createElement('option');
+        opt.value = String(cand.id);
+        opt.textContent = getOutlinerDisplayName(cand);
+        arrayObjTarget.appendChild(opt);
+      });
+      if (!hasTarget) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No hay otro objeto sólido';
+        arrayObjTarget.appendChild(opt);
+      }
+    }
+    arrayModal.classList.add('show');
+  });
+}
+if (arrayCancelBtn) arrayCancelBtn.addEventListener('click', () => arrayModal.classList.remove('show'));
+arrayModal && arrayModal.addEventListener('click', e => { if (e.target === arrayModal) arrayModal.classList.remove('show'); });
+
+// Helper: deep-clone a sceneObject entry into the scene
+function cloneEntryAt(src, positionWorld) {
+  // Reporte de Andres: el Clonador de matriz (Lineal/Circular/Cuadricula)
+  // usa esta funcion para cada copia -- si `src` era un Grupo (Nulo), antes
+  // solo se creaba una cascara vacia (ver "Pendiente" y deepCloneSubtree(),
+  // definida junto a snapshotEntry/buildEntryFromSnapshot mas arriba en el
+  // archivo), asi que clonar circularmente/en grilla/en fila un grupo que
+  // ya tenia figuras (o un Clonador/Simetria) adentro no mostraba nada
+  // nuevo. Ahora clona TODO el contenido -- para una figura suelta sin
+  // hijos, el resultado es identico a como funcionaba antes (de paso, de
+  // yapa, tambien quedan copiadas splinePoints/parametros de generador que
+  // antes esta funcion en particular no copiaba, ver nota tecnica sobre el
+  // Clonador de matriz).
+  const newId = deepCloneSubtree(src.id);
+  const clone = sceneObjects.get(newId);
+  clone.mesh.position.copy(positionWorld);
+  clone.name = src.name ? baseName(src.name) + ' (copia)' : clone.name;
+  return newId;
+}
+
+// Crea el Clonador en el mismo grupo donde estaba la pieza, con la pieza
+// adentro, y arma las copias.
+function createCloner(srcId, meta) {
+  const src = sceneObjects.get(srcId);
+  const built = buildObject('null', undefined, {});
+  parentNodeOf(src.parentId).add(built.node);
+  built.node.position.copy(src.mesh.position);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  const cloner = {
+    id, kind: 'null', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: src.parentId, sculpted: false, name: null, collapsed: false,
+    clonerSourceId: srcId, clonerChildIds: [], ...meta
+  };
+  sceneObjects.set(id, cloner);
+  reorderEntry(id, srcId, true);
+  reparentEntry(src, id);
+  const p = src.mesh.position;
+  cloner.clonerOriginLocal = { x: p.x, y: p.y, z: p.z };
+  cloner.clonerOriginQuat = src.mesh.quaternion.toArray();
+  updateClonerLive(cloner);
+  selectObject(id);
+  pushHistory();
+}
+
+function numField(id, fallback) {
+  const v = parseFloat(document.getElementById(id).value);
+  return Number.isFinite(v) ? v : fallback; // 0 es un valor valido
+}
+
+if (arrayApplyBtn) {
+  arrayApplyBtn.addEventListener('click', () => {
+    arrayModal.classList.remove('show');
+    const srcId = selectedId != null ? wholeUnits([selectedId])[0] : null;
+    if (srcId == null) return;
+    const mode = arrayMode.value;
+    const meta = { clonerMode: mode, clonerCount: Math.max(1, Math.min(250, parseInt(arrayCount.value) || 3)) };
+    if (mode === 'corners') {
+      const settings = cornerSettings(srcId);
+      if (settings) createCloner(srcId, { ...meta, ...settings });
+      return;
+    }
+
+    if (mode === 'linear') {
+      meta.sepX = numField('arrayOffsetX', 80);
+      meta.sepY = numField('arrayOffsetY', 0);
+      meta.sepZ = numField('arrayOffsetZ', 0);
+      if (!meta.sepX && !meta.sepY && !meta.sepZ) {
+        showToast('Poné una separación en X, Y o Z: con todo en 0 las copias quedan encimadas.', 'error');
+        arrayModal.classList.add('show');
+        return;
+      }
+    } else if (mode === 'circular') {
+      meta.radius = numField('arrayRadius', 120);
+      meta.clonerAxis = document.getElementById('arrayAxis').value;
+      meta.rotCopies = document.getElementById('arrayRotateCopies').checked;
+      const rotAxisEl = document.getElementById('arrayRotAxis');
+      meta.clonerRotAxis = rotAxisEl ? rotAxisEl.value : meta.clonerAxis;
+    } else if (mode === 'grid') {
+      meta.gridX = Math.max(1, Math.round(numField('arrayGridX', 3)));
+      meta.gridY = Math.max(1, Math.round(numField('arrayGridY', 1)));
+      meta.gridZ = Math.max(1, Math.round(numField('arrayGridZ', 3)));
+      meta.gridSepX = numField('arrayGridSepX', 80);
+      meta.gridSepY = numField('arrayGridSepY', 80);
+      meta.gridSepZ = numField('arrayGridSepZ', 80);
+      meta.gridRotDeg = numField('arrayGridRotDeg', 0);
+      meta.gridRotAxis = document.getElementById('arrayGridRotAxis').value;
+      meta.clonerCount = meta.gridX * meta.gridY * meta.gridZ - 1;
+    } else if (mode === 'spline') {
+      const target = sceneObjects.get(parseInt(arraySplineTarget && arraySplineTarget.value, 10));
+      if (!target || !target.splinePoints || target.splinePoints.length < 2) {
+        showToast('Dibujá primero una Curva para clonar sobre ella.', 'error');
+        return;
+      }
+      meta.clonerSplineId = target.id;
+      meta.clonerSplineAlign = arraySplineAlign ? arraySplineAlign.checked : true;
+    } else if (mode === 'object') {
+      const target = sceneObjects.get(parseInt(arrayObjTarget && arrayObjTarget.value, 10));
+      if (!target) {
+        showToast('Elegí otro objeto sólido (ej: Esfera) para clonar encima.', 'error');
+        return;
+      }
+      meta.clonerObjId = target.id;
+      meta.clonerObjDist = arrayObjDist ? arrayObjDist.value : 'vertices';
+      meta.clonerObjAlign = arrayObjAlign ? arrayObjAlign.checked : true;
+      meta.clonerObjOffset = 0;
+    }
+    createCloner(srcId, meta);
+  });
+}
+
+// =====================================================================
+// FEATURE 1: BLOQUEAR / DESBLOQUEAR OBJETO
+// =====================================================================
+const lockToggleBtn = document.getElementById('lockToggleBtn');
+
+function updateLockBtn(id) {
+  if (!lockToggleBtn) return;
+  const entry = id != null ? sceneObjects.get(id) : null;
+  if (!entry) { lockToggleBtn.textContent = '🔓 Libre'; lockToggleBtn.style.color = ''; lockToggleBtn.style.borderColor = ''; return; }
+  lockToggleBtn.textContent  = entry.locked ? '🔒 Bloqueado' : '🔓 Libre';
+  lockToggleBtn.style.color  = entry.locked ? '#f87171' : '';
+  lockToggleBtn.style.borderColor = entry.locked ? '#ef4444' : '';
+}
+
+if (lockToggleBtn) {
+  lockToggleBtn.addEventListener('click', () => { if (selectedId != null) toggleObjectLock(selectedId); });
+}
+
+transform.addEventListener('mouseDown', () => {
+  if (selectedId == null) return;
+  const entry = sceneObjects.get(selectedId);
+  if (entry && entry.locked) { transform.detach(); }
+});
+
+// =====================================================================
+// FEATURE 2: W/H/D BADGE PERMANENTE AL SELECCIONAR
+// =====================================================================
+function updateWHDBadge() {
+  if (selectedId == null || isDraggingHandle) {
+    hideHudBadge('whd');
+    return;
+  }
+  const entry = sceneObjects.get(selectedId);
+  if (!entry || entry.kind === 'null' || !entry.mesh.geometry) {
+    hideHudBadge('whd');
+    return;
+  }
+  entry.mesh.updateMatrixWorld(true);
+  const box = entryWorldBox(entry);
+  const sz  = box.getSize(new THREE.Vector3());
+  const topPos = box.getCenter(new THREE.Vector3());
+  topPos.y = box.max.y + 10;
+  showHudBadge('whd', `\u25a0 ${Math.round(sz.x)} \xd7 ${Math.round(sz.y)} \xd7 ${Math.round(sz.z)} mm`, topPos, 'whd');
+}
+
+// Rectangulo en pantalla que ocupan la figura elegida, su gizmo y sus tiradores.
+function selectionScreenRect(entry) {
+  const pts = [];
+  const box = entryWorldBox(entry);
+  if (box && !box.isEmpty()) {
+    for (let i = 0; i < 8; i++) {
+      pts.push(new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+    }
+  }
+  if (transform.object) {
+    const o = transform.object.getWorldPosition(new THREE.Vector3());
+    const cam = activeCamera;
+    const reach = 0.62 * transform.size / 4 * (cam.isPerspectiveCamera
+      ? o.distanceTo(cam.position) * Math.min(1.9 * Math.tan(Math.PI * cam.fov / 360) / cam.zoom, 7)
+      : (cam.top - cam.bottom) / cam.zoom);
+    ['x', 'y', 'z'].forEach(a => [-1, 1].forEach(d => { const v = o.clone(); v[a] += d * reach; pts.push(v); }));
+  }
+  if (handleGroup.visible) handleMeshes.forEach(m => pts.push(m.position));
+  const r = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+  pts.forEach(v => {
+    const p = project3DToScreen(v);
+    if (!p.visible) return;
+    r.left = Math.min(r.left, p.x); r.right = Math.max(r.right, p.x);
+    r.top = Math.min(r.top, p.y); r.bottom = Math.max(r.bottom, p.y);
+  });
+  return r.left <= r.right ? r : null;
+}
+
+// Los mensajes van AFUERA de la figura: medidas y lo que sube, arriba; lo que
+// baja, abajo; lo lateral, a su lado. Si no entran en la vista, se juntan en
+// la esquina de arriba a la izquierda. Nunca encima del gizmo o un tirador.
+function layoutHudBadges() {
+  const shown = activeHudBadges.filter(b => b.isConnected && b.style.display !== 'none');
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!shown.length || !entry) return;
+  const W = wrap.clientWidth, H = wrap.clientHeight, GAP = 24, ROW = 25, TOP = 58;
+  const byId = (id) => shown.find(b => b.id === 'hud_badge_' + id);
+  const put = (b, x, y) => { b.style.left = `${Math.round(x)}px`; b.style.top = `${Math.round(y)}px`; };
+  const clampX = (b, x) => Math.max(b.offsetWidth / 2 + 6, Math.min(W - b.offsetWidth / 2 - 6, x));
+
+  if (isDraggingHandle) {
+    const handle = handleMeshes.find(m => m.visible);
+    const p = handle ? project3DToScreen(handle.position) : null;
+    ['size', 'rem'].map(byId).filter(Boolean).forEach((b, i) => {
+      if (!p) return;
+      const out = 46 + b.offsetWidth / 2 * Math.abs(dragScreenDir.x);
+      const x = clampX(b, p.x + dragScreenDir.x * out);
+      let y = p.y + dragScreenDir.y * out;
+      // contra el borde de la vista no queda lugar al costado: va arriba o abajo
+      if (Math.abs(x - p.x) < b.offsetWidth / 2 + 30 && Math.abs(Math.max(TOP, Math.min(H - 46, y)) - p.y) < 40) y = p.y > H / 2 ? p.y - 75 : p.y + 50;
+      put(b, x, Math.max(TOP, Math.min(H - 46, y)) + i * ROW);
+    });
+    return;
+  }
+
+  const r = selectionScreenRect(entry);
+  if (!r) return;
+  const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+  const corner = [];
+  const top = ['whd', 'delta', 'dist_top'].map(byId).filter(Boolean);
+  if (r.top - GAP - (top.length - 1) * ROW >= TOP) top.forEach((b, i) => put(b, clampX(b, cx), r.top - GAP - i * ROW));
+  else corner.push(...top);
+  const down = byId('dist');
+  if (down) {
+    if (r.bottom + GAP <= H - 16) put(down, clampX(down, cx), r.bottom + GAP);
+    else corner.push(down);
+  }
+  const side = byId('dist_side');
+  if (side) {
+    const half = side.offsetWidth / 2;
+    const x = side.textContent.startsWith('←') ? r.left - GAP - half : r.right + GAP + half;
+    if (x - half >= 6 && x + half <= W - 6) put(side, x, Math.max(TOP, Math.min(H - 16, cy)));
+    else corner.push(side);
+  }
+  corner.forEach((b, i) => put(b, b.offsetWidth / 2 + 10, TOP + i * ROW));
+}
+
+const _origUpdateHUDPos = updateHUDPositions;
+updateHUDPositions = function() {
+  layoutHandles();
+  _origUpdateHUDPos();
+  updateWHDBadge();
+  layoutHudBadges();
+  updateLockBtn(selectedId);
+};
+
+// =====================================================================
+// FEATURE 3: ALT + DRAG PARA DUPLICAR
+// =====================================================================
+const altDragTooltip = document.getElementById('altDragTooltip');
+let altKeyHeld = false;
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Alt') {
+    altKeyHeld = true;
+    if (selectedId != null && altDragTooltip) altDragTooltip.style.display = 'block';
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.key === 'Alt') {
+    altKeyHeld = false;
+    if (altDragTooltip) altDragTooltip.style.display = 'none';
+  }
+});
+
+// =====================================================================
+// FEATURE 4: LISTA DE PIEZAS
+// =====================================================================
+const partsListModal      = document.getElementById('partsListModal');
+const partsListContent    = document.getElementById('partsListContent');
+const partsListBtn        = document.getElementById('partsListBtn');
+const partsListCopyBtn    = document.getElementById('partsListCopyBtn');
+const partsListCloseBtn   = document.getElementById('partsListCloseBtn');
+const partsUnitBtn        = document.getElementById('partsUnitBtn');
+const partsExportPlanchaBtn = document.getElementById('partsExportPlanchaBtn');
+const planchaPresetSelect = document.getElementById('planchaPresetSelect');
+const planchaLargoInput   = document.getElementById('planchaLargoInput');
+const planchaAnchoInput   = document.getElementById('planchaAnchoInput');
+const planchaKerfInput    = document.getElementById('planchaKerfInput');
+const planchaGrainCheck   = document.getElementById('planchaGrainCheck');
+const planchaGroupByThickCheck = document.getElementById('planchaGroupByThickCheck');
+const planchaEdgeSummary  = document.getElementById('planchaEdgeSummary');
+const planchaCalcBtn      = document.getElementById('planchaCalcBtn');
+const partsPrintBtn       = document.getElementById('partsPrintBtn');
+const planchaResultSummary = document.getElementById('planchaResultSummary');
+const planchaSvgContainer = document.getElementById('planchaSvgContainer');
+const panelEdgeBands = new Map(); // panelKey -> edge band id ('none', '1L', '2L', '1L1A', '2L1A', 'all')
+
+function panelBandKey(p) {
+  return `${p.etiqueta.toLowerCase()}|${Math.round(p.largoMm)}|${Math.round(p.anchoMm)}|${Math.round(p.espesorMm)}`;
+}
+
+function updateEdgeBandSummary(grouped) {
+  if (!planchaEdgeSummary) return;
+  let totalM = 0;
+  grouped.forEach(p => {
+    const mode = panelEdgeBands.get(panelBandKey(p)) || 'none';
+    totalM += computeEdgeBandMeters(p, mode);
+  });
+  if (totalM > 0.001) {
+    const withWaste = totalM * 1.1;
+    planchaEdgeSummary.innerHTML = `Tapacanto total: <strong>${totalM.toFixed(2)} m</strong> <span style="color:#b8b8b8;">(+10% holgura: ${withWaste.toFixed(2)} m)</span>`;
+  } else {
+    planchaEdgeSummary.textContent = '';
+  }
+}
+
+let displayUnit = 'mm';
+let partsUnit = 'cm';
+
+const dimUnitToggleBtn = document.getElementById('dimUnitToggleBtn');
+const dimUnitLabel = document.getElementById('dimUnitLabel');
+
+if (planchaPresetSelect) {
+  SHEET_PRESETS.forEach(s => {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = s.label;
+    planchaPresetSelect.appendChild(opt);
+  });
+  planchaPresetSelect.addEventListener('change', () => {
+    const found = SHEET_PRESETS.find(s => s.id === planchaPresetSelect.value);
+    if (found && found.id !== 'custom') {
+      if (planchaLargoInput) planchaLargoInput.value = found.largo;
+      if (planchaAnchoInput) planchaAnchoInput.value = found.ancho;
+    }
+  });
+}
+
+if (dimUnitToggleBtn) {
+  dimUnitToggleBtn.addEventListener('click', () => {
+    const prevUnit = displayUnit;
+    displayUnit = displayUnit === 'mm' ? 'cm' : 'mm';
+    if (dimUnitLabel) dimUnitLabel.textContent = displayUnit;
+    if (exactUnitLabel) exactUnitLabel.textContent = displayUnit;
+    if (floorUnitLabel) floorUnitLabel.textContent = displayUnit;
+    if (exactStepInput) {
+      const cur = parseFloat(exactStepInput.value);
+      if (Number.isFinite(cur)) {
+        const next = displayUnit === 'cm' ? cur / 10 : cur * 10;
+        exactStepInput.value = String(Math.round(next * 10) / 10);
+      }
+    }
+    dimUnitToggleBtn.textContent = displayUnit === 'mm' ? 'mm → cm' : 'cm → mm';
+    if (prevUnit !== displayUnit) updateTransformInputs();
+  });
+}
+
+// Botones de desplazamiento exacto (X± Y± Z±) y altura exacta desde el suelo
+document.querySelectorAll('.exact-nudge-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || isLocked(entry)) return;
+    const axis = btn.dataset.nudgeAxis;
+    const dir = parseFloat(btn.dataset.nudgeDir) || 1;
+    const rawStep = parseFloat(exactStepInput && exactStepInput.value);
+    if (!Number.isFinite(rawStep) || rawStep <= 0) return;
+    const stepMm = (displayUnit === 'cm' ? rawStep * 10 : rawStep) * dir;
+    dropNested(selectionIds()).map(id => sceneObjects.get(id)).filter(e => !isLocked(e))
+      .forEach(e => { e.mesh.position[axis] += stepMm; });
+    updateTransformInputs();
+    updateHandles(selectedId);
+    refreshSplinePointHandles();
+    refreshDependentCloners(entry.id);
+    pushHistory();
+  });
+});
+
+if (floorGapInput) {
+  const applyFloorHeight = () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || isLocked(entry)) return;
+    const raw = parseFloat(floorGapInput.value);
+    if (!Number.isFinite(raw)) return;
+    const targetMinY = displayUnit === 'cm' ? raw * 10 : raw;
+    const box = entryWorldBox(entry);
+    if (box.isEmpty()) return;
+    moveEntryWorld(entry, 0, targetMinY - box.min.y, 0);
+    updateTransformInputs();
+    updateHandles(selectedId);
+    refreshDependentCloners(entry.id);
+  };
+  floorGapInput.addEventListener('input', applyFloorHeight);
+  floorGapInput.addEventListener('change', () => { applyFloorHeight(); pushHistory(); });
+}
+
+function buildPartsList() {
+  const rows = [];
+  sceneObjects.forEach(entry => {
+    if (!entry.visible || isAncestorHidden(entry) || isBoolOperand(entry)) return;
+    if (entry.kind === 'null' || isLightKind(entry.kind) || entry.kind === 'hair' || entry.kind === 'spline') return;
+    if (!entry.mesh.geometry) return;
+    // Se mide en los ejes de la propia tabla: con la caja del mundo, una
+    // repisa girada salia mas grande de lo que es.
+    entry.mesh.updateWorldMatrix(true, false);
+    if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+    const ws = new THREE.Vector3().setFromMatrixScale(entry.mesh.matrixWorld);
+    const sz = entry.mesh.geometry.boundingBox.getSize(new THREE.Vector3()).multiply(ws);
+    // Una copia se llama como su original, para que salgan juntas en la lista
+    const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
+    const named = (isGenerator(parent) && sceneObjects.get(generatorSourceId(parent))) || (entry.boolOp && boolOperands(entry)[0]) || entry;
+    rows.push({ name: named.name || KIND_LABEL[named.kind] || named.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
+  });
+  return rows;
+}
+
+let selectedPlanchaPanelId = null;
+
+function applyPlanchaHighlight(panelId) {
+  const activeId = panelId != null ? String(panelId) : (selectedPlanchaPanelId != null ? String(selectedPlanchaPanelId) : null);
+  document.querySelectorAll('#partsTable tr.parts-row').forEach(tr => {
+    tr.classList.toggle('active-panel', activeId != null && tr.dataset.panelId === activeId);
+  });
+  document.querySelectorAll('#planchaSvgContainer .plancha-piece').forEach(g => {
+    const match = activeId != null && g.dataset.panelId === activeId;
+    g.classList.toggle('highlighted', match);
+    g.classList.toggle('dimmed', activeId != null && !match);
+  });
+}
+
+function wirePartsTableHighlight() {
+  document.querySelectorAll('#partsTable tr.parts-row').forEach(tr => {
+    const pid = tr.dataset.panelId;
+    tr.addEventListener('mouseenter', () => applyPlanchaHighlight(pid));
+    tr.addEventListener('mouseleave', () => applyPlanchaHighlight(null));
+    tr.addEventListener('click', () => {
+      selectedPlanchaPanelId = (selectedPlanchaPanelId === pid) ? null : pid;
+      applyPlanchaHighlight(null);
+    });
+  });
+}
+
+function wirePlanchaSvgHighlight() {
+  document.querySelectorAll('#planchaSvgContainer .plancha-piece').forEach(g => {
+    const pid = g.dataset.panelId;
+    g.addEventListener('mouseenter', () => applyPlanchaHighlight(pid));
+    g.addEventListener('mouseleave', () => applyPlanchaHighlight(null));
+    g.addEventListener('click', () => {
+      selectedPlanchaPanelId = (selectedPlanchaPanelId === pid) ? null : pid;
+      applyPlanchaHighlight(null);
+    });
+  });
+}
+
+function showPartsList() {
+  if (!partsListModal || !partsListContent) return;
+  const grouped = extractGroupedPanels(buildPartsList());
+  if (!grouped.length) {
+    partsListContent.innerHTML = '<p style="color:#8a929e;font-size:13px;">No hay piezas en la escena.</p>';
+    updateEdgeBandSummary([]);
+  } else {
+    const u = partsUnit;
+    let totalPieces = 0;
+    const edgeOptsHtml = (cur) => EDGE_BAND_OPTIONS.map(o => `<option value="${o.id}"${o.id === cur ? ' selected' : ''}>${o.label}</option>`).join('');
+    let html = `<table id="partsTable"><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>L (${u})</th><th>A (${u})</th><th>Esp.</th><th>Canto</th></tr></thead><tbody>`;
+    grouped.forEach((p, i) => {
+      totalPieces += p.cantidad;
+      const col = getPanelColor(p.id);
+      const bk = panelBandKey(p);
+      const curBand = panelEdgeBands.get(bk) || 'none';
+      html += `<tr class="parts-row" data-panel-id="${p.id}"><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${esc(p.etiqueta)}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${esc(bk)}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
+    });
+    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas. <span style="color:#777;">(Toca una fila o pieza para resaltarla)</span></div>`;
+    partsListContent.innerHTML = html;
+    wirePartsTableHighlight();
+    partsListContent.querySelectorAll('.parts-band-select').forEach(sel => {
+      sel.addEventListener('click', (e) => e.stopPropagation());
+      sel.addEventListener('change', () => {
+        panelEdgeBands.set(sel.dataset.bandKey, sel.value);
+        scheduleAutosave();
+        updateEdgeBandSummary(extractGroupedPanels(buildPartsList()));
+        if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+      });
+    });
+    updateEdgeBandSummary(grouped);
+  }
+  if (partsUnitBtn) partsUnitBtn.textContent = `Unidad: ${partsUnit}`;
+  partsListModal.classList.add('show');
+  applyPlanchaHighlight(null);
+}
+
+function runPlanchaOptimization() {
+  if (!planchaResultSummary || !planchaSvgContainer) return;
+  const grouped = extractGroupedPanels(buildPartsList());
+  if (!grouped.length) {
+    planchaResultSummary.textContent = 'Agrega tablas o figuras a la escena primero.';
+    planchaSvgContainer.innerHTML = '';
+    updateEdgeBandSummary([]);
+    return;
+  }
+  if (!window.CuttingEngine) {
+    planchaResultSummary.textContent = 'Motor EditorPlancha no cargado.';
+    return;
+  }
+  updateEdgeBandSummary(grouped);
+
+  const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
+  const mainSheetDef = {
+    label: preset.label,
+    material: preset.material,
+    largo: parseFloat(planchaLargoInput && planchaLargoInput.value) || 183,
+    ancho: parseFloat(planchaAnchoInput && planchaAnchoInput.value) || 250
+  };
+  const edgeBandsByPanelId = {};
+  grouped.forEach(p => {
+    edgeBandsByPanelId[p.id] = panelEdgeBands.get(panelBandKey(p)) || 'none';
+  });
+  const baseOpts = {
+    kerf: parseFloat(planchaKerfInput && planchaKerfInput.value) || 0,
+    considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked),
+    unit: partsUnit,
+    edgeBandsByPanelId
+  };
+
+  const splitByThick = !(planchaGroupByThickCheck && !planchaGroupByThickCheck.checked);
+  const buckets = [];
+  if (splitByThick) {
+    const map = new Map();
+    grouped.forEach(p => {
+      const t = Math.round(p.espesorMm);
+      if (!map.has(t)) map.set(t, []);
+      map.get(t).push(p);
+    });
+    Array.from(map.keys()).sort((a, b) => b - a).forEach(t => {
+      buckets.push({ title: `Espesor ${t} mm`, sheetDef: getSheetForThickness(t, mainSheetDef), items: map.get(t) });
+    });
+  } else {
+    buckets.push({ title: '', sheetDef: mainSheetDef, items: grouped });
+  }
+
+  let totalSheets = 0;
+  let totalCuts = 0;
+  let totalUsedArea = 0;
+  let totalSheetArea = 0;
+  let totalUnplaced = 0;
+  const blocksHtml = [];
+
+  buckets.forEach(bucket => {
+    const project = buildEditorPlanchaJSON(bucket.items, bucket.sheetDef, baseOpts);
+    // Conserva el ID original del panel para que color, canto y resaltado coincidan 1:1 con la tabla
+    project.panels = bucket.items.map(p => ({ id: p.id, largo: p.largo, ancho: p.ancho, cantidad: p.cantidad, etiqueta: p.etiqueta, material: '', activo: true }));
+    const res = window.CuttingEngine.computeBestLayout(project.panels, project.sheets, project.options);
+
+    totalSheets += res.globalStats.sheetCount;
+    totalCuts += res.globalStats.totalCuts;
+    totalUsedArea += res.globalStats.areaTotalUsed;
+    totalSheetArea += res.globalStats.areaTotalSheets;
+    totalUnplaced += res.unplaced.length;
+
+    const bucketHead = splitByThick
+      ? `<div style="font-size:11px; font-weight:700; color:#8ef0ff; margin:2px 0 4px;">${bucket.title} · ${bucket.sheetDef.largo}×${bucket.sheetDef.ancho} cm (${res.globalStats.sheetCount} plancha${res.globalStats.sheetCount === 1 ? '' : 's'})</div>`
+      : '';
+    res.sheets.forEach((sh, i) => {
+      blocksHtml.push(`
+        <div style="background:#22262d; border:1px solid #353b45; border-radius:6px; padding:6px;">
+          ${i === 0 ? bucketHead : ''}
+          <div style="font-size:11px; color:#b8c0cc; margin-bottom:4px;">Plancha ${i + 1} — ${sh.placements.length} piezas (${Math.round(sh.stats.areaUsedPct * 100)}% aprovechado)</div>
+          ${renderCutSheetSVG(sh, { ...project.options, unit: partsUnit, edgeBandsByPanelId })}
+        </div>
+      `);
+    });
+  });
+
+  const usedPct = totalSheetArea > 0 ? Math.round((totalUsedArea / totalSheetArea) * 1000) / 10 : 0;
+  const wastePct = totalSheetArea > 0 ? Math.round((100 - usedPct) * 10) / 10 : 0;
+  const unplacedTxt = totalUnplaced ? ` · <span style="color:#ff8a80;">${totalUnplaced} sin caber</span>` : '';
+  planchaResultSummary.innerHTML =
+    `Planchas totales: <strong style="color:#8ef0ff;">${totalSheets}</strong> · Uso: <strong>${usedPct}%</strong> · ` +
+    `Desperdicio: <strong>${wastePct}%</strong> · Cortes: <strong>${totalCuts}</strong>${unplacedTxt}`;
+
+  planchaSvgContainer.innerHTML = blocksHtml.join('');
+  wirePlanchaSvgHighlight();
+  applyPlanchaHighlight(null);
+}
+
+if (planchaGroupByThickCheck) {
+  planchaGroupByThickCheck.addEventListener('change', () => {
+    if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+  });
+}
+
+if (partsPrintBtn) {
+  partsPrintBtn.addEventListener('click', () => {
+    const grouped = extractGroupedPanels(buildPartsList());
+    if (!grouped.length) { showToast('No hay piezas para imprimir.', 'info'); return; }
+    if (!document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+    const u = partsUnit;
+    let totalBandM = 0;
+    const rowsHtml = grouped.map((p, i) => {
+      const mode = panelEdgeBands.get(panelBandKey(p)) || 'none';
+      const opt = EDGE_BAND_OPTIONS.find(o => o.id === mode) || EDGE_BAND_OPTIONS[0];
+      totalBandM += computeEdgeBandMeters(p, mode);
+      return `<tr><td>${i+1}</td><td>${esc(p.etiqueta)}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td><td>${opt.label}</td></tr>`;
+    }).join('');
+    const svgsHtml = planchaSvgContainer ? planchaSvgContainer.innerHTML : '';
+    const summaryTxt = planchaResultSummary ? planchaResultSummary.textContent : '';
+    const win = window.open('', '_blank', 'width=960,height=780');
+    if (!win) { showToast('Permite ventanas emergentes para imprimir/PDF.', 'info'); return; }
+    win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Despiece - ${esc(currentProjectName)}</title>
+      <style>
+        body { font-family: Arial, sans-serif; color: #111; margin: 20px; }
+        h1 { font-size: 20px; margin: 0 0 6px; }
+        .sub { font-size: 12px; color: #444; margin-bottom: 14px; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 12px; }
+        th, td { border: 1px solid #bbb; padding: 6px 8px; text-align: left; }
+        th { background: #f0f2f5; }
+        svg { max-width: 100% !important; max-height: none !important; background: #fff !important; margin-bottom: 12px; }
+        @media print { button { display: none; } body { margin: 8mm; } }
+      </style></head><body>
+      <h1>Despiece y Plano de Corte — ${esc(currentProjectName)}</h1>
+      <div class="sub">${summaryTxt}${totalBandM > 0 ? ` · Tapacanto: ${totalBandM.toFixed(2)} m (+10%: ${(totalBandM * 1.1).toFixed(2)} m)` : ''}</div>
+      <table><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Espesor</th><th>Tapacanto</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+      ${svgsHtml}
+      <script>window.onload = () => { setTimeout(() => window.print(), 250); };</script>
+      </body></html>`);
+    win.document.close();
+  });
+}
+
+if (partsUnitBtn) {
+  partsUnitBtn.addEventListener('click', () => {
+    partsUnit = partsUnit === 'cm' ? 'mm' : 'cm';
+    showPartsList();
+    if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
+  });
+}
+if (planchaCalcBtn) planchaCalcBtn.addEventListener('click', runPlanchaOptimization);
+if (partsExportPlanchaBtn) {
+  partsExportPlanchaBtn.addEventListener('click', () => {
+    const grouped = extractGroupedPanels(buildPartsList());
+    if (!grouped.length) { showToast('No hay piezas para exportar.', 'info'); return; }
+    const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
+    const sheetDef = {
+      label: preset.label,
+      material: preset.material,
+      largo: parseFloat(planchaLargoInput && planchaLargoInput.value) || 183,
+      ancho: parseFloat(planchaAnchoInput && planchaAnchoInput.value) || 250
+    };
+    const opts = {
+      kerf: parseFloat(planchaKerfInput && planchaKerfInput.value) || 0,
+      considerarGrano: !!(planchaGrainCheck && planchaGrainCheck.checked)
+    };
+    const json = JSON.stringify(buildEditorPlanchaJSON(grouped, sheetDef, opts), null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `editorplancha-mueble-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`JSON listo para importar en EditorPlancha (${grouped.length} medidas).`, 'success');
+  });
+}
+
+if (partsListBtn)      partsListBtn.addEventListener('click', showPartsList);
+if (partsListCloseBtn) partsListCloseBtn.addEventListener('click', () => partsListModal.classList.remove('show'));
+if (partsListModal)    partsListModal.addEventListener('click', e => { if (e.target === partsListModal) partsListModal.classList.remove('show'); });
+if (partsListCopyBtn) {
+  partsListCopyBtn.addEventListener('click', () => {
+    const grouped = extractGroupedPanels(buildPartsList());
+    const u = partsUnit;
+    const txt = ['#\tPieza\tCant.\tLargo ('+u+')\tAncho ('+u+')\tEsp. (mm)',
+      ...grouped.map((p, i) => `${i+1}\t${p.etiqueta}\t${p.cantidad}\t${fmtDim(p.largoMm, u)}\t${fmtDim(p.anchoMm, u)}\t${Math.round(p.espesorMm)}`)
+    ].join('\n');
+    navigator.clipboard.writeText(txt).then(() => {
+      partsListCopyBtn.textContent = '✅ Copiado';
+      setTimeout(() => { partsListCopyBtn.textContent = '📋 Copiar texto'; }, 2000);
+    });
+  });
+}
+
+// =====================================================================
+// FEATURE 5: EXPORTAR OBJ
+// =====================================================================
+// Nota (sept. 2026): aca vivia una SEGUNDA funcion de exportar a OBJ
+// (exportSceneAsOBJ) enganchada al MISMO boton "exportObjBtn" que ya usa
+// exportToOBJ() (mas arriba en el archivo) -- restos de un refactor viejo
+// que nunca se limpiaron. El boton tenia DOS listeners a la vez: cada click
+// en "Exportar 3D (.OBJ)" descargaba DOS archivos .obj (uno de cada
+// funcion). Se saca esta copia duplicada -- exportToOBJ ya hace lo mismo
+// (y de yapa exporta tambien las coordenadas UV, que esta no traia) y ya
+// quedo arreglada para geometrias SIN indice (Texto 3D, el generador
+// "Extrusion", y ahora tambien una Calcomania extruida) al mismo tiempo
+// que esta duplicada, asi que no se perdia ningun arreglo al sacarla.
+
+
+// --- Gancho temporal de QA (Grupos/Pelo + regresion Escala Progresiva /
+// Efector Aleatorio / Dyntopo, sept. 2026) -- nunca se envia al dispositivo,
+// solo a las copias de prueba en la nube (/home/claude/work3dpro y la copia
+// espejada en /mnt/user-data/uploads/3DPro para los tests que corren en el
+// puerto 8791). Superset acumulado de lo que necesitan todas las baterias
+// de Playwright de esta ronda y las anteriores.
+window.__dbg = {
+  sceneObjects,
+  THREE,
+  get selectedId() { return selectedId; },
+  set selectedId(v) { selectedId = v; },
+  get hairPoints() { return hairPoints; },
+  set hairPoints(v) { hairPoints = v; },
+  setMode,
+  finishHairStroke,
+  addPrimitive,
+  getActiveCloner,
+  updateClonerLive,
+  clonerRandomJitter,
+  pushHistory,
+  removeObject,
+  saveProjectAs,
+  rebuildSceneFrom,
+  loadProjectsMap,
+  loadProjectByName(name) {
+    const map = loadProjectsMap();
+    if (!map[name]) return false;
+    rebuildSceneFrom(map[name].data);
+    return true;
+  },
+  applySculptStroke,
+  subdivideMeshUniform,
+  cloneObjectSymmetry,
+  copySculptIfAny,
+  deepCloneSubtree,
+  DYNTOPO_MAX_TRIS,
+  createGroupFromIds,
+  groupInto,
+  moveEntryTo,
+  isDescendantOf,
+  renderLayerList,
+  exportToFBX,
+  exportSceneToFBXBinary,
+  get multiSelectedIds() { return multiSelectedIds; },
+  sculptRayHit,
+  renderer,
+  perspCam,
+  scene,
+};
+
+initValueSteppers();

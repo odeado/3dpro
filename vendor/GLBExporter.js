@@ -20,6 +20,21 @@ function dataUrlToUint8Array(dataUrl) {
   return out;
 }
 
+// ¿La imagen tiene zonas transparentes? Sin declararlo, los visores pintan
+// lo transparente del PNG como un rectángulo negro.
+function hasAlpha(tex) {
+  const img = tex && tex.image;
+  if (!img || !img.width || !img.height || typeof document === 'undefined') return false;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.width;
+  canvas.height = img.height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let i = 3; i < data.length; i += 4) if (data[i] < 250) return true;
+  return false;
+}
+
 function textureToPngBytes(tex) {
   if (!tex || !tex.image) return null;
   try {
@@ -186,8 +201,11 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     if (mat.side === THREE.DoubleSide) {
       gltfMat.doubleSided = true;
     }
-    if (mat.transparent && opacity < 0.999) {
+    if ((mat.userData && mat.userData.sticker) || (mat.transparent && opacity < 0.999)) {
       gltfMat.alphaMode = 'BLEND';
+    } else if (hasAlpha(mat.map)) {
+      gltfMat.alphaMode = 'MASK';
+      gltfMat.alphaCutoff = 0.5;
     }
 
     const exts = {};

@@ -14,8 +14,12 @@ import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
+import { initValueSteppers } from './vendor/ValueStepper.js';
 import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
+import { syncStickers, stickerGeometry, nearestVertices } from './vendor/Stickers.js';
+import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
+import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import {
   buildFaceGroups,
   extrudeSelectedFaces,
@@ -306,6 +310,8 @@ orbit.target.set(0, 20, 0);
 orbit.enableDamping = true;
 
 const transform = new TransformControls(perspCam, renderer.domElement);
+let stickerMoveId = null; // pieza cuya calcomanía se está moviendo
+const centerLines = createGuideLines(scene); // guías de centro (como InDesign)
 transform.size = 1.3;
 const transformHelper = transform.getHelper ? transform.getHelper() : transform;
 scene.add(transformHelper);
@@ -2646,7 +2652,7 @@ function applyBooleanOp(entryA, entryB, op) {
       primParams: null, corners: null, rig: null, isMirrorOf: null, hairGeometry: serializeGeometry(geo) });
     const euler = new THREE.Euler().setFromQuaternion(quat);
     Object.assign(snap, { rx: euler.x, ry: euler.y, rz: euler.z });
-    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose;
+    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose; delete snap.stickers;
     geo.dispose();
     const bool = buildEntryFromSnapshot(snap);
     node.add(bool.mesh);
@@ -2756,7 +2762,7 @@ function applyLoftFromEntries(splineEntries) {
 function syncTransformGizmo(entry) {
   // En modo Curva, Edicion de caras, Huesos, Esculpir o Pelo el gizmo clasico
   // del objeto entero no debe superponerse con los controles propios del modo.
-  if (entry && !isLocked(entry) &&
+  if (entry && !isLocked(entry) && stickerMoveId !== entry.id &&
       toolMode !== 'sculpt' &&
       toolMode !== 'hair' &&
       toolMode !== 'scale' &&
@@ -2873,6 +2879,7 @@ function selectObject(id) {
       propsWireframe.checked = !!frontMat.wireframe;
       if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
       if (typeof syncMaterialFXUI === 'function') syncMaterialFXUI(entry);
+      syncStickerUI(entry);
     } else {
       if (matSection) matSection.style.display = 'none';
     }
@@ -3070,6 +3077,7 @@ function selectObject(id) {
         if (clonerGridRow) clonerGridRow.style.display = modeNow === 'grid' ? 'flex' : 'none';
         if (clonerSplineRow) clonerSplineRow.style.display = modeNow === 'spline' ? 'flex' : 'none';
         if (clonerObjectRow) clonerObjectRow.style.display = modeNow === 'object' ? 'flex' : 'none';
+        renderCornerClonerRow(clonerEntry);
       }
     }
 
@@ -3881,6 +3889,7 @@ function clearDimensionHUD() {
   activeHudBadges = [];
   hideDashedLine();
   hideSnapGuides();
+  centerLines.clear();
 }
 
 function showHudBadge(id, text, worldPos, type = 'size', isTope = false) {
@@ -4024,7 +4033,7 @@ function updateHandles(id) {
     return;
   }
   // Tiradores SOLO en modo Escalar
-  if (toolMode !== 'scale') {
+  if (toolMode !== 'scale' || stickerMoveId != null) {
     handleGroup.visible = false;
     return;
   }
@@ -4504,6 +4513,7 @@ transform.addEventListener('dragging-changed', (e) => {
     if (snapEnabled && selectedId != null) {
       applyLiveFurnitureSnap(selectedId);
     }
+    if (selectedId != null) applyCenterGuides(selectedId);
     applyMultiDrag();
     multiDrag = null;
     if (selectedId != null) refreshDependentCloners(selectedId);
@@ -4521,6 +4531,7 @@ transform.addEventListener('objectChange', () => {
   if (snapEnabled) {
     applyLiveFurnitureSnap(selectedId);
   }
+  applyCenterGuides(selectedId);
   applyMultiDrag();
   if (entry.kind === 'null') return;
   updateTransformInputs();
@@ -4816,7 +4827,7 @@ function updateClonerLive(clonerEntry) {
     const lc = node.worldToLocal(new THREE.Vector3(cc.x, cc.y, cc.z));
     clonerEntry.clonerOriginLocal = { x: lc.x, y: lc.y, z: lc.z };
   }
-  if (clonerEntry.clonerMode === 'spline' || clonerEntry.clonerMode === 'object') {
+  if (['spline', 'object', 'corners'].includes(clonerEntry.clonerMode)) {
     rebuildClonerCopies(clonerEntry); // siguen a otra figura: se calculan en el mundo
   } else {
     // Fila, circulo y cuadricula se arman en los ejes del propio Clonador:
@@ -4908,7 +4919,19 @@ function rebuildClonerCopies(clonerEntry) {
   const rndScaleAmt = (clonerEntry.randomScale || 0) / 100;
   let rndIdx = 0;
 
-  if (mode === 'linear') {
+  if (mode === 'corners') {
+    for (let i = 0; i < 3; i++) {
+      const newId = cloneEntryAt(src, srcPos);
+      const e = sceneObjects.get(newId);
+      if (!e) continue;
+      e.clonerCloneIndex = i;
+      e.clonerCloneTotal = 3;
+      clonerEntry.mesh.attach(e.mesh);
+      e.parentId = clonerEntry.id;
+      clonerEntry.clonerChildIds.push(newId);
+    }
+    placeCornerCopies(clonerEntry);
+  } else if (mode === 'linear') {
     const ox = clonerEntry.sepX != null ? clonerEntry.sepX : 80;
     const oy = clonerEntry.sepY != null ? clonerEntry.sepY : 0;
     const oz = clonerEntry.sepZ != null ? clonerEntry.sepZ : 0;
@@ -5205,7 +5228,10 @@ function syncClonerChildrenLive(clonerEntry) {
   const curPos = src.mesh.position;
   const curRot = src.mesh.rotation;
 
-  if (!clonerEntry._lastSrcPos) {
+  if (clonerEntry.clonerMode === 'corners') {
+    // Siempre pegadas a las esquinas, aunque la base cambie de tamaño o lugar
+    placeCornerCopies(clonerEntry);
+  } else if (!clonerEntry._lastSrcPos) {
     // Primera vez que vemos este clonador (o recien reconstruido): solo
     // guardamos la base, sin mover nada, para no dar un salto visual.
     clonerEntry._lastSrcPos = curPos.clone();
@@ -5250,6 +5276,7 @@ function syncClonerChildrenLive(clonerEntry) {
     const c = sceneObjects.get(cid);
     if (!c) return;
     c.mesh.scale.copy(src.mesh.scale).multiplyScalar(clonerChildScaleFactor(clonerEntry, c));
+    c.stickers = src.stickers;
     if (!srcMats.length || !c.mesh.material) return;
     const dstMats = Array.isArray(c.mesh.material) ? c.mesh.material : [c.mesh.material];
     for (let i = 0; i < srcMats.length && i < dstMats.length; i++) {
@@ -5275,6 +5302,130 @@ function syncClonerChildrenLive(clonerEntry) {
     }
   });
 }
+
+// ---- Modo "4 esquinas" ----
+function cornerMeshes(srcId) {
+  return getSubtreeIds(srcId).map(id => sceneObjects.get(id))
+    .filter(e => e.mesh.geometry && e.kind !== 'null' && (e.id === srcId || (e.visible && !isBoolOperand(e))))
+    .map(e => e.mesh);
+}
+
+function placeCornerCopies(cloner) {
+  const src = sceneObjects.get(cloner.clonerSourceId);
+  const base = sceneObjects.get(cloner.clonerObjId);
+  if (!src || !base || !base.mesh.geometry || cloner.cornerAxis == null) return;
+  const meshes = cornerMeshes(src.id);
+  if (!meshes.length) return;
+  const copies = (cloner.clonerChildIds || []).map(id => sceneObjects.get(id)?.mesh);
+  layoutCorners(base.mesh, src.mesh, meshes, copies, cloner.cornerAxis, cloner.cornerMargin || 0);
+  const p = src.mesh.position;
+  cloner.clonerOriginLocal = { x: p.x, y: p.y, z: p.z };
+}
+
+// Piezas que pueden ser la base: solidas, visibles y ajenas al Clonador
+function cornerBaseCandidates(srcId) {
+  const own = new Set(getSubtreeIds(srcId));
+  const src = sceneObjects.get(srcId);
+  if (src && src.parentId != null && sceneObjects.get(src.parentId)?.clonerMode != null) {
+    getSubtreeIds(src.parentId).forEach(id => own.add(id));
+  }
+  return Array.from(sceneObjects.values()).filter(e => !own.has(e.id) && e.visible && isSolidBooleanCandidate(e) &&
+    !isBoolOperand(e) && generatorOfCopy(e.id) == null);
+}
+
+// La base que se adivina: la que tiene la pieza encima o mas cerca
+function findCornerBase(srcId) {
+  const src = sceneObjects.get(srcId), meshes = cornerMeshes(srcId);
+  if (!src || !meshes.length) return null;
+  const srcBox = entryWorldBox(src);
+  let best = null;
+  cornerBaseCandidates(srcId).forEach(e => {
+    const fit = measureCorners(e.mesh, meshes);
+    if (!fit.fits) return;
+    const box = entryWorldBox(e);
+    const gap = Math.round(['x', 'y', 'z'].reduce((g, a) => Math.max(g, box.min[a] - srcBox.max[a], srcBox.min[a] - box.max[a]), 0));
+    const score = [fit.inside ? 0 : 1, gap, -fit.area];
+    const diff = best ? score.map((s, i) => s - best.score[i]).find(d => d !== 0) : -1;
+    if (diff < 0) best = { id: e.id, score, ...fit };
+  });
+  return best;
+}
+
+function cornerSettings(srcId) {
+  const base = findCornerBase(srcId);
+  if (!base) {
+    showToast('Para las 4 esquinas hace falta otra pieza más grande que haga de base.', 'error');
+    return null;
+  }
+  return { clonerObjId: base.id, cornerAxis: base.axis, cornerMargin: base.margin, clonerCount: 3, randomPos: 0, randomRot: 0, randomScale: 0 };
+}
+
+function switchToCorners(cloner) {
+  const settings = cornerSettings(cloner.clonerSourceId);
+  if (!settings) return false;
+  Object.assign(cloner, settings, { clonerMode: 'corners' });
+  updateClonerLive(cloner);
+  pushHistory();
+  return true;
+}
+
+// Boton de un toque: crea el Clonador (o cambia el que ya hay) a 4 esquinas
+function applyCornerCloner() {
+  if (selectedId == null) return;
+  const existing = getActiveCloner();
+  if (existing) {
+    if (existing.clonerMode !== 'corners' && !switchToCorners(existing)) return;
+    selectObject(existing.id);
+  } else {
+    const srcId = wholeUnits([selectedId])[0];
+    const settings = srcId != null ? cornerSettings(srcId) : null;
+    if (!settings) return;
+    createCloner(srcId, { clonerMode: 'corners', ...settings });
+  }
+  setPropCategory('modifiers');
+}
+
+function renderCornerClonerRow(cloner) {
+  const on = cloner.clonerMode === 'corners';
+  document.getElementById('clonerCornersRow').style.display = on ? 'flex' : 'none';
+  document.getElementById('clonerCountRow').style.display = on ? 'none' : 'flex';
+  document.getElementById('clonerEffectorBlock').style.display = on ? 'none' : '';
+  if (!on) return;
+  const sel = document.getElementById('clonerCornerBaseSelect');
+  sel.innerHTML = '';
+  cornerBaseCandidates(cloner.clonerSourceId).forEach(cand => {
+    const opt = document.createElement('option');
+    opt.value = String(cand.id);
+    opt.textContent = getOutlinerDisplayName(cand);
+    sel.appendChild(opt);
+  });
+  sel.value = String(cloner.clonerObjId);
+  const unit = displayUnit === 'cm' ? 10 : 1;
+  const input = document.getElementById('clonerCornerMargin');
+  if (document.activeElement !== input) input.value = Math.round((cloner.cornerMargin || 0) / unit * 10) / 10;
+  document.getElementById('clonerCornerUnit').textContent = displayUnit;
+}
+
+document.getElementById('clonerCornerBaseSelect').addEventListener('change', ev => {
+  const cloner = getActiveCloner();
+  const base = cloner && sceneObjects.get(parseInt(ev.target.value, 10));
+  if (!base) return;
+  const fit = measureCorners(base.mesh, cornerMeshes(cloner.clonerSourceId));
+  cloner.clonerObjId = base.id;
+  cloner.cornerAxis = fit.axis;
+  placeCornerCopies(cloner);
+  pushHistory();
+});
+['input', 'change'].forEach(type => document.getElementById('clonerCornerMargin').addEventListener(type, ev => {
+  const cloner = getActiveCloner();
+  const v = parseFloat(ev.target.value);
+  if (!cloner || !Number.isFinite(v)) return;
+  cloner.cornerMargin = Math.max(0, v * (displayUnit === 'cm' ? 10 : 1));
+  placeCornerCopies(cloner);
+  if (type === 'change') pushHistory();
+}));
+document.getElementById('cornerCloneBtn').addEventListener('click', applyCornerCloner);
+document.getElementById('quickCornerCloneBtn').addEventListener('click', applyCornerCloner);
 
 function getActiveCloner() {
   if (selectedId == null) return null;
@@ -5313,7 +5464,13 @@ if (clonerModeSelect) {
   clonerModeSelect.addEventListener('change', () => {
     const cloner = getActiveCloner();
     if (!cloner) return;
+    if (clonerModeSelect.value === 'corners') {
+      if (switchToCorners(cloner)) selectObject(cloner.id);
+      else clonerModeSelect.value = cloner.clonerMode;
+      return;
+    }
     cloner.clonerMode = clonerModeSelect.value;
+    renderCornerClonerRow(cloner);
     const clonerLinearRow = document.getElementById('clonerLinearRow');
     const clonerCircularRow = document.getElementById('clonerCircularRow');
     const clonerGridRow = document.getElementById('clonerGridRow');
@@ -5381,7 +5538,7 @@ if (clonerModeSelect) {
     }
     if (clonerCountVal) clonerCountVal.textContent = cloner.clonerCount != null ? cloner.clonerCount : 3;
     const modeLabel = cloner.clonerMode === 'grid' ? 'Cuadrícula' : cloner.clonerMode === 'circular' ? 'Circular' : cloner.clonerMode === 'spline' ? 'Sobre Curva' : cloner.clonerMode === 'object' ? 'Sobre Objeto' : 'Lineal';
-    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(Lineal|Circular|Cuadrícula|Sobre Curva|Sobre Objeto)/, `🔁 ${modeLabel}`);
+    if (cloner.name) cloner.name = cloner.name.replace(/^🔁\s*(4 esquinas|Lineal|Circular|Cuadrícula|Sobre Curva|Sobre Objeto)/, `🔁 ${modeLabel}`);
     updateClonerLive(cloner);
     renderLayerList();
     pushHistory();
@@ -6918,6 +7075,7 @@ function snapshotEntry(e) {
       texBump: e.texBump != null ? e.texBump : null,
       textureDataUrl: e.textureDataUrl || null,
       textureAspect: e.textureAspect || null,
+      stickers: e.stickers && e.stickers.length ? e.stickers.map(k => ({ ...k })) : null,
       decalExtrusion: e.decalExtrusion || null,
       decalSideColor: e.decalSideColor != null ? e.decalSideColor : null,
       clonerMode: e.clonerMode || null,
@@ -6962,6 +7120,8 @@ function snapshotEntry(e) {
       clonerSplineId: e.clonerSplineId != null ? e.clonerSplineId : null,
       clonerSplineAlign: e.clonerSplineAlign !== false,
       clonerObjId: e.clonerObjId != null ? e.clonerObjId : null,
+      cornerAxis: e.cornerAxis != null ? e.cornerAxis : null,
+      cornerMargin: e.cornerMargin != null ? e.cornerMargin : null,
       clonerObjDist: e.clonerObjDist || 'vertices',
       clonerObjAlign: e.clonerObjAlign !== false,
       clonerObjOffset: e.clonerObjOffset != null ? e.clonerObjOffset : 0,
@@ -7126,6 +7286,7 @@ function buildEntryFromSnapshot(s) {
     texTiles: s.texTiles != null ? s.texTiles : 2,
     texBump: s.texBump != null ? s.texBump : 0.35,
     textureAspect: s.textureAspect || null,
+    stickers: s.stickers ? s.stickers.map(k => ({ ...k })) : null,
     decalExtrusion: s.decalExtrusion || null,
     rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
@@ -7159,6 +7320,8 @@ function buildEntryFromSnapshot(s) {
     clonerSplineId: s.clonerSplineId != null ? s.clonerSplineId : null,
     clonerSplineAlign: s.clonerSplineAlign !== false,
     clonerObjId: s.clonerObjId != null ? s.clonerObjId : null,
+    cornerAxis: s.cornerAxis != null ? s.cornerAxis : null,
+    cornerMargin: s.cornerMargin != null ? s.cornerMargin : null,
     clonerObjDist: s.clonerObjDist || 'vertices',
     clonerObjAlign: s.clonerObjAlign !== false,
     clonerObjOffset: s.clonerObjOffset != null ? s.clonerObjOffset : 0,
@@ -7917,10 +8080,11 @@ if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`) {
   stopRigPlay();
   rigExportCache.clear();
-  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...objects].filter(([, e]) => !isBoolOperand(e))), {
-    getLabel: (e) => getOutlinerDisplayName(e),
+  const shown = [...objects].filter(([, e]) => !isBoolOperand(e));
+  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown)]), {
+    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : getOutlinerDisplayName(e),
     isLightKind,
-    getSkin: rigSkinForExport
+    getSkin: stickerSkinForExport
   });
   if (!exportedCount) {
     showToast('No hay objetos visibles para exportar a GLB.', 'info');
@@ -9520,7 +9684,9 @@ function tickShapes() {
   const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
   show(cornerRow, active, 'flex');
   cornerDots.classList.toggle('on', active);
-  show(shapeRow, round || spline || extruded, 'flex');
+  const corner4 = !active && objectMode && !!e && sceneObjects.size > 1 && (e.clonerMode != null ? e.clonerMode !== 'corners' : isSolidBooleanCandidate(e));
+  show(shapeRow, round || spline || extruded || corner4, 'flex');
+  show(document.getElementById('quickCornerCloneBtn'), corner4, 'flex');
   show(cornerStartBtn, round, 'flex');
   show(quickExtrudeBtn, spline, 'flex');
   show(quickDepthLabel, extruded, 'flex');
@@ -9554,6 +9720,17 @@ document.getElementById('splineExtrudeBtn').addEventListener('click', () => {
   const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
   if (!entry || entry.kind !== 'spline') { showToast('Primero dibujá una curva o elegí una.', 'info'); return; }
   extrudeSelectedSpline();
+});
+// Vista en vivo al arrastrar o usar las flechitas (el 'change' final guarda)
+quickDepthInput.addEventListener('scrub', () => {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const mm = parseFloat(quickDepthInput.value) * (displayUnit === 'cm' ? 10 : 1);
+  if (!entry || entry.kind !== 'extrude' || !(mm > 0)) return;
+  applyExtrude(entry, mm);
+  refreshDependentCloners(entry.id);
+});
+cornerRadiusNum.addEventListener('scrub', () => {
+  setCornerRadius(parseFloat(cornerRadiusNum.value) * (displayUnit === 'cm' ? 10 : 1));
 });
 quickDepthInput.addEventListener('change', () => {
   const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
@@ -12329,6 +12506,366 @@ function syncMirrorTransform(entry) {
   );
 }
 
+// ===================== Guías de centro (estilo InDesign) =====================
+let guidesOn = localStorage.getItem('editor3d.centerGuides') !== 'off';
+const guidesToggleBtn = document.getElementById('guidesToggleBtn');
+function showGuidesState() {
+  guidesToggleBtn.querySelector('span').textContent = guidesOn ? 'Centros: ON' : 'Centros: OFF';
+  guidesToggleBtn.classList.toggle('active-cyan', guidesOn);
+}
+guidesToggleBtn.addEventListener('click', () => {
+  guidesOn = !guidesOn;
+  localStorage.setItem('editor3d.centerGuides', guidesOn ? 'on' : 'off');
+  centerLines.clear();
+  showGuidesState();
+});
+showGuidesState();
+
+// Cuántos mm mide un píxel a la altura de "point".
+function mmPerPixelAt(point) {
+  const h = (fourViewMode ? quadrantRectDOM(activeQuadrant).height : wrap.clientHeight) || 1;
+  const cam = activeCamera;
+  return cam.isPerspectiveCamera
+    ? 2 * cam.position.distanceTo(point) * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom * h)
+    : (cam.top - cam.bottom) / (cam.zoom * h);
+}
+
+function applyCenterGuides(id) {
+  const entry = sceneObjects.get(id);
+  centerLines.clear();
+  if (!guidesOn || !entry || snapPaused || toolMode !== 'translate' || isLightKind(entry.kind)) return;
+  const boxA = entryWorldBox(entry);
+  if (boxA.isEmpty()) return;
+  const others = [];
+  sceneObjects.forEach((other, otherId) => {
+    if (otherId === id || other.kind === 'null' || other.kind === 'spline' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return;
+    if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId) || isOwnCopy(otherId, id) || isBoolOperand(other)) return;
+    other.mesh.updateMatrixWorld(true);
+    others.push(entryWorldBox(other));
+  });
+  const free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+  const px = mmPerPixelAt(boxA.getCenter(new THREE.Vector3()));
+  const found = findCenters(boxA, others, free, (COARSE_POINTER ? 14 : 9) * px);
+  const move = new THREE.Vector3();
+  Object.keys(found).forEach(a => { move[a] = -found[a].diff; });
+  moveEntryWorld(entry, move.x, move.y, move.z);
+  drawCenters(centerLines, boxA.translate(move), found, px, activeCamera.position);
+}
+
+// ===================== Calcomanías sobre el color =====================
+const stickerInput = document.getElementById('stickerInput');
+const stickerBlock = document.getElementById('stickerBlock');
+const stickerEdit = document.getElementById('stickerEdit');
+const stickerList = document.getElementById('stickerList');
+const stickerSize = document.getElementById('stickerSize');
+const stickerRot = document.getElementById('stickerRot');
+const stickerMoveBtn = document.getElementById('stickerMoveBtn');
+const stickerDelBtn = document.getElementById('stickerDelBtn');
+const stickerRow = document.getElementById('stickerRow');
+let stickerActive = null; // id de la calcomanía que editan los controles
+let stickerDrag = null;
+const stickerLoading = new Set();
+
+const takesStickers = (e) => !!(e && e.mesh.isMesh && e.mesh.material && e.mesh.geometry && e.mesh.geometry.attributes.position &&
+  e.kind !== 'null' && e.kind !== 'spline' && e.kind !== 'decal' && !isLightKind(e.kind));
+
+function stickerTexture(src) {
+  if (textureImageCache[src]) return textureImageCache[src];
+  if (!stickerLoading.has(src)) {
+    stickerLoading.add(src);
+    loadTextureFromDataUrl(src).catch(err => console.error('No se pudo cargar la calcomanía:', err));
+  }
+  return null;
+}
+
+// Escala acumulada de la pieza y sus grupos (sin mezclar los giros).
+function stickerScale(mesh) {
+  const s = mesh.scale.clone();
+  for (let p = mesh.parent; p && p !== scene; p = p.parent) s.multiply(p.scale);
+  return s;
+}
+
+function updateStickers() {
+  if (stickerMoveId != null) {
+    const e = sceneObjects.get(stickerMoveId);
+    if (selectedId !== stickerMoveId || !e || !e.stickers || !e.stickers.length || !['translate', 'rotate', 'scale'].includes(toolMode)) stopStickerMove();
+  }
+  sceneObjects.forEach(entry => {
+    if (!entry.mesh.isMesh || (!entry.stickers && !entry.mesh.userData.stickerState)) return;
+    syncStickers(entry.mesh, entry.stickers, {
+      scale: stickerScale(entry.mesh),
+      getTexture: stickerTexture,
+      opacity: xrayOf(entry),
+      restPosition: entry._rig ? entry._rig.rest.position : null
+    });
+  });
+}
+
+function activeSticker(entry) {
+  const list = (entry && entry.stickers) || [];
+  return list.find(k => k.id === stickerActive) || list[list.length - 1] || null;
+}
+
+// Las listas se comparten con las copias de Clonador/Simetría: se reemplazan, no se tocan.
+function changeSticker(entry, changes) {
+  const cur = activeSticker(entry);
+  if (cur) entry.stickers = entry.stickers.map(k => (k === cur ? { ...k, ...changes } : k));
+}
+
+function syncStickerUI(entry) {
+  stickerBlock.style.display = takesStickers(entry) ? 'flex' : 'none';
+  const cur = activeSticker(entry);
+  stickerEdit.style.display = cur ? 'flex' : 'none';
+  stickerList.textContent = '';
+  if (!cur) return;
+  stickerActive = cur.id;
+  if (entry.stickers.length > 1) entry.stickers.forEach(k => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.style.cssText = `width:40px;height:40px;padding:2px;border-radius:4px;cursor:pointer;background:#555;border:2px solid ${k === cur ? '#c79bff' : '#333'};`;
+    const img = document.createElement('img');
+    img.src = k.src;
+    img.alt = 'Calcomanía';
+    img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
+    b.appendChild(img);
+    b.addEventListener('click', () => { stickerActive = k.id; syncStickerUI(entry); });
+    stickerList.appendChild(b);
+  });
+  const cm = typeof displayUnit !== 'undefined' && displayUnit === 'cm';
+  document.getElementById('stickerUnit').textContent = cm ? 'cm' : 'mm';
+  if (document.activeElement !== stickerSize) stickerSize.value = +(cm ? cur.size / 10 : cur.size).toFixed(1);
+  stickerRot.value = cur.rot;
+  stickerMoveBtn.textContent = stickerMoveId === entry.id ? '✓ Listo' : '✥ Mover calcomanía';
+}
+
+function startStickerMove(entry) {
+  if (isLocked(entry)) return;
+  if (!['translate', 'rotate', 'scale'].includes(toolMode)) setMode('translate');
+  stickerMoveId = entry.id;
+  transform.detach();
+  updateHandles(entry.id);
+  stickerRow.style.display = '';
+  document.getElementById('defaultToolOptions').style.display = 'none';
+  syncStickerUI(entry);
+}
+
+function stopStickerMove() {
+  if (stickerMoveId == null) return;
+  stickerMoveId = null;
+  stickerDrag = null;
+  orbit.enabled = true;
+  centerLines.clear();
+  stickerRow.style.display = 'none';
+  document.getElementById('defaultToolOptions').style.display = '';
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (entry) {
+    syncTransformGizmo(entry);
+    updateHandles(entry.id);
+    syncStickerUI(entry);
+  }
+}
+
+function stickerHit(entry, clientX, clientY) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  entry.mesh.updateWorldMatrix(true, false);
+  const hit = raycaster.intersectObject(entry.mesh, false)[0];
+  return hit ? { hit, cam } : null;
+}
+
+// Punto, normal y "arriba" de la calcomanía donde se tocó. Cerca del centro
+// de la cara se pega ahí y muestra las guías.
+function stickerSpot(entry, { hit, cam }, previous) {
+  const mesh = entry.mesh;
+  const p = mesh.worldToLocal(hit.point.clone());
+  const n = hit.face.normal.clone().normalize();
+  centerLines.clear();
+  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+  const box = mesh.geometry.boundingBox, center = box.getCenter(new THREE.Vector3());
+  const axes = ['x', 'y', 'z'];
+  const k = axes.reduce((a, b) => (Math.abs(n[b]) > Math.abs(n[a]) ? b : a));
+  const px = mmPerPixelAt(hit.point), scale = stickerScale(mesh);
+  const snapped = p.clone(), on = [];
+  axes.filter(a => a !== k).forEach(a => {
+    if (guidesOn && Math.abs(p[a] - center[a]) * Math.abs(scale[a]) < 9 * px) { snapped[a] = center[a]; on.push(a); }
+  });
+  if (on.length) {
+    // Solo si ese punto sigue estando sobre la pieza.
+    const out = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)).normalize();
+    const at = mesh.localToWorld(snapped.clone());
+    raycaster.set(at.clone().addScaledVector(out, 5), out.clone().negate());
+    const again = raycaster.intersectObject(mesh, false)[0];
+    if (again && Math.abs(again.distance - 5) < 1) {
+      p.copy(snapped);
+      on.forEach(a => {
+        const t = axes.find(o => o !== k && o !== a);
+        const from = p.clone(), to = p.clone();
+        from[t] = box.min[t];
+        to[t] = box.max[t];
+        centerLines.line(mesh.localToWorld(from).addScaledVector(out, 0.5), mesh.localToWorld(to).addScaledVector(out, 0.5), px);
+      });
+    }
+  }
+  let u;
+  if (previous && previous.n && n.dot(new THREE.Vector3().fromArray(previous.n)) > 0.95) {
+    u = previous.u;
+  } else {
+    // Derecha como la pieza; en la tapa de arriba o abajo, como se la mira.
+    const up = new THREE.Vector3(0, 1, 0);
+    const out = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)).normalize();
+    if (Math.abs(out.y) > 0.9) {
+      up.applyQuaternion(cam.quaternion).setY(0);
+      if (Math.abs(up.x) > Math.abs(up.z)) up.set(Math.sign(up.x), 0, 0); else up.set(0, 0, Math.sign(up.z) || -1);
+    }
+    u = up.applyMatrix3(new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld).invert()).normalize().toArray();
+  }
+  return { p: p.toArray(), n: n.toArray(), u };
+}
+
+stickerInput.addEventListener('change', async () => {
+  const file = stickerInput.files && stickerInput.files[0];
+  stickerInput.value = '';
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!file || !takesStickers(entry)) return;
+  let loaded;
+  try {
+    loaded = await loadTextureFromFile(file);
+  } catch (err) {
+    console.error('No se pudo cargar la calcomanía:', err);
+    showToast('No se pudo cargar esa imagen. ¿Es un PNG válido?', 'error');
+    return;
+  }
+  // Primero va a la cara que se está mirando, al centro.
+  entry.mesh.updateWorldMatrix(true, false);
+  if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+  const box = entry.mesh.geometry.boundingBox;
+  const target = entry.mesh.localToWorld(box.getCenter(new THREE.Vector3()));
+  const s = target.clone().project(activeCamera);
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : renderer.domElement.getBoundingClientRect();
+  const found = stickerHit(entry, rect.left + (s.x + 1) / 2 * rect.width, rect.top + (1 - s.y) / 2 * rect.height);
+  let spot;
+  if (found) {
+    // Centrada en la cara aunque la cámara la mire de costado.
+    const n = found.hit.face.normal, k = ['x', 'y', 'z'].reduce((a, b) => (Math.abs(n[b]) > Math.abs(n[a]) ? b : a));
+    const mid = box.getCenter(new THREE.Vector3());
+    mid[k] = entry.mesh.worldToLocal(found.hit.point.clone())[k];
+    const out = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(entry.mesh.matrixWorld)).normalize();
+    raycaster.set(entry.mesh.localToWorld(mid).addScaledVector(out, 5), out.clone().negate());
+    const centred = raycaster.intersectObject(entry.mesh, false)[0];
+    spot = stickerSpot(entry, { hit: centred && Math.abs(centred.distance - 5) < 1 ? centred : found.hit, cam: found.cam });
+    centerLines.clear();
+  } else {
+    spot = { p: [(box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z], n: [0, 0, 1], u: [0, 1, 0] };
+  }
+  // Tamaño inicial: algo más de la mitad de la cara.
+  const scale = stickerScale(entry.mesh), size = box.getSize(new THREE.Vector3());
+  const face = ['x', 'y', 'z']
+    .filter((a, i) => i !== spot.n.map(Math.abs).indexOf(Math.max(...spot.n.map(Math.abs))))
+    .map(a => size[a] * Math.abs(scale[a]));
+  const aspect = loaded.width / loaded.height;
+  const width = Math.max(1, Math.round(Math.min(face[0], face[1]) * 0.6 * Math.min(1, aspect)));
+  const sticker = { id: Date.now(), src: loaded.dataUrl, aspect, size: width, rot: 0, ...spot };
+  entry.stickers = [...(entry.stickers || []), sticker];
+  stickerActive = sticker.id;
+  startStickerMove(entry);
+  pushHistory();
+});
+
+function selectedStickerEntry() {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  return entry && entry.stickers && entry.stickers.length ? entry : null;
+}
+stickerSize.addEventListener('input', () => {
+  const entry = selectedStickerEntry(), v = parseFloat(stickerSize.value);
+  if (!entry || !(v > 0)) return;
+  changeSticker(entry, { size: typeof displayUnit !== 'undefined' && displayUnit === 'cm' ? v * 10 : v });
+});
+stickerRot.addEventListener('input', () => {
+  const entry = selectedStickerEntry();
+  if (entry) changeSticker(entry, { rot: parseFloat(stickerRot.value) || 0 });
+});
+[stickerSize, stickerRot].forEach(inp => inp.addEventListener('change', () => pushHistory()));
+stickerMoveBtn.addEventListener('click', () => {
+  const entry = selectedStickerEntry();
+  if (!entry) return;
+  if (stickerMoveId === entry.id) stopStickerMove(); else startStickerMove(entry);
+});
+document.getElementById('stickerDoneBtn').addEventListener('click', stopStickerMove);
+stickerDelBtn.addEventListener('click', () => {
+  const entry = selectedStickerEntry();
+  if (!entry) return;
+  const cur = activeSticker(entry);
+  entry.stickers = entry.stickers.filter(k => k !== cur);
+  if (!entry.stickers.length) stopStickerMove();
+  syncStickerUI(entry);
+  pushHistory();
+});
+
+// Arrastrar sobre la pieza mueve la calcomanía; fuera de ella, la vista gira como siempre.
+wrap.addEventListener('pointerdown', (e) => {
+  if (stickerMoveId == null || e.target !== renderer.domElement || e.button !== 0 || !e.isPrimary) return;
+  const entry = sceneObjects.get(stickerMoveId);
+  const found = entry && stickerHit(entry, e.clientX, e.clientY);
+  if (!found) return;
+  e.stopPropagation();
+  orbit.enabled = false;
+  stickerDrag = { pointer: e.pointerId };
+  changeSticker(entry, stickerSpot(entry, found, activeSticker(entry)));
+}, { capture: true });
+window.addEventListener('pointermove', (e) => {
+  if (!stickerDrag || e.pointerId !== stickerDrag.pointer) return;
+  const entry = sceneObjects.get(stickerMoveId);
+  const found = entry && stickerHit(entry, e.clientX, e.clientY);
+  if (found) changeSticker(entry, stickerSpot(entry, found, activeSticker(entry)));
+});
+['pointerup', 'pointercancel'].forEach(type => window.addEventListener(type, (e) => {
+  if (!stickerDrag || e.pointerId !== stickerDrag.pointer) return;
+  stickerDrag = null;
+  orbit.enabled = true;
+  centerLines.clear();
+  pushHistory();
+}));
+
+// Para "Para el video" y Exportar GLB: cada calcomanía sale como una malla más.
+function stickerExportEntries(objects) {
+  updateStickers();
+  const out = [];
+  objects.forEach(([id, host]) => {
+    const state = host.mesh.userData.stickerState;
+    if (!host.visible || !state) return;
+    state.meshes.forEach((mesh, i) => {
+      if (mesh.material.map) out.push([`${id}-s${i}`, { id: `${id}-s${i}`, kind: 'sticker', visible: true, mesh, host }]);
+    });
+  });
+  return out;
+}
+
+const stickerSkinCache = new Map();
+function stickerSkinForExport(entry) {
+  if (entry.kind !== 'sticker') return rigSkinForExport(entry);
+  const skin = rigSkinForExport(entry.host);
+  if (!skin) return null;
+  if (!stickerSkinCache.has(entry.mesh)) {
+    // Sobre el cuerpo en reposo, con los mismos huesos que la piel de abajo.
+    const host = skin.geometry;
+    const base = new THREE.BufferGeometry();
+    base.setAttribute('position', host.attributes.position);
+    if (host.attributes.normal) base.setAttribute('normal', host.attributes.normal);
+    base.setIndex(entry.host.mesh.geometry.index);
+    const geometry = stickerGeometry(base, stickerScale(entry.host.mesh), entry.mesh.userData.sticker) || entry.mesh.geometry;
+    const near = nearestVertices(geometry, host.attributes.position.array);
+    const index = new Uint16Array(near.length * 4), weight = new Float32Array(near.length * 4);
+    near.forEach((v, i) => {
+      for (let j = 0; j < 4; j++) { index[i * 4 + j] = skin.index[v * 4 + j]; weight[i * 4 + j] = skin.weight[v * 4 + j]; }
+    });
+    stickerSkinCache.set(entry.mesh, { geometry, index, weight });
+  }
+  return { ...stickerSkinCache.get(entry.mesh), rig: skin.rig, matrix: skin.matrix };
+}
+
 function animate() {
   requestAnimationFrame(animate);
   orbit.update();
@@ -12360,6 +12897,7 @@ function animate() {
     const srcEntry = sceneObjects.get(entry.isMirrorOf);
     if (!srcEntry) return;
     syncMirrorTransform(entry);
+    entry.stickers = srcEntry.stickers;
     if (srcEntry.mesh.material && entry.mesh.material) {
       // Una Calcomania extruida tiene DOS materiales (frente y lados, ver
       // applyDecalExtrusion) -- se emparejan por indice para que cada uno
@@ -12405,6 +12943,7 @@ function animate() {
 
   updateBooleans(false);
   updateBooleanView();
+  updateStickers();
   applyXray();
   if (fourViewMode) {
     renderFourView();
@@ -12458,6 +12997,7 @@ if (arrayMode) {
     arrayLinearOpts.style.display   = arrayMode.value === 'linear'   ? 'flex' : 'none';
     arrayCircularOpts.style.display = arrayMode.value === 'circular' ? 'flex' : 'none';
     arrayGridOpts.style.display     = arrayMode.value === 'grid'     ? 'flex' : 'none';
+    document.getElementById('arrayCountField').style.display = arrayMode.value === 'corners' ? 'none' : '';
     if (arraySplineOpts) arraySplineOpts.style.display = arrayMode.value === 'spline' ? 'flex' : 'none';
     if (arrayObjectOpts) arrayObjectOpts.style.display = arrayMode.value === 'object' ? 'flex' : 'none';
     if (arrayCount) {
@@ -12578,6 +13118,11 @@ if (arrayApplyBtn) {
     if (srcId == null) return;
     const mode = arrayMode.value;
     const meta = { clonerMode: mode, clonerCount: Math.max(1, Math.min(250, parseInt(arrayCount.value) || 3)) };
+    if (mode === 'corners') {
+      const settings = cornerSettings(srcId);
+      if (settings) createCloner(srcId, { ...meta, ...settings });
+      return;
+    }
 
     if (mode === 'linear') {
       meta.sepX = numField('arrayOffsetX', 80);
@@ -13252,3 +13797,5 @@ window.__dbg = {
   perspCam,
   scene,
 };
+
+initValueSteppers();

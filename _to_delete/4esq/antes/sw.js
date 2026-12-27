@@ -1,0 +1,58 @@
+// Service worker: red primero con revalidación para HTML/JS (evita que quede
+// mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
+// y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
+const CACHE_NAME = 'editor3d-v81';
+const ASSETS = [
+  './', './index.html', './main.js', './main.js?v=71',
+  './vendor/three.module.js', './vendor/three.core.js',
+  './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js',
+  './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/EditMode.js', './vendor/RigMode.js',
+  './vendor/cutting.js', './vendor/RoundedBoard.js', './vendor/ValueStepper.js', './vendor/FurnitureCutList.js',
+  './vendor/Stickers.js', './vendor/SmartGuides.js', './vendor/three-addons/geometries/DecalGeometry.js',
+  './vendor/three-addons/OrbitControls.js', './vendor/three-addons/TransformControls.js',
+  './vendor/three-addons/loaders/FontLoader.js', './vendor/three-addons/loaders/HDRLoader.js',
+  './vendor/three-addons/geometries/TextGeometry.js',
+  './vendor/fonts/helvetiker_regular.typeface.json', './vendor/fonts/helvetiker_bold.typeface.json',
+  './vendor/fonts/optimer_regular.typeface.json', './vendor/fonts/gentilis_regular.typeface.json',
+  './vendor/fonts/droid_sans_regular.typeface.json',
+  './manifest.json',
+  './icons/icon-32.png', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'
+];
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)));
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k))))
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.origin !== self.location.origin) return;
+
+  const isCodeOrHtml =
+    e.request.mode === 'navigate' ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('/');
+
+  const fetchOpts = isCodeOrHtml ? { cache: 'no-cache' } : {};
+
+  e.respondWith(
+    fetch(e.request, fetchOpts)
+      .then(res => {
+        if (res && res.ok && res.status === 200) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(cache => cache.put(e.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(e.request, { ignoreSearch: false }).then(m => m || caches.match(e.request, { ignoreSearch: true })))
+  );
+});
