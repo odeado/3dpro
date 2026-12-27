@@ -46,6 +46,7 @@ import {
   getPanelColor,
   extractGroupedPanels,
   buildEditorPlanchaJSON,
+  panelSkipReason,
   renderCutSheetSVG
 } from './vendor/FurnitureCutList.js';
 
@@ -7772,7 +7773,7 @@ function saveProjectsMap(map) {
 
 function saveProjectAs(name) {
   const map = loadProjectsMap();
-  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) };
+  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) };
   return saveProjectsMap(map);
 }
 
@@ -7784,9 +7785,11 @@ let openedProjectName = null;
 // Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
 // historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
 // diseño anterior, que no tiene nada que ver con este.
-function loadProjectData(name, data, edgeBands) {
+function loadProjectData(name, data, edgeBands, planchaPicks) {
   rebuildSceneFrom(data);
   setCurrentProjectName(name);
+  panelPicks.clear();
+  if (Array.isArray(planchaPicks)) planchaPicks.forEach(([k, v]) => panelPicks.set(k, v));
   panelEdgeBands.clear();
   if (Array.isArray(edgeBands)) edgeBands.forEach(([k, v]) => panelEdgeBands.set(k, v));
   history = [snapshotScene()];
@@ -7820,7 +7823,7 @@ function writeAutosave() {
   autosaveTimer = null;
   const data = history[historyIndex];
   if (!data || !data.length) return; // no pisar lo ultimo con una escena vacia
-  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands) };
+  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) };
   autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
 }
 
@@ -7851,7 +7854,7 @@ function offerAutosaveRecovery() {
     bar.classList.add('show');
     document.getElementById('recoverYesBtn').onclick = () => {
       if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
-      loadProjectData(rec.name, rec.data, rec.edgeBands);
+      loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks);
       openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
       scheduleAutosave();
       bar.classList.remove('show');
@@ -7882,7 +7885,7 @@ function renderProjectListModal() {
     openRowBtn.textContent = '📂';
     openRowBtn.title = 'Abrir';
     openRowBtn.addEventListener('click', () => {
-      loadProjectData(name, map[name].data, map[name].edgeBands);
+      loadProjectData(name, map[name].data, map[name].edgeBands, map[name].planchaPicks);
       openedProjectName = name;
       clearAutosave();
       openModal.classList.remove('show');
@@ -8109,7 +8112,7 @@ exportJsonBtn.addEventListener('click', () => {
   if (raw == null) return;
   const clean = setCurrentProjectName(raw);
   const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
-  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands) }, null, 2);
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -8134,7 +8137,7 @@ importJsonInput.addEventListener('change', (e) => {
       const data = parsed.data || parsed;
       if (Array.isArray(data)) {
         const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
-        loadProjectData(baseName, data, parsed.edgeBands);
+        loadProjectData(baseName, data, parsed.edgeBands, parsed.planchaPicks);
         openedProjectName = null;
         showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
       } else {
@@ -13345,9 +13348,24 @@ const partsPrintBtn       = document.getElementById('partsPrintBtn');
 const planchaResultSummary = document.getElementById('planchaResultSummary');
 const planchaSvgContainer = document.getElementById('planchaSvgContainer');
 const panelEdgeBands = new Map(); // panelKey -> edge band id ('none', '1L', '2L', '1L1A', '2L1A', 'all')
+const panelPicks = new Map(); // panelKey -> true/false: lo que el usuario marco a mano para las planchas
 
 function panelBandKey(p) {
   return `${p.etiqueta.toLowerCase()}|${Math.round(p.largoMm)}|${Math.round(p.anchoMm)}|${Math.round(p.espesorMm)}`;
+}
+
+function panelPickKey(p) {
+  return panelBandKey(p) + (p.glass ? '|vidrio' : '');
+}
+
+function panelInPlancha(p) {
+  const pick = panelPicks.get(panelPickKey(p));
+  return pick === undefined ? !panelSkipReason(p) : pick;
+}
+
+/** Solo las filas marcadas: son las que se cortan de las planchas. */
+function planchaPanels() {
+  return extractGroupedPanels(buildPartsList()).filter(panelInPlancha);
 }
 
 function updateEdgeBandSummary(grouped) {
@@ -13461,12 +13479,13 @@ function buildPartsList() {
     // Una copia se llama como su original, para que salgan juntas en la lista
     const parent = entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
     const named = (isGenerator(parent) && sceneObjects.get(generatorSourceId(parent))) || (entry.boolOp && boolOperands(entry)[0]) || entry;
-    rows.push({ name: named.name || KIND_LABEL[named.kind] || named.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10 });
+    rows.push({ name: named.name || KIND_LABEL[named.kind] || named.kind, w: Math.round(sz.x * 10) / 10, h: Math.round(sz.y * 10) / 10, d: Math.round(sz.z * 10) / 10, glass: (named.matTransmission || entry.matTransmission || 0) > 0, bool: !!entry.boolOp });
   });
   return rows;
 }
 
 let selectedPlanchaPanelId = null;
+let planchaStale = false; // se pidio calcular pero no habia nada marcado
 
 function applyPlanchaHighlight(panelId) {
   const activeId = panelId != null ? String(panelId) : (selectedPlanchaPanelId != null ? String(selectedPlanchaPanelId) : null);
@@ -13513,16 +13532,20 @@ function showPartsList() {
   } else {
     const u = partsUnit;
     let totalPieces = 0;
+    let totalRows = 0;
     const edgeOptsHtml = (cur) => EDGE_BAND_OPTIONS.map(o => `<option value="${o.id}"${o.id === cur ? ' selected' : ''}>${o.label}</option>`).join('');
-    let html = `<table id="partsTable"><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>L (${u})</th><th>A (${u})</th><th>Esp.</th><th>Canto</th></tr></thead><tbody>`;
+    let html = `<table id="partsTable"><thead><tr><th title="Marcar o desmarcar todas"><input type="checkbox" class="parts-pick-all"></th><th>#</th><th>Pieza</th><th>Cant.</th><th>L (${u})</th><th>A (${u})</th><th>Esp.</th><th>Canto</th></tr></thead><tbody>`;
     grouped.forEach((p, i) => {
-      totalPieces += p.cantidad;
+      const inPlancha = panelInPlancha(p);
+      if (inPlancha) { totalPieces += p.cantidad; totalRows += 1; }
+      const why = inPlancha ? '' : (panelSkipReason(p) || 'fuera');
+      const tag = (p.bool ? ' <span class="parts-tag">booleano</span>' : '') + (why ? ` <span class="parts-tag parts-tag-out">${why}</span>` : '');
       const col = getPanelColor(p.id);
       const bk = panelBandKey(p);
       const curBand = panelEdgeBands.get(bk) || 'none';
-      html += `<tr class="parts-row" data-panel-id="${p.id}"><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${esc(p.etiqueta)}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${esc(bk)}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
+      html += `<tr class="parts-row${inPlancha ? '' : ' parts-out'}" data-panel-id="${p.id}"><td class="parts-pick-cell" title="Va en la plancha"><input type="checkbox" class="parts-pick" data-pick-key="${esc(panelPickKey(p))}"${inPlancha ? ' checked' : ''}></td><td>${i+1}</td><td><span class="parts-color-dot" style="background:${col.fill};border-color:${col.stroke};"></span>${esc(p.etiqueta)}${tag}</td><td class="parts-total">×${p.cantidad}</td><td class="parts-total">${fmtDim(p.largoMm, u)}</td><td class="parts-total">${fmtDim(p.anchoMm, u)}</td><td class="parts-total">${Math.round(p.espesorMm)}</td><td><select class="parts-band-select" data-band-key="${esc(bk)}" style="background:#1c1f24;color:#e0e0e0;border:1px solid #3f4652;border-radius:4px;font-size:10.5px;padding:2px 3px;">${edgeOptsHtml(curBand)}</select></td></tr>`;
     });
-    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">Total: <strong>${totalPieces}</strong> tablas en <strong>${grouped.length}</strong> medidas distintas. <span style="color:#777;">(Toca una fila o pieza para resaltarla)</span></div>`;
+    html += `</tbody></table><div style="font-size:11.5px; color:#9e9e9e; margin-top:4px;">A las planchas: <strong>${totalPieces}</strong> piezas en <strong>${totalRows}</strong> medidas. <span style="color:#777;">(Desmarca lo que no se corta de la plancha)</span></div>`;
     partsListContent.innerHTML = html;
     wirePartsTableHighlight();
     partsListContent.querySelectorAll('.parts-band-select').forEach(sel => {
@@ -13530,11 +13553,38 @@ function showPartsList() {
       sel.addEventListener('change', () => {
         panelEdgeBands.set(sel.dataset.bandKey, sel.value);
         scheduleAutosave();
-        updateEdgeBandSummary(extractGroupedPanels(buildPartsList()));
+        updateEdgeBandSummary(planchaPanels());
         if (document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
       });
     });
-    updateEdgeBandSummary(grouped);
+    const picks = Array.from(partsListContent.querySelectorAll('.parts-pick'));
+    const pickAll = partsListContent.querySelector('.parts-pick-all');
+    const applyPicks = (boxes) => {
+      boxes.forEach(box => panelPicks.set(box.dataset.pickKey, box.checked));
+      scheduleAutosave();
+      selectedPlanchaPanelId = null;
+      const hadPlan = !!document.querySelector('#planchaSvgContainer svg');
+      showPartsList();
+      // Sin nada marcado el plano queda vacio, pero vuelve solo al marcar algo
+      if (hadPlan || planchaStale) runPlanchaOptimization();
+    };
+    picks.forEach(box => box.addEventListener('change', () => applyPicks([box])));
+    // Tocar la casilla (o su celda) no debe resaltar la fila
+    partsListContent.querySelectorAll('.parts-pick-cell').forEach(td => td.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const box = td.querySelector('input');
+      if (e.target !== box) box.click();
+    }));
+    if (pickAll) {
+      const on = picks.filter(b => b.checked).length;
+      pickAll.checked = on === picks.length;
+      pickAll.indeterminate = on > 0 && on < picks.length;
+      pickAll.addEventListener('change', () => {
+        picks.forEach(b => { b.checked = pickAll.checked; });
+        applyPicks(picks);
+      });
+    }
+    updateEdgeBandSummary(grouped.filter(panelInPlancha));
   }
   if (partsUnitBtn) partsUnitBtn.textContent = `Unidad: ${partsUnit}`;
   partsListModal.classList.add('show');
@@ -13543,9 +13593,10 @@ function showPartsList() {
 
 function runPlanchaOptimization() {
   if (!planchaResultSummary || !planchaSvgContainer) return;
-  const grouped = extractGroupedPanels(buildPartsList());
+  const grouped = planchaPanels();
+  planchaStale = !grouped.length;
   if (!grouped.length) {
-    planchaResultSummary.textContent = 'Agrega tablas o figuras a la escena primero.';
+    planchaResultSummary.textContent = 'Agrega tablas a la escena o marca alguna pieza de la lista.';
     planchaSvgContainer.innerHTML = '';
     updateEdgeBandSummary([]);
     return;
@@ -13643,8 +13694,10 @@ if (planchaGroupByThickCheck) {
 
 if (partsPrintBtn) {
   partsPrintBtn.addEventListener('click', () => {
-    const grouped = extractGroupedPanels(buildPartsList());
-    if (!grouped.length) { showToast('No hay piezas para imprimir.', 'info'); return; }
+    const all = extractGroupedPanels(buildPartsList());
+    const grouped = all.filter(panelInPlancha);
+    const out = all.filter(p => !panelInPlancha(p));
+    if (!all.length) { showToast('No hay piezas para imprimir.', 'info'); return; }
     if (!document.querySelector('#planchaSvgContainer svg')) runPlanchaOptimization();
     const u = partsUnit;
     let totalBandM = 0;
@@ -13654,8 +13707,9 @@ if (partsPrintBtn) {
       totalBandM += computeEdgeBandMeters(p, mode);
       return `<tr><td>${i+1}</td><td>${esc(p.etiqueta)}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td><td>${opt.label}</td></tr>`;
     }).join('');
-    const svgsHtml = planchaSvgContainer ? planchaSvgContainer.innerHTML : '';
-    const summaryTxt = planchaResultSummary ? planchaResultSummary.textContent : '';
+    const outHtml = out.length ? `<h2>No van en plancha</h2><table><thead><tr><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Espesor</th></tr></thead><tbody>${out.map(p => `<tr><td>${esc(p.etiqueta)}</td><td>×${p.cantidad}</td><td>${fmtDim(p.largoMm, u)}</td><td>${fmtDim(p.anchoMm, u)}</td><td>${Math.round(p.espesorMm)} mm</td></tr>`).join('')}</tbody></table>` : '';
+    const svgsHtml = !grouped.length ? '' : planchaSvgContainer ? planchaSvgContainer.innerHTML : '';
+    const summaryTxt = grouped.length && planchaResultSummary ? planchaResultSummary.textContent : '';
     const win = window.open('', '_blank', 'width=960,height=780');
     if (!win) { showToast('Permite ventanas emergentes para imprimir/PDF.', 'info'); return; }
     win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Despiece - ${esc(currentProjectName)}</title>
@@ -13672,6 +13726,7 @@ if (partsPrintBtn) {
       <h1>Despiece y Plano de Corte — ${esc(currentProjectName)}</h1>
       <div class="sub">${summaryTxt}${totalBandM > 0 ? ` · Tapacanto: ${totalBandM.toFixed(2)} m (+10%: ${(totalBandM * 1.1).toFixed(2)} m)` : ''}</div>
       <table><thead><tr><th>#</th><th>Pieza</th><th>Cant.</th><th>Largo (${u})</th><th>Ancho (${u})</th><th>Espesor</th><th>Tapacanto</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+      ${outHtml}
       ${svgsHtml}
       <script>window.onload = () => { setTimeout(() => window.print(), 250); };</script>
       </body></html>`);
@@ -13689,8 +13744,8 @@ if (partsUnitBtn) {
 if (planchaCalcBtn) planchaCalcBtn.addEventListener('click', runPlanchaOptimization);
 if (partsExportPlanchaBtn) {
   partsExportPlanchaBtn.addEventListener('click', () => {
-    const grouped = extractGroupedPanels(buildPartsList());
-    if (!grouped.length) { showToast('No hay piezas para exportar.', 'info'); return; }
+    const grouped = planchaPanels();
+    if (!grouped.length) { showToast('No hay piezas marcadas para exportar.', 'info'); return; }
     const preset = SHEET_PRESETS.find(s => s.id === (planchaPresetSelect ? planchaPresetSelect.value : 'melamina18')) || SHEET_PRESETS[0];
     const sheetDef = {
       label: preset.label,
@@ -13721,10 +13776,13 @@ if (partsListCloseBtn) partsListCloseBtn.addEventListener('click', () => partsLi
 if (partsListModal)    partsListModal.addEventListener('click', e => { if (e.target === partsListModal) partsListModal.classList.remove('show'); });
 if (partsListCopyBtn) {
   partsListCopyBtn.addEventListener('click', () => {
-    const grouped = extractGroupedPanels(buildPartsList());
+    const all = extractGroupedPanels(buildPartsList());
     const u = partsUnit;
+    const line = (p, i) => `${i+1}\t${p.etiqueta}\t${p.cantidad}\t${fmtDim(p.largoMm, u)}\t${fmtDim(p.anchoMm, u)}\t${Math.round(p.espesorMm)}`;
+    const out = all.filter(p => !panelInPlancha(p));
     const txt = ['#\tPieza\tCant.\tLargo ('+u+')\tAncho ('+u+')\tEsp. (mm)',
-      ...grouped.map((p, i) => `${i+1}\t${p.etiqueta}\t${p.cantidad}\t${fmtDim(p.largoMm, u)}\t${fmtDim(p.anchoMm, u)}\t${Math.round(p.espesorMm)}`)
+      ...all.filter(panelInPlancha).map(line),
+      ...(out.length ? ['', 'No van en plancha:', ...out.map(line)] : [])
     ].join('\n');
     navigator.clipboard.writeText(txt).then(() => {
       partsListCopyBtn.textContent = '✅ Copiado';

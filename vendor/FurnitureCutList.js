@@ -95,7 +95,8 @@ export function extractGroupedPanels(rawItems) {
     const anchoMm = Math.round(sorted[1] * 10) / 10;
     const espesorMm = Math.round(sorted[2] * 10) / 10;
     const cleanName = baseName(item.name) || 'Pieza';
-    const key = `${cleanName.toLowerCase()}|${Math.round(largoMm)}|${Math.round(anchoMm)}|${Math.round(espesorMm)}`;
+    // El vidrio no se junta con la madera aunque se llame y mida igual
+    const key = `${cleanName.toLowerCase()}|${Math.round(largoMm)}|${Math.round(anchoMm)}|${Math.round(espesorMm)}${item.glass ? '|vidrio' : ''}`;
 
     let g = groups.get(key);
     if (!g) {
@@ -109,14 +110,29 @@ export function extractGroupedPanels(rawItems) {
         largo: Math.round((largoMm / 10) * 10) / 10, // cm para EditorPlancha
         ancho: Math.round((anchoMm / 10) * 10) / 10, // cm para EditorPlancha
         cantidad: 0,
-        activo: true
+        activo: true,
+        glass: !!item.glass,
+        bool: false
       };
       groups.set(key, g);
     }
     g.cantidad += 1;
+    if (item.bool) g.bool = true;
   }
 
   return Array.from(groups.values());
+}
+
+/**
+ * Por qué una fila parte fuera de las planchas ('' = va en plancha). El
+ * usuario puede cambiarlo marcando o desmarcando la fila.
+ */
+export const MAX_BOARD_MM = 36;
+
+export function panelSkipReason(panel) {
+  if (panel.glass || /vidrio|cristal/i.test(panel.etiqueta)) return 'vidrio';
+  if (Math.round(panel.espesorMm) > MAX_BOARD_MM) return 'no es tabla';
+  return '';
 }
 
 /**

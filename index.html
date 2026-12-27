@@ -892,6 +892,10 @@
   #partsTable tr.parts-row { cursor: pointer; transition: background 0.12s ease; }
   #partsTable tr.parts-row:hover { background: rgba(71, 114, 179, 0.2); }
   #partsTable tr.parts-row.active-panel { background: rgba(0, 229, 255, 0.22); outline: 1px solid #00e5ff; }
+  #partsTable input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; vertical-align: middle; accent-color: #2c9ab7; }
+  #partsTable tr.parts-out td:not(.parts-pick-cell) { opacity: 0.45; }
+  .parts-tag { font-size: 9.5px; padding: 1px 5px; border-radius: 8px; background: #2f3a4a; color: #a9c8f0; white-space: nowrap; }
+  .parts-tag-out { background: #4a3524; color: #ffc489; }
   .parts-color-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: middle; margin-right: 6px; border: 1px solid rgba(0,0,0,0.45); }
   .plancha-piece.dimmed { opacity: 0.24; }
   .plancha-piece.highlighted .plancha-piece-rect { stroke: #00e5ff !important; stroke-width: 2.8 !important; filter: drop-shadow(0 0 4px #00e5ff); }
