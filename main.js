@@ -6,6 +6,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
+import { createSmoothNav } from './vendor/SmoothNav.js';
 import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
@@ -347,6 +348,7 @@ function aimGrid(cam, viewHeight) {
 const orbit = new OrbitControls(perspCam, renderer.domElement);
 orbit.target.set(0, 20, 0);
 orbit.enableDamping = true;
+const nav = createSmoothNav({ orbit, canvas: renderer.domElement });
 
 const transform = new TransformControls(perspCam, renderer.domElement);
 let stickerMoveId = null; // pieza cuya calcomanía se está moviendo
@@ -13313,6 +13315,7 @@ function useCamera(cam) {
   orbit._sphericalDelta.set(0, 0, 0);
   orbit._panOffset.set(0, 0, 0);
   orbit._scale = 1;
+  nav.stop();
   orbit.update();
   transform.camera = cam;
 
@@ -13620,7 +13623,7 @@ window.addEventListener('resize', handleResize);
 // que es justo lo que Andres reporto como molesto ("se sale", "no se ve en
 // todas las camaras a la vez"). Como la calibracion ya no depende de este
 // barrido, mostrarlo en los 4 a la vez es seguro.
-function renderFourView() {
+function renderFourView(onlyActive) { // onlyActive: las otras vistas quedan como estaban
   const w = wrap.clientWidth, h = wrap.clientHeight;
   if (maximizedQuadrant) {
     // Un cuadrante "maximizado" dibuja solo, a pantalla completa -- las
@@ -13638,7 +13641,7 @@ function renderFourView() {
     return;
   }
   renderer.setScissorTest(true);
-  ['tl', 'tr', 'bl', 'br'].forEach(q => {
+  (onlyActive ? [activeQuadrant] : ['tl', 'tr', 'bl', 'br']).forEach(q => {
     const r = quadrantGLRect(q, w, h);
     const cam = GRID_CAMS[q];
     // Calibra el gizmo para la camara de ESTE cuadrante al dibujarlo, asi
@@ -14060,6 +14063,7 @@ function stickerSkinForExport(entry) {
 function animate() {
   requestAnimationFrame(animate);
   if (realRender.isOpen()) return; // la tarjeta grafica queda libre para el render
+  nav.step();
   orbit.update();
   tickRig();
   if (sculptDragging && pendingSculptPoint && selectedId != null) {
@@ -14144,16 +14148,22 @@ function animate() {
   hardware.drill(); // agujeros bajo tornillos y pernos (antes de que Armado mueva las piezas)
   assembly.apply();
   const tourCam = tour.frame();
+  // Las sombras no dependen de la camara: mientras solo se mueve, se reusan.
+  // Quieta, se calculan una vez por cuadro (no una por cada vista).
+  const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant);
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = !moving;
   if (tourCam) {
     renderTour(tourCam);
   } else if (fourViewMode) {
-    renderFourView();
+    renderFourView(moving);
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
   } else {
     aimGrid(activeCamera, wrap.clientHeight);
     renderer.render(scene, activeCamera);
     updateAxisGizmo();
   }
+  renderer.shadowMap.autoUpdate = true; // los demas dibujos (fotos, export) como siempre
   assembly.restore();
   restoreXray();
   tickShapes();
