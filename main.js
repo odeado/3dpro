@@ -306,6 +306,29 @@ scene.add(ground);
 // Grilla de 2400 x 2400 mm (2.4 m x 2.4 m), cada cuadro = 50 mm (5 cm)
 const grid = new THREE.GridHelper(2400, 48, 0x5c626a, 0x363a40);
 scene.add(grid);
+// Cuadros de 10 mm, solo en las vistas planas y cuando hay zoom para verlos
+const fineGrid = new THREE.GridHelper(2400, 240, 0x32363c, 0x32363c);
+fineGrid.visible = false;
+scene.add(fineGrid);
+const gridViewDir = new THREE.Vector3();
+
+// En Frente y en los lados la grilla del piso se ve de canto: se para detras
+// de las piezas, mirando a la camara. Arriba y 3D quedan como siempre.
+function aimGrid(cam, viewHeight) {
+  let axis = 'y', side = -1;
+  if (cam && cam.isOrthographicCamera) {
+    cam.getWorldDirection(gridViewDir);
+    if (Math.abs(gridViewDir.z) > 0.99) { axis = 'z'; side = Math.sign(gridViewDir.z); }
+    else if (Math.abs(gridViewDir.x) > 0.99) { axis = 'x'; side = Math.sign(gridViewDir.x); }
+  }
+  [grid, fineGrid].forEach((g, i) => {
+    g.rotation.set(axis === 'z' ? Math.PI / 2 : 0, 0, axis === 'x' ? Math.PI / 2 : 0);
+    g.position.set(0, 0, 0);
+    if (axis !== 'y') g.position[axis] = side * (2000 + i);
+  });
+  const flat = !!cam && cam.isOrthographicCamera && (axis !== 'y' || Math.abs(gridViewDir.y) > 0.99);
+  fineGrid.visible = grid.visible && flat && 10 * cam.zoom * viewHeight / (cam.top - cam.bottom) >= 8;
+}
 
 const orbit = new OrbitControls(perspCam, renderer.domElement);
 orbit.target.set(0, 20, 0);
@@ -4411,6 +4434,8 @@ function applyLiveFurnitureSnap(id) {
 
 // --- Modo Imán (Snapping) ---
 let snapEnabled = false;
+let guidesOn = localStorage.getItem('editor3d.centerGuides') !== 'off';
+const guidesToggleBtn = document.getElementById('guidesToggleBtn');
 let snapGridStep = 1;
 const snapToggleBtn = document.getElementById('snapToggleBtn');
 const snapGridSelect = document.getElementById('snapGridSelect');
@@ -7941,6 +7966,7 @@ exportBtn.addEventListener('click', () => {
   const wasSelected = selectedId;
   transform.detach();
   grid.visible = false;
+  fineGrid.visible = false;
   // Si estabamos en modo "4 vistas" el renderer quedo con scissor/viewport
   // de un cuadrante -- para exportar la imagen completa hay que resetearlo.
   renderer.setScissorTest(false);
@@ -8778,6 +8804,100 @@ function splineDraftAt(anchor, clientX, clientY) {
   return raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal, anchor), out) ? out : null;
 }
 
+// --- Iman y guias, como en InDesign. Se usan los mismos botones de las piezas:
+// "Guias" alinea con otros puntos y piezas; "Iman" + "Paso" cae en la grilla. ---
+const AXIS_NAMES = ['x', 'y', 'z'];
+let splineGuides = []; // lineas magenta: pares de puntos del mundo
+
+// Con que se puede alinear: el origen, los otros puntos y las piezas
+function splineTargets(entry, skip) {
+  const list = [new THREE.Vector3()];
+  if (entry) {
+    entry.mesh.updateWorldMatrix(true, false);
+    entry.splinePoints.forEach((p, i) => { if (i !== skip) list.push(p.clone().applyMatrix4(entry.mesh.matrixWorld)); });
+  } else splinePoints.forEach((p, i) => { if (i !== skip) list.push(p.clone()); });
+  sceneObjects.forEach(o => {
+    if (o === entry || !o.mesh.isMesh || !o.visible || isAncestorHidden(o) || isLightKind(o.kind)) return;
+    o.mesh.updateWorldMatrix(true, false);
+    const box = new THREE.Box3().setFromObject(o.mesh);
+    if (!box.isEmpty()) list.push(box.min.clone(), box.getCenter(new THREE.Vector3()), box.max.clone());
+  });
+  return list;
+}
+
+// Ajusta p (mundo) en los ejes "free". Las guias mandan sobre la grilla.
+function snapSplinePoint(p, free, targets, e) {
+  splineGuides = [];
+  const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
+  const px = cam.isPerspectiveCamera
+    ? 2 * cam.position.distanceTo(p) * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom * rect.height)
+    : (cam.top - cam.bottom) / (cam.zoom * rect.height);
+  const reach = (e.pointerType === 'mouse' ? 8 : 14) * px;
+  const found = [];
+  free.forEach(a => {
+    let best = null;
+    if (guidesOn) targets.forEach(t => {
+      const d = Math.abs(t[a] - p[a]);
+      if (d <= reach && (!best || d < best.d - 0.01 || (d < best.d + 0.01 && t.distanceTo(p) < best.t.distanceTo(p)))) best = { d, t };
+    });
+    if (best) { p[a] = best.t[a]; found.push({ a, t: best.t }); }
+    else if (snapEnabled && snapGridStep > 0) p[a] = Math.round(p[a] / snapGridStep) * snapGridStep;
+  });
+  found.forEach(f => { const from = f.t.clone(); from[f.a] = p[f.a]; splineGuides.push([from, p.clone()]); });
+  return p;
+}
+
+// Punto de una figura (coordenadas locales): se ajusta en el mundo y vuelve
+function snapSplineLocal(entry, plane, local, start, targets, e) {
+  const world = local.clone().applyMatrix4(entry.mesh.matrixWorld);
+  const from = start.clone().applyMatrix4(entry.mesh.matrixWorld);
+  snapSplinePoint(world, AXIS_NAMES.filter(a => Math.abs(world[a] - from[a]) > 1e-4), targets, e);
+  entry.mesh.worldToLocal(world);
+  if (plane) world[plane.axis] = start[plane.axis];
+  return world;
+}
+
+// Los dos ejes que se ven al dibujar (el tercero es la profundidad)
+function splineDraftAxes(e) {
+  const { cam } = getPointerRayContext(e.clientX, e.clientY);
+  if (!cam.isOrthographicCamera) return ['x', 'z'];
+  const dir = cam.getWorldDirection(new THREE.Vector3());
+  return AXIS_NAMES.filter(a => Math.abs(dir[a]) < 0.5);
+}
+
+// Tiradores: con Shift, de 45 en 45; con Guias, se quedan derechos al pasar cerca
+function snapSplineHandle(v, e) {
+  const len = v.length();
+  if (len < 1e-6) return v;
+  const order = AXIS_NAMES.slice().sort((a, b) => Math.abs(v[b]) - Math.abs(v[a]));
+  const [u, w] = order; // los dos ejes donde esta el tirador
+  const angle = Math.atan2(v[w], v[u]);
+  const step = Math.PI / 4;
+  const near = Math.round(angle / step) * step;
+  if (e.shiftKey || (guidesOn && Math.abs(angle - Math.round(angle / (step * 2)) * step * 2) < 0.07)) {
+    const a = e.shiftKey ? near : Math.round(angle / (step * 2)) * step * 2;
+    const flat = Math.hypot(v[u], v[w]);
+    v[u] = Math.cos(a) * flat;
+    v[w] = Math.sin(a) * flat;
+  }
+  if (snapEnabled && snapGridStep > 0) v.setLength(Math.max(snapGridStep, Math.round(v.length() / snapGridStep) * snapGridStep));
+  return v;
+}
+
+// Medidas del punto elegido, en la barra (nada encima del dibujo)
+function splineCoords() {
+  const entry = editedSplineEntry();
+  const points = entry ? entry.splinePoints : splinePoints;
+  const p = points[activeSplinePointIndex];
+  if (!p) return '';
+  const world = p.clone();
+  if (entry) world.applyMatrix4(entry.mesh.matrixWorld);
+  const plane = entry && splinePlaneOf(entry);
+  const skip = plane ? plane.axis : (entry ? null : 'y');
+  const unit = displayUnit === 'cm' ? 10 : 1;
+  return AXIS_NAMES.filter(a => a !== skip).map(a => a.toUpperCase() + ' ' + Math.round(world[a] / unit * 10) / 10).join(' · ') + ' ' + displayUnit;
+}
+
 function commitSplineEdit(entry) {
   entry.splineSharp = entry.splineHandles.map(h => !SplinePath.isSmooth(h));
   regenerateEntryFromPoints(entry);
@@ -8822,7 +8942,7 @@ wrap.addEventListener('pointerdown', (e) => {
       g.mode = 'draftHandle'; g.index = hit.index; g.side = hit.side;
       g.smooth = SplinePath.isSmooth(splineDraftHandles[hit.index]);
     } else {
-      splinePoints.push(nextSplineDraftPoint(e.clientX, e.clientY));
+      splinePoints.push(snapSplinePoint(nextSplineDraftPoint(e.clientX, e.clientY), splineDraftAxes(e), splineTargets(null, -1), e));
       splineDraftHandles.push(SplinePath.zeroHandle());
       g.index = splinePoints.length - 1;
     }
@@ -8864,31 +8984,38 @@ window.addEventListener('pointermove', (e) => {
   if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.limit) return;
   g.moved = true;
   const entry = editedSplineEntry();
+  splineGuides = [];
+  if ((g.mode === 'point' || g.mode === 'draftPoint') && !g.targets) g.targets = splineTargets(entry, g.index);
   if (g.mode === 'draw') { // arrastrar al poner el punto saca los tiradores
     const p = splinePoints[g.index];
     const q = splineDraftAt(p, e.clientX, e.clientY);
     if (!q) return;
     const h = splineDraftHandles[g.index];
     if (g.closing) { h.i.copy(p).sub(q); h.o.copy(q).sub(p); }
-    else { h.o.copy(q).sub(p); h.i.copy(h.o).negate(); }
+    else { h.o.copy(snapSplineHandle(q.sub(p), e)); h.i.copy(h.o).negate(); }
   } else if (g.mode === 'draftPoint') {
     const q = splineDraftAt(g.start, e.clientX, e.clientY);
-    if (q) splinePoints[g.index].copy(g.start).add(q.sub(g.grab));
+    if (q) {
+      const to = q.sub(g.grab).add(g.start);
+      splinePoints[g.index].copy(snapSplinePoint(to, AXIS_NAMES.filter(a => Math.abs(to[a] - g.start[a]) > 1e-4), g.targets, e));
+    }
   } else if (g.mode === 'draftHandle') {
     const p = splinePoints[g.index];
     const q = splineDraftAt(p, e.clientX, e.clientY);
-    if (q) dragSplineHandle(splineDraftHandles[g.index], g, q.sub(p), e.altKey);
+    if (q) dragSplineHandle(splineDraftHandles[g.index], g, snapSplineHandle(q.sub(p), e), e.altKey);
   } else if (entry && g.mode === 'point') {
     const q = splineLocalAt(entry, g.plane, g.start, e.clientX, e.clientY);
     if (!q) return;
     ensureHandles(entry);
-    entry.splinePoints[g.index].copy(g.start).add(q.sub(g.grab));
+    const to = q.sub(g.grab).add(g.start);
+    entry.splinePoints[g.index].copy(snapSplineLocal(entry, g.plane, to, g.start, g.targets, e));
     regenerateEntryFromPoints(entry);
+    updateSplineBar();
   } else if (entry && g.mode === 'handle') {
     const p = entry.splinePoints[g.index];
     const q = splineLocalAt(entry, g.plane, p, e.clientX, e.clientY);
     if (!q) return;
-    dragSplineHandle(ensureHandles(entry)[g.index], g, q.sub(p), e.altKey);
+    dragSplineHandle(ensureHandles(entry)[g.index], g, snapSplineHandle(q.sub(p), e), e.altKey);
     regenerateEntryFromPoints(entry);
   }
 });
@@ -8906,6 +9033,7 @@ function endSplineGesture(e) {
   const g = splineGesture;
   if (!g || e.pointerId !== g.id) return;
   splineGesture = null;
+  splineGuides = [];
   orbit.enabled = true;
   if (toolMode !== 'spline') return;
   const entry = editedSplineEntry();
@@ -8919,8 +9047,11 @@ function endSplineGesture(e) {
   } else if (entry && g.mode === 'extend' && !g.moved) {
     const atStart = activeSplinePointIndex === 0 && entry.splinePoints.length > 1;
     const ref = entry.splinePoints[atStart ? 0 : entry.splinePoints.length - 1];
-    const p = splineLocalAt(entry, splinePlaneOf(entry), ref, e.clientX, e.clientY);
+    const plane = splinePlaneOf(entry);
+    let p = splineLocalAt(entry, plane, ref, e.clientX, e.clientY);
     if (!p) return;
+    p = snapSplineLocal(entry, plane, p, ref, splineTargets(entry, -1), e);
+    splineGuides = [];
     const handles = ensureHandles(entry);
     if (atStart) { entry.splinePoints.unshift(p); handles.unshift(SplinePath.zeroHandle()); }
     else { entry.splinePoints.push(p); handles.push(SplinePath.zeroHandle()); }
@@ -8979,8 +9110,9 @@ function updateSplineBar() {
   const picked = activeSplinePointIndex >= 0 && activeSplinePointIndex < n;
   const byId = id => document.getElementById(id);
   const show = (id, on) => { byId(id).style.display = on ? '' : 'none'; };
+  showGuidesState();
   splinePointCountEl.textContent = editing
-    ? (picked ? 'Punto ' + (activeSplinePointIndex + 1) + ' de ' + n : 'Arrastra un punto, o toca la línea para agregar uno')
+    ? (picked ? splineCoords() : 'Arrastra un punto, o toca la línea para agregar uno')
     : (n > 1 ? 'Toca el primer punto para cerrar' : 'Toca: punto recto · Arrastra: curva');
   byId('splineCornerBtn').disabled = !n;
   byId('splineCornerBtn').textContent = picked ? '∟ Recto' : '∟ Todo recto';
@@ -9054,6 +9186,16 @@ function splineOverlayView(rect, wrapRect) {
   if (!view.entry && !splineGesture && splineHover) {
     out += `<path d="M${xy(px(view.points[view.points.length - 1]))}L${xy(splineHover)}" class="sp-guide"/>`;
   }
+  // Guias magenta mientras se arrastra (van en coordenadas del mundo)
+  splineGuides.forEach(([a, b]) => {
+    const s = [a, b].map(w => {
+      const v = w.clone().project(cam);
+      return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height };
+    });
+    const dx = s[1].x - s[0].x, dy = s[1].y - s[0].y, len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len * 30, uy = dy / len * 30;
+    out += `<path d="M${xy({ x: s[0].x - ux, y: s[0].y - uy })}L${xy({ x: s[1].x + ux, y: s[1].y + uy })}" class="sp-snap"/>`;
+  });
   const k = activeSplinePointIndex;
   if (k >= 0 && k < view.points.length) {
     ['i', 'o'].forEach(side => {
@@ -12011,6 +12153,7 @@ function setMode(mode) {
     if (!enterRigMode(entry)) return;
   }
   toolMode = mode;
+  showGuidesState();
   if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
     lastObjectTransformMode = mode;
   }
@@ -12056,7 +12199,7 @@ function setMode(mode) {
     brushRow.style.display = 'none';
     if (hairRow) hairRow.style.display = 'none';
     if (splineFinishBtn) splineFinishBtn.parentElement.style.display = 'flex';
-    if (defaultToolOptions) defaultToolOptions.style.display = 'none';
+    if (defaultToolOptions) defaultToolOptions.style.display = 'flex'; // Guias, Iman y Paso
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
       if (canEditSplinePoints(entry)) startSplinePointEdit(selectedId);
@@ -12471,6 +12614,7 @@ function renderFourView() {
     transform.camera = cam;
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, w, h);
+    aimGrid(cam, h);
     renderer.render(scene, cam);
     if (transform.camera !== activeCamera) {
       transform.camera = activeCamera;
@@ -12488,6 +12632,7 @@ function renderFourView() {
     transform.camera = cam;
     renderer.setViewport(r.x, r.y, r.w, r.h);
     renderer.setScissor(r.x, r.y, r.w, r.h);
+    aimGrid(cam, r.h);
     renderer.render(scene, cam);
   });
   renderer.setScissorTest(false);
@@ -12532,10 +12677,9 @@ function syncMirrorTransform(entry) {
 }
 
 // ===================== Guías de centro (estilo InDesign) =====================
-let guidesOn = localStorage.getItem('editor3d.centerGuides') !== 'off';
-const guidesToggleBtn = document.getElementById('guidesToggleBtn');
 function showGuidesState() {
-  guidesToggleBtn.querySelector('span').textContent = guidesOn ? 'Centros: ON' : 'Centros: OFF';
+  const name = toolMode === 'spline' ? 'Guías' : 'Centros';
+  guidesToggleBtn.querySelector('span').textContent = name + (guidesOn ? ': ON' : ': OFF');
   guidesToggleBtn.classList.toggle('active-cyan', guidesOn);
 }
 guidesToggleBtn.addEventListener('click', () => {
@@ -12974,6 +13118,7 @@ function animate() {
     renderFourView();
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
   } else {
+    aimGrid(activeCamera, wrap.clientHeight);
     renderer.render(scene, activeCamera);
     updateAxisGizmo();
   }
