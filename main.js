@@ -1714,6 +1714,50 @@ function generatorOfCopy(id) {
   return found;
 }
 
+// --- Activar / desactivar (como el visto de Cinema 4D) ---
+// Un Clonador, Simetria o Booleano apagado (genOff) muestra solo lo original.
+// Es solo de vista: el despiece, las planchas y la exportacion no cambian.
+function isOffCopy(id) {
+  for (let cur = sceneObjects.get(id), guard = 0; cur && cur.parentId != null && guard++ < 50; ) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.genOff && (p.clonerMode != null ? !!(p.clonerChildIds && p.clonerChildIds.includes(cur.id))
+                                          : (p.symmetrySourceId != null && cur.isMirrorOf === p.symmetrySourceId))) return true;
+    cur = p;
+  }
+  return false;
+}
+
+// No se ve en pantalla: tampoco se toca ni sirve para imantar.
+function isOffView(entry) {
+  return isOffCopy(entry.id) || !!(entry.boolOp && entry.genOff);
+}
+
+function updateModifierView() {
+  sceneObjects.forEach(e => {
+    const off = isOffCopy(e.id);
+    if (off !== !!e._off) {
+      e._off = off;
+      e.mesh.visible = !off && e.visible;
+    }
+  });
+}
+
+function toggleModifier(id) {
+  const entry = sceneObjects.get(id);
+  if (!entry || !(isGenerator(entry) || entry.boolOp)) return;
+  entry.genOff = !entry.genOff;
+  updateModifierView();
+  updateBooleanView();
+  selectObject(entry.id);
+  renderLayerList();
+  pushHistory();
+  if (entry.genOff) {
+    showToast(entry.boolOp ? 'Booleano apagado: ves las piezas sin cortar. El despiece y la exportación no cambian.'
+      : 'Apagado: ves solo el original. El despiece y la exportación siguen contando las copias.', 'info');
+  }
+}
+
 function isLocked(entry) {
   for (let cur = entry, guard = 0; cur && guard++ < 50; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
     if (cur.locked) return true;
@@ -1752,12 +1796,12 @@ function reorderEntry(id, referenceId, insertBefore) {
 
 // Caja en el mundo de una figura con todo lo que tiene adentro, sin contar
 // los ejes ni la esfera invisible de los Nulos.
-function entryWorldBox(entry) {
+function entryWorldBox(entry, withOff = false) {
   const box = new THREE.Box3(), tmp = new THREE.Box3();
   entry.mesh.updateWorldMatrix(true, true);
   getSubtreeIds(entry.id).forEach(id => {
     const e = sceneObjects.get(id);
-    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || isBoolOperand(e)))) return;
+    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || isBoolOperand(e) || (!withOff && isOffCopy(id))))) return;
     if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
     box.union(tmp.copy(e.mesh.geometry.boundingBox).applyMatrix4(e.mesh.matrixWorld));
   });
@@ -1930,6 +1974,7 @@ function convertGeneratorToPieces(gen) {
     if (e.name) e.name = baseName(e.name);
   });
   if (!gen.name || /^(🔁|🪞)/.test(gen.name)) gen.name = src ? 'Grupo ' + baseName(getOutlinerDisplayName(src)) : null;
+  gen.genOff = false;
   gen.clonerMode = null;
   gen.clonerChildIds = null;
   gen.clonerSourceId = null;
@@ -2592,7 +2637,7 @@ scene.add(boolGhosts);
 const boolGhostMap = new Map();
 function updateBooleanView() {
   sceneObjects.forEach(e => {
-    const hidden = isBoolOperand(e);
+    const hidden = (isBoolOperand(e) && !sceneObjects.get(e.parentId).genOff) || !!(e.boolOp && e.genOff);
     if (hidden !== !!e._operand) {
       e._operand = hidden;
       e.mesh.layers.set(hidden ? 1 : 0); // capa 1: ni se dibuja ni se toca
@@ -2601,7 +2646,7 @@ function updateBooleanView() {
   const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
   const bool = boolContext(sel);
   const wanted = new Map();
-  if (bool && toolMode !== 'sculpt' && bool.visible && !isAncestorHidden(bool)) {
+  if (bool && !bool.genOff && toolMode !== 'sculpt' && bool.visible && !isAncestorHidden(bool)) {
     boolOperands(bool).forEach((p, i) => {
       // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
       if (p.visible && (i > 0 || p.id === selectedId)) wanted.set(p.id, { p, base: i === 0 });
@@ -2647,6 +2692,7 @@ function updateBooleanView() {
 function addBooleanOperand(bool, entry, op) {
   if (!moveEntryTo(entry.id, bool.id, null, false)) return false;
   bool.boolOp = op;
+  bool.genOff = false;
   entry.visible = true;
   entry.mesh.visible = true;
   updateBooleans(true);
@@ -2734,6 +2780,7 @@ function flattenBoolean(bool) {
   updateBooleans(true);
   const parts = boolOperands(bool);
   bool.boolOp = null;
+  bool.genOff = false;
   parts.forEach(p => removeSubtree(p.id));
   updateBooleanView();
   renderLayerList();
@@ -4322,7 +4369,7 @@ function onHandleDrag(clientX, clientY) {
   }
 
   if (wa) sceneObjects.forEach((other, otherId) => {
-    if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other) || isOffView(other)) return;
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
     if (isOwnCopy(otherId, selectedId)) return;
     other.mesh.updateMatrixWorld(true);
@@ -4439,7 +4486,7 @@ function applyLiveFurnitureSnap(id) {
 
   // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
   sceneObjects.forEach((other, otherId) => {
-    if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (otherId === id || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other) || isOffView(other)) return;
     if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return; // se mueven juntas
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
     if (isOwnCopy(otherId, id)) return;
@@ -4666,7 +4713,7 @@ transform.addEventListener('objectChange', () => {
     let sidePos = null;
 
     sceneObjects.forEach((other, otherId) => {
-      if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible) return;
+      if (otherId === selectedId || other.kind === 'null' || isLightKind(other.kind) || !other.visible || isOffView(other)) return;
       if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId) || isBoolOperand(other)) return;
 
       const boxB = entryWorldBox(other);
@@ -5430,12 +5477,12 @@ function cornerBaseCandidates(srcId) {
 function findCornerBase(srcId) {
   const src = sceneObjects.get(srcId), meshes = cornerMeshes(srcId);
   if (!src || !meshes.length) return null;
-  const srcBox = entryWorldBox(src);
+  const srcBox = entryWorldBox(src, true);
   let best = null;
   cornerBaseCandidates(srcId).forEach(e => {
     const fit = measureCorners(e.mesh, meshes);
     if (!fit.fits) return;
-    const box = entryWorldBox(e);
+    const box = entryWorldBox(e, true);
     const gap = Math.round(['x', 'y', 'z'].reduce((g, a) => Math.max(g, box.min[a] - srcBox.max[a], srcBox.min[a] - box.max[a]), 0));
     const score = [fit.inside ? 0 : 1, gap, -fit.area];
     const diff = best ? score.map((s, i) => s - best.score[i]).find(d => d !== 0) : -1;
@@ -6549,6 +6596,10 @@ function openOutlinerContextMenu(x, y, id) {
   addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
   addSep();
   addItem('Agrupar', 'Ctrl+G', groupSelection);
+  if (isGenerator(entry) || entry.boolOp) {
+    const what = entry.clonerMode != null ? 'Clonador' : entry.boolOp ? 'Booleano' : 'Simetría';
+    addItem((entry.genOff ? 'Activar ' : 'Desactivar ') + what, '', () => toggleModifier(id));
+  }
   if (isGenerator(entry)) {
     addItem('Convertir en piezas', '', () => convertGeneratorToPieces(entry));
     addItem(entry.clonerMode != null ? 'Quitar Clonador (deja la original)' : 'Quitar Simetría (deja la original)', '', () => dissolveGenerator(entry));
@@ -6775,20 +6826,20 @@ function renderLayerList() {
       row.appendChild(label);
     }
 
-    // Modifier badges
-    if (entry.clonerMode != null) {
-      const clonerBadge = document.createElement('span');
-      clonerBadge.className = 'layer-badge badge-cloner';
-      clonerBadge.textContent = 'Clon';
-      clonerBadge.title = 'Modificador Clonador';
-      row.appendChild(clonerBadge);
-    }
-    if (entry.symmetrySourceId != null) {
-      const symBadge = document.createElement('span');
-      symBadge.className = 'layer-badge badge-sym';
-      symBadge.textContent = 'Sim';
-      symBadge.title = 'Modificador Simetría';
-      row.appendChild(symBadge);
+    // Modifier badges: tocarlo activa / desactiva
+    const mod = entry.clonerMode != null ? ['Clon', 'badge-cloner', 'Clonador']
+      : entry.symmetrySourceId != null ? ['Sim', 'badge-sym', 'Simetría']
+      : entry.boolOp ? ['Bool', 'badge-bool', 'Booleano'] : null;
+    if (mod) {
+      const badge = document.createElement('button');
+      badge.type = 'button';
+      badge.className = 'layer-badge ' + mod[1] + (entry.genOff ? ' is-off' : '');
+      badge.textContent = mod[0];
+      badge.title = (entry.genOff ? 'Activar ' : 'Desactivar ') + mod[2];
+      badge.setAttribute('aria-pressed', String(!entry.genOff));
+      badge.addEventListener('click', (e) => { e.stopPropagation(); toggleModifier(entry.id); });
+      badge.addEventListener('dblclick', (e) => e.stopPropagation());
+      row.appendChild(badge);
     }
 
     // Right-aligned Blender Outliner columns: Eye, Lock, Drag Grip, More
@@ -7224,6 +7275,7 @@ function snapshotEntry(e) {
       primParams: e.primParams ? { ...e.primParams } : null,
       corners: e.corners ? { ...e.corners, r: e.corners.r.slice(), box: e.corners.box.slice() } : null,
       boolOp: e.boolOp || null,
+      genOff: !!e.genOff,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
       symOffset: e.symOffset != null ? e.symOffset : null,
@@ -7425,6 +7477,7 @@ function buildEntryFromSnapshot(s) {
     splineParams: s.splineParams ? { ...s.splineParams } : undefined,
     primParams: s.primParams ? { ...s.primParams } : undefined,
     boolOp: s.boolOp || null,
+    genOff: !!s.genOff,
     symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
     symAxis: s.symAxis, symOffset: s.symOffset,
     isMirrorOf: s.isMirrorOf != null ? s.isMirrorOf : null,
@@ -8487,7 +8540,7 @@ function originalOf(id) {
 // un grupo o de una luz. Con lapiz o dedo, si el toque cae apenas afuera se
 // prueba alrededor: el canto de una tabla puede medir muy pocos pixeles.
 function pickAt(clientX, clientY, rect, cam, coarse) {
-  const all = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o));
+  const all = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o) && !isOffView(o));
   const solids = all.filter(o => o.kind !== 'null').map(o => o.pickMesh);
   const marks = all.filter(o => o.kind === 'null' && !all.some(c => c.parentId === o.id)).map(o => o.pickMesh);
   const cast = (x, y, meshes) => {
@@ -8628,7 +8681,7 @@ function nextHairPoint(clientX, clientY) {
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o)).map(o => o.pickMesh);
+  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o) && !isOffView(o)).map(o => o.pickMesh);
   const hits = raycaster.intersectObjects(pickable, false);
   if (hits.length) {
     hairRefDistance = hits[0].distance;
@@ -9071,7 +9124,7 @@ function splineTargets(entry, skip) {
     entry.splinePoints.forEach((p, i) => { if (i !== skip) list.push(p.clone().applyMatrix4(entry.mesh.matrixWorld)); });
   } else splinePoints.forEach((p, i) => { if (i !== skip) list.push(p.clone()); });
   sceneObjects.forEach(o => {
-    if (o === entry || !o.mesh.isMesh || !o.visible || isAncestorHidden(o) || isLightKind(o.kind)) return;
+    if (o === entry || !o.mesh.isMesh || !o.visible || isAncestorHidden(o) || isLightKind(o.kind) || isOffView(o)) return;
     o.mesh.updateWorldMatrix(true, false);
     const box = new THREE.Box3().setFromObject(o.mesh);
     if (!box.isEmpty()) list.push(box.min.clone(), box.getCenter(new THREE.Vector3()), box.max.clone());
@@ -9163,7 +9216,7 @@ function commitSplineEdit(entry) {
 function splineEditableAt(clientX, clientY) {
   splineRay(clientX, clientY);
   const meshes = [];
-  sceneObjects.forEach(o => { if (canEditSplinePoints(o) && o.visible && o.mesh.isMesh && !isLocked(o)) meshes.push(o.mesh); });
+  sceneObjects.forEach(o => { if (canEditSplinePoints(o) && o.visible && o.mesh.isMesh && !isLocked(o) && !isOffView(o)) meshes.push(o.mesh); });
   const hit = raycaster.intersectObjects(meshes, false)[0];
   return hit ? hit.object.userData.ownerId : null;
 }
@@ -11143,7 +11196,7 @@ function hoverBrush(entry, view) {
   const { rect, cam } = view;
   pointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(pointer, cam);
-  const solids = Array.from(sceneObjects.values()).filter(o => o.visible && o.kind !== 'null' && !isAncestorHidden(o)).map(o => o.pickMesh);
+  const solids = Array.from(sceneObjects.values()).filter(o => o.visible && o.kind !== 'null' && !isAncestorHidden(o) && !isOffView(o)).map(o => o.pickMesh);
   const front = raycaster.intersectObjects(solids, false).find(h => h.object.userData.ownerId != null);
   brushOnFigure = false;
   if (!entry || (front && front.object.userData.ownerId !== entry.id)) return; // otra figura delante: tocar la elige
@@ -12963,7 +13016,7 @@ function applyCenterGuides(id) {
   if (boxA.isEmpty()) return;
   const others = [];
   sceneObjects.forEach((other, otherId) => {
-    if (otherId === id || other.kind === 'null' || other.kind === 'spline' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other)) return;
+    if (otherId === id || other.kind === 'null' || other.kind === 'spline' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other) || isOffView(other)) return;
     if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return;
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId) || isOwnCopy(otherId, id) || isBoolOperand(other)) return;
     other.mesh.updateMatrixWorld(true);
@@ -13372,6 +13425,7 @@ function animate() {
   });
 
   updateBooleans(false);
+  updateModifierView();
   updateBooleanView();
   updateStickers();
   applyXray();
