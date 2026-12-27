@@ -8,9 +8,12 @@ const enc = new TextEncoder();
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const clave = env.CLAVE || '';
-    // Sin contraseña configurada no se muestra nada
-    if (clave.length < 12) return pagina('Falta configurar la contraseña (secreto CLAVE, mínimo 12 caracteres).', 503, false);
+    // También se acepta el nombre escrito con otras mayúsculas o con espacios ("Clave ", "clave")
+    const nombre = Object.keys(env).find(k => k.trim().toUpperCase() === 'CLAVE');
+    const clave = String((nombre && env[nombre]) || '');
+    // Sin contraseña configurada no se muestra nada. El aviso dice cuál es el problema, sin revelar nada de ella.
+    if (!clave) return pagina('No llega ningún secreto llamado CLAVE a esta página.', 503, false);
+    if (clave.length < 12) return pagina('El secreto CLAVE llega, pero tiene menos de 12 caracteres.', 503, false);
 
     if (url.pathname === '/entrar' && request.method === 'POST') {
       const ip = request.headers.get('CF-Connecting-IP') || '?';
