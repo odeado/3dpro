@@ -19,6 +19,7 @@ import { initValueSteppers } from './vendor/ValueStepper.js';
 import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
 import { syncStickers, stickerGeometry, nearestVertices } from './vendor/Stickers.js';
 import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides.js';
+import { faces, inFront } from './vendor/SnapFaces.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import { createAssembly } from './vendor/Assembly.js';
@@ -4358,14 +4359,21 @@ function onHandleDrag(clientX, clientY) {
   const currentEdgePos = wa ? edgeOf(entryWorldBox(entry)) : 0;
 
   // ── Snap a borde vecino y suelo (siempre usa radio magnético real >= 16 mm con Imán ON) ──
-  const snapDist = snapEnabled ? (snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18) : 6;
+  const stretched = entryWorldBox(entry);
+  const snapDist = snapEnabled ? magnetReach(stretched.getCenter(new THREE.Vector3())) : 6;
   let nearestTargetEdge = null;
   let minRemDist = Infinity;
+  let bestScore = Infinity;
+  // "touch": la madera está justo enfrente; gana a quedar a ras de otra pieza.
+  const tryEdge = (value, touch) => {
+    const rem = Math.abs(value - currentEdgePos);
+    const score = rem + (touch && rem <= snapDist ? 0 : snapDist);
+    if (score < bestScore) { bestScore = score; minRemDist = rem; nearestTargetEdge = value; }
+  };
 
   // El suelo (Y = 0) siempre es un tope válido incluso si no hay otros objetos
   if (wa === 'y') {
-    const floorRem = Math.abs(0 - currentEdgePos);
-    if (floorRem < minRemDist) { minRemDist = floorRem; nearestTargetEdge = 0; }
+    tryEdge(0, true);
   }
 
   if (wa) sceneObjects.forEach((other, otherId) => {
@@ -4373,11 +4381,14 @@ function onHandleDrag(clientX, clientY) {
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
     if (isOwnCopy(otherId, selectedId)) return;
     other.mesh.updateMatrixWorld(true);
-    const boxB = entryWorldBox(other);
-    [boxB.min[wa], boxB.max[wa]].forEach(targetVal => {
-      const rem = Math.abs(targetVal - currentEdgePos);
-      if (rem < minRemDist) { minRemDist = rem; nearestTargetEdge = targetVal; }
+    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
+    faces(other.mesh).forEach(f => {
+      if (f.axis === wa && f.sign === -dragWorldSign && inFront(stretched, f.box, wa, -0.5)) tryEdge(f.at, true);
     });
+    const boxB = entryWorldBox(other);
+    const ahead = inFront(stretched, boxB, wa, -0.5);
+    tryEdge(boxB.min[wa], ahead && dragWorldSign === 1);
+    tryEdge(boxB.max[wa], ahead && dragWorldSign === -1);
   });
 
   let isTope = false;
@@ -4436,7 +4447,9 @@ function isOwnCopy(otherId, id) {
 }
 
 let snapPaused = false;
+const magnetHeld = new Set(); // ejes en que el imán apoyó cara con cara
 function applyLiveFurnitureSnap(id) {
+  magnetHeld.clear();
   const entry = sceneObjects.get(id);
   // Solo al mover: girando, el iman corria la pieza de su lugar.
   const boxA = entry && !snapPaused && toolMode === 'translate' ? entryWorldBox(entry) : null; // en un grupo, la caja de todo el mueble
@@ -4448,9 +4461,9 @@ function applyLiveFurnitureSnap(id) {
   // Radio magnético estilo Moblo 3D:
   // - `magnetDist`: distancia a la que "jala" y pega la cara/borde/centro (~18 mm).
   // - `nearDist`: área de detección en los otros ejes para no exigir que ya estén alineados.
-  const magnetDist = snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18;
-  const nearDist = 120;
   const centerA = boxA.getCenter(new THREE.Vector3());
+  const magnetDist = magnetReach(centerA);
+  const nearDist = 120;
 
   // Pernos, tornillos y tapones: se apoyan en la superficie, no en las cajas
   if (entry.kind === 'hardware') {
@@ -4466,15 +4479,18 @@ function applyLiveFurnitureSnap(id) {
   let bestY = null;
   let bestZ = null;
 
-  const trySnap = (axis, diff, contactBox, maxDist = magnetDist) => {
+  // Apoyarse en una cara que está enfrente gana a quedar a ras o al centro de
+  // otra pieza, aunque eso esté un poco más cerca.
+  const trySnap = (axis, diff, contactBox, maxDist = magnetDist, touch = false) => {
     const absDiff = Math.abs(diff);
     if (absDiff > maxDist) return;
+    const found = { absDiff, diff, box: contactBox, touch, score: absDiff + (touch ? 0 : magnetDist) };
     if (axis === 'x') {
-      if (!bestX || absDiff < bestX.absDiff) bestX = { absDiff, diff, box: contactBox };
+      if (!bestX || found.score < bestX.score) bestX = found;
     } else if (axis === 'y') {
-      if (!bestY || absDiff < bestY.absDiff) bestY = { absDiff, diff, box: contactBox };
+      if (!bestY || found.score < bestY.score) bestY = found;
     } else {
-      if (!bestZ || absDiff < bestZ.absDiff) bestZ = { absDiff, diff, box: contactBox };
+      if (!bestZ || found.score < bestZ.score) bestZ = found;
     }
   };
 
@@ -4482,7 +4498,7 @@ function applyLiveFurnitureSnap(id) {
   trySnap('y', boxA.min.y, new THREE.Box3(
     new THREE.Vector3(boxA.min.x, -0.5, boxA.min.z),
     new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
-  ));
+  ), magnetDist, true);
 
   // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
   sceneObjects.forEach((other, otherId) => {
@@ -4493,8 +4509,22 @@ function applyLiveFurnitureSnap(id) {
     if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
 
     other.mesh.updateMatrixWorld(true);
+
+    // Caras de verdad, también las de adentro (ahuecados, cortes de Booleano)
+    faces(other.mesh).forEach(f => {
+      const a = f.axis;
+      if (!inFront(boxA, f.box, a, -0.5)) return;
+      const gap = (f.sign > 0 ? boxA.min[a] : boxA.max[a]) - f.at;
+      if (Math.abs(gap) > magnetDist) return;
+      const guide = f.box.clone();
+      guide.min[a] = f.at - 0.5;
+      guide.max[a] = f.at + 0.5;
+      trySnap(a, gap, guide, magnetDist, true);
+    });
+
     const boxB = entryWorldBox(other);
     const centerB = boxB.getCenter(new THREE.Vector3());
+    const touchX = inFront(boxA, boxB, 'x', -0.5), touchY = inFront(boxA, boxB, 'y', -0.5), touchZ = inFront(boxA, boxB, 'z', -0.5);
 
     const nearX = (boxA.min.x <= boxB.max.x + nearDist) && (boxA.max.x >= boxB.min.x - nearDist);
     const nearY = (boxA.min.y <= boxB.max.y + nearDist) && (boxA.max.y >= boxB.min.y - nearDist);
@@ -4505,8 +4535,8 @@ function applyLiveFurnitureSnap(id) {
       const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
       const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
       const mkX = (x) => new THREE.Box3(new THREE.Vector3(x - 0.5, y0, z0), new THREE.Vector3(x + 0.5, y1, z1));
-      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x));
-      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x));
+      trySnap('x', boxA.max.x - boxB.min.x, mkX(boxB.min.x), magnetDist, touchX);
+      trySnap('x', boxA.min.x - boxB.max.x, mkX(boxB.max.x), magnetDist, touchX);
       trySnap('x', boxA.min.x - boxB.min.x, mkX(boxB.min.x));
       trySnap('x', boxA.max.x - boxB.max.x, mkX(boxB.max.x));
       trySnap('x', centerA.x - centerB.x, mkX(centerB.x), 10);
@@ -4517,8 +4547,8 @@ function applyLiveFurnitureSnap(id) {
       const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
       const z0 = Math.min(boxA.min.z, boxB.min.z), z1 = Math.max(boxA.max.z, boxB.max.z);
       const mkY = (y) => new THREE.Box3(new THREE.Vector3(x0, y - 0.5, z0), new THREE.Vector3(x1, y + 0.5, z1));
-      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y));
-      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y));
+      trySnap('y', boxA.min.y - boxB.max.y, mkY(boxB.max.y), magnetDist, touchY);
+      trySnap('y', boxA.max.y - boxB.min.y, mkY(boxB.min.y), magnetDist, touchY);
       trySnap('y', boxA.max.y - boxB.max.y, mkY(boxB.max.y));
       trySnap('y', boxA.min.y - boxB.min.y, mkY(boxB.min.y));
       trySnap('y', centerA.y - centerB.y, mkY(centerB.y), 10);
@@ -4529,8 +4559,8 @@ function applyLiveFurnitureSnap(id) {
       const x0 = Math.min(boxA.min.x, boxB.min.x), x1 = Math.max(boxA.max.x, boxB.max.x);
       const y0 = Math.min(boxA.min.y, boxB.min.y), y1 = Math.max(boxA.max.y, boxB.max.y);
       const mkZ = (z) => new THREE.Box3(new THREE.Vector3(x0, y0, z - 0.5), new THREE.Vector3(x1, y1, z + 0.5));
-      trySnap('z', boxA.max.z - boxB.min.z, mkZ(boxB.min.z));
-      trySnap('z', boxA.min.z - boxB.max.z, mkZ(boxB.max.z));
+      trySnap('z', boxA.max.z - boxB.min.z, mkZ(boxB.min.z), magnetDist, touchZ);
+      trySnap('z', boxA.min.z - boxB.max.z, mkZ(boxB.max.z), magnetDist, touchZ);
       trySnap('z', boxA.min.z - boxB.min.z, mkZ(boxB.min.z));
       trySnap('z', boxA.max.z - boxB.max.z, mkZ(boxB.max.z));
       trySnap('z', centerA.z - centerB.z, mkZ(centerB.z), 10);
@@ -4540,15 +4570,22 @@ function applyLiveFurnitureSnap(id) {
   let guideBox = null;
   // Con una flecha del gizmo solo se ajusta ese eje; los otros no se tocan.
   const free = (a) => !transform.axis || transform.axis.includes(a);
-  if (bestX && free('X')) { moveEntryWorld(entry, -bestX.diff, 0, 0); guideBox = bestX.box; }
-  if (bestY && free('Y')) { moveEntryWorld(entry, 0, -bestY.diff, 0); guideBox = bestY.box; }
-  if (bestZ && free('Z')) { moveEntryWorld(entry, 0, 0, -bestZ.diff); guideBox = bestZ.box; }
+  if (bestX && free('X')) { moveEntryWorld(entry, -bestX.diff, 0, 0); guideBox = bestX.box; if (bestX.touch) magnetHeld.add('x'); }
+  if (bestY && free('Y')) { moveEntryWorld(entry, 0, -bestY.diff, 0); guideBox = bestY.box; if (bestY.touch) magnetHeld.add('y'); }
+  if (bestZ && free('Z')) { moveEntryWorld(entry, 0, 0, -bestZ.diff); guideBox = bestZ.box; if (bestZ.touch) magnetHeld.add('z'); }
 
   if (guideBox) {
     showSnapGuide(guideBox);
   } else {
     hideSnapGuides();
   }
+}
+
+// Hasta dónde "jala" el imán: 18 mm, y más si el mueble se ve chico en
+// pantalla (unos 12 px), para no tener que apuntar fino con el lápiz.
+function magnetReach(point) {
+  const base = snapGridStep > 1 ? Math.max(16, Math.min(35, snapGridStep)) : 18;
+  return Math.max(base, Math.min(45, 12 * mmPerPixelAt(point)));
 }
 
 // --- Modo Imán (Snapping) ---
@@ -7933,6 +7970,13 @@ function saveProjectAs(name) {
 // OTRO diseño que ya tenga ese nombre.
 let openedProjectName = null;
 
+// Como estaba la escena la ultima vez que se guardo o se abrio un diseño,
+// para saber si "Nuevo proyecto" tiene que avisar antes de limpiar.
+let savedSignature = null;
+function projectSignature() {
+  return JSON.stringify([snapshotScene(), Array.from(panelEdgeBands), Array.from(panelPicks)]);
+}
+
 // Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
 // historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
 // diseño anterior, que no tiene nada que ver con este.
@@ -7947,7 +7991,27 @@ function loadProjectData(name, data, edgeBands, planchaPicks) {
   historyIndex = 0;
   updateHistoryButtons();
   frameScene();
+  savedSignature = projectSignature();
 }
+
+// Deja la escena como recien abierta la app. No toca los diseños guardados.
+function newProject() {
+  const hasContent = sceneObjects.size > 0;
+  if (hasContent && projectSignature() !== savedSignature &&
+      !confirm('Hay cambios sin guardar y se van a perder. ¿Empezar un proyecto nuevo?')) return;
+  setMode('translate');
+  loadProjectData('Mi diseño', [], [], []);
+  openedProjectName = null;
+  if (!fourViewMode) switchCameraPreset('perspective');
+  // Con la escena ya vacia no se borra el autoguardado: puede ser el trabajo
+  // anterior que todavia se esta ofreciendo recuperar.
+  if (hasContent) {
+    clearAutosave();
+    document.getElementById('recoverBar')?.classList.remove('show');
+  }
+  showToast('Proyecto nuevo', 'success');
+}
+document.getElementById('newProjectBtn')?.addEventListener('click', newProject);
 
 // --- Autoguardado (IndexedDB) ---
 // Va en IndexedDB y no en localStorage para no gastar el poco espacio de los
@@ -8007,6 +8071,7 @@ function offerAutosaveRecovery() {
     document.getElementById('recoverYesBtn').onclick = () => {
       if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
       loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks);
+      savedSignature = null; // lo recuperado todavia no esta guardado
       openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
       scheduleAutosave();
       bar.classList.remove('show');
@@ -8083,6 +8148,7 @@ saveBtn.addEventListener('click', () => {
   if (!saveProjectAs(clean)) return;
   setCurrentProjectName(clean);
   openedProjectName = clean;
+  savedSignature = projectSignature();
   clearAutosave();
   showToast(`Guardado en navegador: "${clean}"`, 'success');
 });
@@ -8279,6 +8345,7 @@ exportJsonBtn.addEventListener('click', () => {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  savedSignature = projectSignature();
   showToast(`Descargado en tu PC: "${safeFile}.3dpro"`, 'success');
 });
 
@@ -13023,6 +13090,8 @@ function applyCenterGuides(id) {
     others.push(entryWorldBox(other));
   });
   let free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+  // El centro no puede despegar ni hundir lo que el imán acaba de apoyar
+  if (snapEnabled) free = free.filter(a => !magnetHeld.has(a));
   if (entry.kind === 'hardware') {
     // Se centra sobre la cara, pero no a lo largo de su eje: quedaria hundido
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion()));

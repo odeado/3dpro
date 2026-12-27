@@ -1,14 +1,14 @@
 // Service worker: red primero con revalidación para HTML/JS (evita que quede
 // mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
 // y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
-const CACHE_NAME = 'editor3d-v99';
+const CACHE_NAME = 'editor3d-v102';
 const ASSETS = [
   './', './index.html', './main.js', './main.js?v=71',
   './vendor/three.module.js', './vendor/three.core.js',
   './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js',
   './vendor/MaterialFX.js', './vendor/SplinePresets.js', './vendor/SplinePath.js', './vendor/EditMode.js', './vendor/RigMode.js',
-  './vendor/cutting.js', './vendor/MenuGroups.js', './vendor/RoundedBoard.js', './vendor/CornerCloner.js', './vendor/Assembly.js', './vendor/Hardware.js', './vendor/Thread.js', './vendor/ValueStepper.js', './vendor/FurnitureCutList.js',
-  './vendor/ModelImport.js', './vendor/three-addons/loaders/GLTFLoader.js', './vendor/three-addons/loaders/FBXLoader.js', './vendor/three-addons/loaders/DRACOLoader.js', './vendor/three-addons/libs/meshopt_decoder.module.js', './vendor/three-addons/libs/fflate.module.js', './vendor/three-addons/curves/NURBSCurve.js', './vendor/three-addons/curves/NURBSUtils.js', './vendor/three-addons/utils/BufferGeometryUtils.js', './vendor/three-addons/utils/SkeletonUtils.js', './vendor/three-addons/libs/draco/draco_wasm_wrapper.js', './vendor/three-addons/libs/draco/draco_decoder.wasm', './vendor/Stickers.js', './vendor/SmartGuides.js', './vendor/three-addons/geometries/DecalGeometry.js',
+  './vendor/cutting.js', './vendor/MenuGroups.js', './vendor/Registro.js', './vendor/RegistroWorker.js', './vendor/RoundedBoard.js', './vendor/CornerCloner.js', './vendor/Assembly.js', './vendor/Hardware.js', './vendor/Thread.js', './vendor/ValueStepper.js', './vendor/FurnitureCutList.js',
+  './vendor/ModelImport.js', './vendor/three-addons/loaders/GLTFLoader.js', './vendor/three-addons/loaders/FBXLoader.js', './vendor/three-addons/loaders/DRACOLoader.js', './vendor/three-addons/libs/meshopt_decoder.module.js', './vendor/three-addons/libs/fflate.module.js', './vendor/three-addons/curves/NURBSCurve.js', './vendor/three-addons/curves/NURBSUtils.js', './vendor/three-addons/utils/BufferGeometryUtils.js', './vendor/three-addons/utils/SkeletonUtils.js', './vendor/three-addons/libs/draco/draco_wasm_wrapper.js', './vendor/three-addons/libs/draco/draco_decoder.wasm', './vendor/Stickers.js', './vendor/SmartGuides.js', './vendor/SnapFaces.js', './vendor/three-addons/geometries/DecalGeometry.js',
   './vendor/three-addons/OrbitControls.js', './vendor/three-addons/TransformControls.js',
   './vendor/three-addons/loaders/FontLoader.js', './vendor/three-addons/loaders/HDRLoader.js',
   './vendor/three-addons/geometries/TextGeometry.js',
