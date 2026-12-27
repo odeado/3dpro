@@ -2544,6 +2544,82 @@ function syncTransformGizmo(entry) {
   }
 }
 
+// --- Ver adentro: opacidad de piezas o grupos, solo en pantalla. No toca el
+// material (no cambia el color, el despiece ni lo que se exporta). ---
+const xrayRow = document.getElementById('xrayRow');
+const xrayInput = document.getElementById('xrayInput');
+const xrayVal = document.getElementById('xrayVal');
+
+// Opacidad que le toca a una figura: la suya, la de sus grupos y, si es una
+// copia de Simetria/Clonador, la de su original.
+function xrayOf(entry) {
+  let v = 1;
+  for (let cur = entry, guard = 0; cur && guard++ < 50; cur = cur.parentId != null ? sceneObjects.get(cur.parentId) : null) {
+    const parent = cur.parentId != null ? sceneObjects.get(cur.parentId) : null;
+    const srcId = cur.isMirrorOf != null ? cur.isMirrorOf
+      : (parent && parent.clonerChildIds && parent.clonerChildIds.includes(cur.id) ? parent.clonerSourceId : null);
+    const src = srcId != null ? sceneObjects.get(srcId) : null;
+    v = Math.min(v, cur.xray != null ? cur.xray : 1, src && src.xray != null ? src.xray : 1);
+  }
+  return v;
+}
+
+// El material transparente se pone solo mientras se dibuja el cuadro.
+const xraySwapped = [];
+function xrayMaterial(mesh, m, i, opacity) {
+  const cache = mesh.userData.xrayMats || (mesh.userData.xrayMats = []);
+  const g = cache[i] || (cache[i] = new THREE.MeshStandardMaterial({ transparent: true, depthWrite: false }));
+  if (g.map !== m.map) { g.map = m.map; g.needsUpdate = true; }
+  g.color.copy(m.color);
+  if (m.emissive) { g.emissive.copy(m.emissive); g.emissiveIntensity = m.emissiveIntensity; }
+  g.roughness = m.roughness;
+  g.metalness = m.metalness;
+  g.wireframe = m.wireframe;
+  g.side = m.side;
+  g.opacity = opacity * m.opacity;
+  return g;
+}
+function applyXray() {
+  sceneObjects.forEach(entry => {
+    const mesh = entry.mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+    const v = xrayOf(entry);
+    if (v >= 1) return;
+    const original = mesh.material;
+    xraySwapped.push([mesh, original]);
+    mesh.material = Array.isArray(original)
+      ? original.map((m, i) => xrayMaterial(mesh, m, i, v))
+      : xrayMaterial(mesh, original, 0, v);
+  });
+}
+function restoreXray() {
+  xraySwapped.forEach(([mesh, material]) => { mesh.material = material; });
+  xraySwapped.length = 0;
+}
+
+function updateXrayUI(entry) {
+  if (!xrayRow) return;
+  xrayRow.style.display = isLightKind(entry.kind) || entry.kind === 'spline' ? 'none' : '';
+  const pct = Math.round((entry.xray != null ? entry.xray : 1) * 100);
+  xrayInput.value = pct;
+  xrayVal.textContent = pct;
+}
+if (xrayInput) {
+  xrayInput.addEventListener('input', () => {
+    const v = parseInt(xrayInput.value, 10) / 100;
+    selectionIds().forEach(id => { sceneObjects.get(id).xray = v < 1 ? v : null; });
+    xrayVal.textContent = xrayInput.value;
+  });
+  xrayInput.addEventListener('change', () => { pushHistory(); });
+  document.getElementById('xrayResetBtn').addEventListener('click', () => {
+    let changed = false;
+    sceneObjects.forEach(e => { if (e.xray != null) { e.xray = null; changed = true; } });
+    xrayInput.value = 100;
+    xrayVal.textContent = 100;
+    if (changed) pushHistory();
+  });
+}
+
 function selectObject(id) {
   const gen = id != null ? generatorOfCopy(id) : null;
   if (gen != null) id = gen; // una copia no se edita suelta: se elige su Clonador/Simetria
@@ -2556,6 +2632,7 @@ function selectObject(id) {
     propsPanel.style.display = 'flex';
     if (noSelectionMsg) noSelectionMsg.style.display = 'none';
 
+    updateXrayUI(entry);
     // Update Transform & Dimensions
     updateTransformInputs();
     renderPrimParamsSection(entry);
@@ -6555,6 +6632,7 @@ function snapshotEntry(e) {
     const geometry = e._rig ? e._rig.base : e.mesh.geometry;
     const s = {
       locked: !!e.locked,
+      xray: e.xray != null ? e.xray : null,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
       name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
       px: e.mesh.position.x, py: e.mesh.position.y, pz: e.mesh.position.z,
@@ -6774,7 +6852,7 @@ function buildEntryFromSnapshot(s) {
   const entry = {
     id: s.id, kind: s.kind, mesh: built.node, pickMesh: built.pickMesh,
     visible: s.visible, parentId: s.parentId != null ? s.parentId : null,
-    sculpted, locked: !!s.locked, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
+    sculpted, xray: s.xray != null ? s.xray : null, locked: !!s.locked, name: s.name || null, collapsed: !!s.collapsed, isHairGroup: !!s.isHairGroup,
     textureDataUrl: s.textureDataUrl || null,
     matPreset: s.matPreset || null,
     matClearcoat: s.matClearcoat || 0,
@@ -7717,7 +7795,10 @@ function pickAt(clientX, clientY, rect, cam, coarse) {
     const hit = raycaster.intersectObjects(meshes, false).find(h => h.object.userData.ownerId != null);
     return hit ? hit.object.userData.ownerId : null;
   };
-  let id = cast(clientX, clientY, solids);
+  // Lo que esta "para ver adentro" se atraviesa: primero se elige lo opaco.
+  const opaque = all.filter(o => o.kind !== 'null' && xrayOf(o) >= 1).map(o => o.pickMesh);
+  let id = cast(clientX, clientY, opaque);
+  if (id == null) id = cast(clientX, clientY, solids);
   if (id == null) id = cast(clientX, clientY, marks);
   const rings = coarse ? [6, 12] : [4];
   for (let k = 0; id == null && k < rings.length; k++) {
@@ -11532,6 +11613,9 @@ const viewButtons = document.querySelectorAll('.vbtn');
 // OrbitControls que antes vivia solo dentro de setView(), para poder
 // reusarlo tambien cuando se cambia de cuadrante en modo "4 vistas".
 function useCamera(cam) {
+  // Cada camara recuerda hacia donde estaba mirando (despues de desplazarla o
+  // hacer zoom hacia el mouse), para que no se tuerza al volver a ella.
+  if (orbit.object !== cam) orbit.object.userData.target = orbit.target.clone();
   activeCamera = cam;
   orbit.object = cam;
   // OrbitControls calcula su matematica de orbita en un espacio donde
@@ -11544,7 +11628,7 @@ function useCamera(cam) {
   // raro/inestable.
   orbit._quat.setFromUnitVectors(cam.up, new THREE.Vector3(0, 1, 0));
   orbit._quatInverse.copy(orbit._quat).invert();
-  orbit.target.copy(VIEW_TARGET);
+  orbit.target.copy(cam.userData.target || VIEW_TARGET);
   // Con "enableDamping" prendido (para que orbitar se sienta suave),
   // OrbitControls NUNCA descarta de golpe el giro/paneo/zoom que quedo "en
   // el aire" al soltar el dedo (_sphericalDelta/_panOffset/_scale) -- los
@@ -11648,6 +11732,7 @@ function setView(key) {
   cam.up.set(v.up[0], v.up[1], v.up[2]);
   cam.position.set(v.pos[0], v.pos[1], v.pos[2]);
   cam.lookAt(VIEW_TARGET);
+  delete cam.userData.target; // vista recien puesta: mira al centro
 
   transform.viewport = null;
   useCamera(cam);
@@ -11763,6 +11848,29 @@ orbit._pan = function (deltaX, deltaY) {
   if (!fourViewMode) { orbitPanOriginal(deltaX, deltaY); return; }
   const r = quadrantGLRect(activeQuadrant, wrap.clientWidth, wrap.clientHeight);
   orbitPanOriginal(deltaX * (wrap.clientWidth / r.w), deltaY * (wrap.clientHeight / r.h));
+};
+
+// La rueda actua sobre la vista que esta bajo el mouse, sin tocarla antes
+// (como en Blender y Cinema 4D). Va en captura sobre #canvasWrap para elegir
+// la camara ANTES de que OrbitControls reciba la rueda en el canvas. Con un
+// boton apretado (arrastrando algo) no se cambia de vista.
+wrap.addEventListener('wheel', (e) => {
+  if (!fourViewMode || e.buttons || e.target !== renderer.domElement) return;
+  const q = quadrantAt(e.clientX, e.clientY);
+  if (q !== activeQuadrant) setActiveQuadrant(q);
+}, { capture: true, passive: true });
+
+// Zoom hacia donde apunta el mouse. OrbitControls mide el puntero contra el
+// canvas completo; en "4 vistas" hay que medirlo contra el cuadrante activo.
+orbit.zoomToCursor = true;
+const orbitZoomParamsOriginal = orbit._updateZoomParameters.bind(orbit);
+orbit._updateZoomParameters = function (x, y) {
+  if (fourViewMode) {
+    const q = quadrantRectDOM(activeQuadrant), c = renderer.domElement.getBoundingClientRect();
+    x = c.left + (x - q.left) * (c.width / q.width);
+    y = c.top + (y - q.top) * (c.height / q.height);
+  }
+  orbitZoomParamsOriginal(x, y);
 };
 
 const fourViewBtn = document.getElementById('fourViewBtn');
@@ -11992,6 +12100,7 @@ function animate() {
     entry.mesh.scale.copy(target.mesh.scale);
   });
 
+  applyXray();
   if (fourViewMode) {
     renderFourView();
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
@@ -11999,6 +12108,7 @@ function animate() {
     renderer.render(scene, activeCamera);
     updateAxisGizmo();
   }
+  restoreXray();
   tickShapes();
   updateHUDPositions();
   updateBrushCursor();
