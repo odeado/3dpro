@@ -1,4 +1,5 @@
 import * as THREE from './three.module.js';
+import { performBooleanCSG } from './CSG.js';
 
 // HERRAJES: pernos soberbios, tornillos para madera y tapones en medidas
 // reales (mm). Cada uno es una figura 'hardware' que guarda solo sus medidas
@@ -15,7 +16,6 @@ const PERNOS = [ // d nominal, entre caras, alto de cabeza, nucleo, hilos por pu
 const LARGOS_PERNO = [[1, '1"'], [1.5, '1 1/2"'], [2, '2"'], [2.5, '2 1/2"'], [3, '3"'], [4, '4"'], [5, '5"']];
 const TORNILLOS = [3, 3.5, 4, 4.5, 5, 6];
 const LARGOS_TORNILLO = [12, 16, 20, 25, 30, 35, 40, 50, 60, 70, 80];
-const TAPONES = [6, 8, 10, 12, 15, 18, 20, 25, 35];
 const COLORES = [['auto', 'Como la pieza'], ['#f2f2f0', 'Blanco'], ['#1b1b1d', 'Negro'], ['#8e9399', 'Gris'], ['#6b4226', 'Café'], ['#d9b382', 'Haya']];
 
 const TYPES = {
@@ -124,6 +124,30 @@ export function buildHardwareGeometry(hw) {
   return tornilloGeometry(hw);
 }
 
+// --- Agujeros y tapitas ---
+const WASHER = 1.4, CAP = 4; // golilla y largo de la tapita, mm
+const headHeight = (d) => pernoSpec(d).k * IN;
+const sunkDepth = (d) => WASHER + headHeight(d) + CAP + 0.4; // cuanto se esconde el perno
+const boreRadius = (d) => ((pernoSpec(d).s * IN) / Math.sqrt(3)) * 1.25 + 0.8;
+
+// El hueco que deja en la madera, con el mismo origen que la pieza
+function holeShape(hw) {
+  const r = hw.type === 'perno' ? (pernoSpec(hw.d).d * IN) / 2 + 0.2 : hw.d / 2 + 0.15;
+  const end = -hw.len - 0.5;
+  let pts, radius = r, top = 1;
+  if (hw.type === 'tornillo') {
+    radius = hw.d + 0.1; // avellanado de la cabeza plana
+    pts = [[0, end], [r, end], [r, -hw.d / 2], [radius, 0], [radius, top], [0, top]];
+  } else if (hw.sunk) {
+    radius = boreRadius(hw.d); // rebaje donde entran la cabeza y la tapita
+    top = hw.sunk + 1;
+    pts = [[0, end], [r, end], [r, 0], [radius, 0], [radius, top], [0, top]];
+  } else {
+    pts = [[0, end], [r, end], [r, top], [0, top]];
+  }
+  return { pts, box: new THREE.Box3(new THREE.Vector3(-radius, end, -radius), new THREE.Vector3(radius, top, radius)) };
+}
+
 // --- Colocacion y panel ---
 const HOLE_KINDS = ['cylinder', 'cone', 'capsule'];
 const UP = new THREE.Vector3(0, 1, 0);
@@ -133,7 +157,7 @@ export function createHardware(ctx) {
   const ray = new THREE.Raycaster(); // el del toque
   const probe = new THREE.Raycaster(); // el que recorre los agujeros
   probe.layers.enableAll(); // las piezas de adentro de un Booleano estan en otra capa
-  const choice = { type: 'tornillo', perno: { d: 0.25 * IN, len: 2 * IN }, tornillo: { d: 4, len: 30 }, tapon: { d: 0 }, color: 'auto' };
+  const choice = { type: 'tornillo', perno: { d: 0.25 * IN, len: 2 * IN }, tornillo: { d: 4, len: 30 }, color: 'auto' };
   let panel = null, touching = false;
 
   const all = () => Array.from(sceneObjects.values());
@@ -227,9 +251,157 @@ export function createHardware(ctx) {
     return box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
   }
 
+  const upOf = (e) => UP.clone().applyQuaternion(e.mesh.getWorldQuaternion(new THREE.Quaternion()));
+  // Punto de la superficie donde esta puesto (un perno con tapita queda hundido)
+  const surfaceOf = (e) => e.mesh.getWorldPosition(new THREE.Vector3()).addScaledVector(upOf(e), e.primParams.sunk || 0);
+  const isA = (e, type) => e && e.kind === 'hardware' && e.primParams && e.primParams.type === type;
+
   const occupied = (type, p) => all().some((e) => e.kind === 'hardware' && e.primParams &&
-    (e.primParams.type === 'tapon') === (type === 'tapon') &&
-    e.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(p) < 1.5);
+    (e.primParams.type === 'tapon') === (type === 'tapon') && surfaceOf(e).distanceTo(p) < 1.5);
+
+  const capOf = (perno) => {
+    const p = surfaceOf(perno);
+    return all().find((e) => isA(e, 'tapon') && surfaceOf(e).distanceTo(p) < 1.5) || null;
+  };
+
+  // Las tapitas de los pernos que estan entre "ids" (para moverlas o borrarlas juntas)
+  function capsOf(ids) {
+    const set = new Set();
+    ids.forEach((id) => ctx.subtreeIds(id).forEach((i) => set.add(i)));
+    return [...set].map((id) => sceneObjects.get(id)).filter((e) => isA(e, 'perno') && e.primParams.sunk)
+      .map(capOf).filter((c) => c && !set.has(c.id)).map((c) => c.id);
+  }
+
+  function sink(perno, depth) {
+    const up = upOf(perno), at = perno.mesh.getWorldPosition(new THREE.Vector3());
+    at.addScaledVector(up, (perno.primParams.sunk || 0) - depth);
+    perno.mesh.updateWorldMatrix(true, false);
+    perno.mesh.position.copy(perno.mesh.parent.worldToLocal(at));
+    perno.mesh.updateWorldMatrix(false, false);
+    perno.primParams = { ...perno.primParams, sunk: depth };
+  }
+
+  // Tapita sobre un perno soberbio: el perno se hunde y queda tapado
+  function cap(perno) {
+    if (capOf(perno)) return false;
+    sink(perno, sunkDepth(perno.primParams.d));
+    const p = surfaceOf(perno), up = upOf(perno);
+    probe.set(p.clone().addScaledVector(up, 1), up.clone().negate());
+    probe.far = 4;
+    const wood = all().filter((e) => solid(e) && e.kind !== 'hardware' && !ctx.isBoolOperand(e));
+    wood.forEach((e) => e.mesh.updateWorldMatrix(true, false));
+    const hit = probe.intersectObjects(wood.map((e) => e.mesh), false)[0];
+    const host = hit && wood.find((e) => e.mesh === hit.object);
+    let home = homeOf(perno);
+    const group = sceneObjects.get(home);
+    if (group && (group.name || '').toLowerCase() === TYPES.perno.group.toLowerCase()) home = homeOf(group);
+    const hw = { type: 'tapon', d: Math.round(boreRadius(perno.primParams.d) * 20) / 10, len: CAP, depth: 0 };
+    const look = TYPES.tapon;
+    ctx.addPiece(groupFor(look.group, home), {
+      hw, name: hardwareName(hw), color: colorFor(host), roughness: look.roughness, metalness: look.metalness,
+      position: p, quaternion: new THREE.Quaternion().setFromUnitVectors(UP, up)
+    });
+    ctx.refreshGenerators();
+    return true;
+  }
+
+  // Sin tapita el perno vuelve a quedar a la vista
+  function uncap(perno) {
+    const c = capOf(perno);
+    if (!c && !perno.primParams.sunk) return false;
+    if (c) ctx.remove(ctx.originalOf(c.id));
+    sink(perno, 0);
+    ctx.refreshGenerators();
+    return true;
+  }
+
+  // Los pernos elegidos (o el perno de una tapita elegida), en su original
+  function chosenPernos() {
+    const ids = new Set();
+    picked().forEach((e) => {
+      const found = isA(e, 'perno') ? e : all().find((p) => isA(p, 'perno') && p.primParams.sunk && capOf(p) === e);
+      if (found) ids.add(ctx.originalOf(found.id));
+    });
+    return [...ids].map((id) => sceneObjects.get(id)).filter((e) => isA(e, 'perno'));
+  }
+
+  function capPicked(on) {
+    const items = chosenPernos();
+    if (!items.length) { showToast('Primero elige un perno soberbio. Solo ellos llevan tapita.', 'info'); return; }
+    const done = items.filter((e) => (on ? cap(e) : uncap(e))).length;
+    if (done) ctx.finish();
+    else showToast(on ? 'Ya tienen tapita.' : 'No tienen tapita.', 'info');
+  }
+
+  // Los agujeros son solo de vista: se calculan sobre una copia de la forma y
+  // se muestran al dibujar y al exportar. La pieza y sus medidas no cambian,
+  // y el agujero sigue al tornillo si se mueve o se borra.
+  const cache = new Map(); // id de la pieza -> { key, base, geo, next }
+  const swapped = [];
+
+  function drill(force) {
+    const holes = all().filter((e) => e.kind === 'hardware' && e.primParams && e.primParams.type !== 'tapon' &&
+      e.visible && !ctx.isAncestorHidden(e)).map((e) => {
+      e.mesh.updateWorldMatrix(true, false);
+      const shape = holeShape(e.primParams);
+      // un poco mas chica, para no perforar lo que solo lo toca
+      const box = shape.box.clone().applyMatrix4(e.mesh.matrixWorld).expandByScalar(-0.3);
+      return { e, shape, box, key: JSON.stringify(e.primParams) + e.mesh.matrixWorld.elements.map((v) => v.toFixed(3)) };
+    });
+    const live = new Set();
+    if (holes.length) {
+      all().forEach((e) => {
+        if (e.kind === 'hardware' || e.kind === 'model' || !solid(e) || ctx.isBoolOperand(e) || Array.isArray(e.mesh.material)) return;
+        const geo = e.mesh.geometry;
+        if (!geo.boundingBox) geo.computeBoundingBox();
+        e.mesh.updateWorldMatrix(true, false);
+        const box = geo.boundingBox.clone().applyMatrix4(e.mesh.matrixWorld);
+        const mine = holes.filter((h) => h.box.intersectsBox(box));
+        if (!mine.length) return;
+        const source = ctx.sourceGeometry(e);
+        if ((source.index || source.attributes.position).count > 24000) return; // demasiado detalle para calcular
+        live.add(e.id);
+        const key = `${geo.uuid}:${geo.attributes.position.version}:${e.mesh.matrixWorld.elements.map((v) => v.toFixed(3))}|${mine.map((h) => h.key).join('|')}`;
+        const old = cache.get(e.id);
+        const now = performance.now();
+        if (old && (old.key === key || (!force && now < old.next))) return;
+        const inverse = e.mesh.matrixWorld.clone().invert();
+        let acc = source.clone();
+        mine.forEach((h) => {
+          const lathed = new THREE.LatheGeometry(h.shape.pts.map(([x, y]) => new THREE.Vector2(x, y)), 20);
+          const a = new THREE.Mesh(acc), b = new THREE.Mesh(lathed);
+          a.matrixAutoUpdate = b.matrixAutoUpdate = false;
+          b.matrix.multiplyMatrices(inverse, h.e.mesh.matrixWorld);
+          const out = performBooleanCSG(a, b, 'subtract');
+          lathed.dispose();
+          if (out && out.attributes.position.count >= 3) { acc.dispose(); acc = out; }
+        });
+        if (old) old.geo.dispose();
+        cache.set(e.id, { key, base: geo, geo: acc, next: performance.now() + (performance.now() - now) * 3 });
+      });
+    }
+    cache.forEach((c, id) => { if (!live.has(id)) { c.geo.dispose(); cache.delete(id); } });
+  }
+
+  function showHoles() {
+    cache.forEach((c, id) => {
+      const e = sceneObjects.get(id);
+      if (!e || e.mesh.geometry !== c.base) return;
+      swapped.push([e.mesh, c.base]);
+      e.mesh.geometry = c.geo;
+    });
+  }
+
+  function hideHoles() {
+    while (swapped.length) { const [mesh, geo] = swapped.pop(); mesh.geometry = geo; }
+  }
+
+  // Para exportar: el archivo sale con los agujeros
+  function withHoles(fn) {
+    drill(true);
+    showHoles();
+    try { return fn(); } finally { hideHoles(); }
+  }
 
   function groupFor(name, parentId) {
     const found = all().find((e) => e.kind === 'null' && !ctx.isGenerator(e) && ctx.generatorOfCopy(e.id) == null &&
@@ -244,18 +416,14 @@ export function createHardware(ctx) {
     return mat && mat.color ? mat.color.getHex() : TYPES.tapon.color;
   }
 
-  function paramsFor(type, mouth) {
-    if (type !== 'tapon') return { type, d: choice[type].d, len: choice[type].len, depth: mouth.depth || 0 };
-    const d = choice.tapon.d || (mouth.r ? Math.round(mouth.r * 20) / 10 : 10);
-    return { type, d, len: Math.max(5, Math.min(10, d * 0.8)), depth: mouth.depth || 0 };
-  }
+  const paramsFor = (type, mouth) => ({ type, d: choice[type].d, len: choice[type].len, depth: mouth.depth || 0 });
 
-  function place(mouth, home, colorHost) {
+  function place(mouth, home) {
     const type = choice.type;
     if (occupied(type, mouth.p)) return false;
     const hw = paramsFor(type, mouth);
     const look = TYPES[type];
-    const color = type === 'tapon' ? colorFor(colorHost || mouth.host) : look.color;
+    const color = look.color;
     const group = groupFor(look.group, home);
     ctx.addPiece(group, {
       hw, name: hardwareName(hw), color, roughness: look.roughness, metalness: look.metalness,
@@ -286,8 +454,8 @@ export function createHardware(ctx) {
         if (hole.center.clone().sub(middle).dot(n) < 0) n.negate();
         mouths = [{ p: hole.center.clone().addScaledVector(n, hole.length / 2), n, r: hole.radius, depth: 0, host: null }];
       }
-      if (choice.type !== 'tapon' && mouths.length > 1) mouths = [mouths.slice().sort((a, b) => out(b) - out(a))[0]];
-      mouths.forEach((m) => { if (place(m, hole.home, hole.hostColor)) done++; else taken++; });
+      if (mouths.length > 1) mouths = [mouths.slice().sort((a, b) => out(b) - out(a))[0]];
+      mouths.forEach((m) => { if (place(m, hole.home)) done++; else taken++; });
     });
     if (!done) {
       showToast(taken ? 'Esos agujeros ya tienen su pieza.' : 'Esos cilindros no salen a la superficie de ninguna pieza.', 'info');
@@ -306,6 +474,21 @@ export function createHardware(ctx) {
     const hit = ray.intersectObjects(shown.map((e) => e.mesh), false)[0];
     if (!hit) return true;
     const entry = shown.find((e) => e.mesh === hit.object);
+    if (choice.type === 'tapon') {
+      // Tocar un perno soberbio (o su tapita) se la pone o se la saca
+      let perno = isA(entry, 'perno') ? entry : all().find((p) => isA(p, 'perno') &&
+        (isA(entry, 'tapon') ? p.primParams.sunk && capOf(p) === entry : ray.ray.distanceToPoint(surfaceOf(p)) < boreRadius(p.primParams.d) &&
+          surfaceOf(p).sub(ray.ray.origin).dot(ray.ray.direction) <= hit.distance + 2));
+      if (!perno) {
+        if (entry.kind === 'hardware') return false;
+        showToast('La tapita va sobre un perno soberbio: toca uno.', 'info');
+        return true;
+      }
+      perno = sceneObjects.get(ctx.originalOf(perno.id));
+      if (capOf(perno)) uncap(perno); else cap(perno);
+      ctx.finish();
+      return true;
+    }
     if (entry.kind === 'hardware') return false; // tocar uno puesto lo elige
 
     // Si se toco un agujero (o muy cerca), va centrado en el
@@ -326,9 +509,56 @@ export function createHardware(ctx) {
       if (n.dot(ray.ray.direction) > 0) n.negate();
       best = { mouth: { p: hit.point.clone(), n, r: 0, depth: 0, host: entry }, home: homeOf(entry), color: entry };
     }
-    if (place(best.mouth, best.home, best.color)) ctx.finish();
+    if (place(best.mouth, best.home)) ctx.finish();
     else showToast('Ahí ya hay una.', 'info');
     return true;
+  }
+
+  // Iman de un herraje: se apoya en la superficie de verdad (tambien dentro del
+  // corte de un Booleano), no en la caja de la pieza. free: ejes que se pueden
+  // mover; reach: desde cuantos mm "jala". Devuelve el punto de apoyo o null.
+  function seat(entry, free, reach) {
+    const mesh = entry.mesh;
+    mesh.updateWorldMatrix(true, false);
+    const at = mesh.getWorldPosition(new THREE.Vector3());
+    const turn = mesh.getWorldQuaternion(new THREE.Quaternion());
+    const up = UP.clone().applyQuaternion(turn);
+    const sunk = (entry.primParams && entry.primParams.sunk) || 0;
+    at.addScaledVector(up, sunk);
+    const wood = all().filter((e) => e !== entry && e.kind !== 'hardware' && solid(e) && !ctx.isBoolOperand(e));
+    wood.forEach((e) => e.mesh.updateWorldMatrix(true, false));
+    const meshes = wood.map((e) => e.mesh);
+    // Superficies que miran contra "dir" a menos de "far" mm del punto
+    const facing = (dir, far) => {
+      probe.set(at.clone().addScaledVector(dir, -far), dir);
+      probe.far = far * 2;
+      return probe.intersectObjects(meshes, false).map((h) => ({
+        gap: h.distance - far, point: h.point,
+        n: h.face.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld))
+      })).filter((h) => h.n.dot(dir) < -0.7);
+    };
+    // Si ya esta apoyado, resbala por esa cara y no se da vuelta en los cantos
+    const held = facing(up.clone().negate(), 2).length > 0;
+    let best = null;
+    free.forEach((axis) => [1, -1].forEach((s) => {
+      const dir = new THREE.Vector3();
+      dir[axis] = s;
+      facing(dir, reach).forEach((h) => {
+        const same = h.n.dot(up) > 0.9;
+        if (held && !same) return;
+        const score = Math.abs(h.gap) + (same ? 0 : 6);
+        if (!best || score < best.score) best = { ...h, dir, same, score };
+      });
+    }));
+    if (!best) return null;
+    const to = at.clone().addScaledVector(best.dir, best.gap);
+    mesh.position.copy(mesh.parent.worldToLocal(to.clone().addScaledVector(best.same ? up : best.n, -sunk)));
+    if (!best.same) {
+      const world = new THREE.Quaternion().setFromUnitVectors(up, best.n).multiply(turn);
+      mesh.quaternion.copy(mesh.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
+    }
+    mesh.updateWorldMatrix(false, false);
+    return to;
   }
 
   const picked = () => {
@@ -342,25 +572,36 @@ export function createHardware(ctx) {
     const items = picked();
     if (!items.length) { showToast('Primero elige las piezas que quieres cambiar.', 'info'); return; }
     items.forEach((e) => {
+      if (!sceneObjects.has(e.id)) return;
       const old = e.primParams, type = choice.type;
-      const hw = paramsFor(type, { r: old.d / 2, depth: old.depth });
-      const look = TYPES[type];
-      const color = type !== 'tapon' ? look.color : (choice.color !== 'auto' ? colorFor(null) : null);
+      if (type === 'tapon') {
+        // solo cambia el color de las tapitas elegidas
+        if (old.type === 'tapon' && choice.color !== 'auto') ctx.restyle(e, { color: colorFor(null), roughness: TYPES.tapon.roughness, metalness: 0 });
+        return;
+      }
+      if (old.type === 'tapon') return;
+      const capped = old.type === 'perno' && capOf(e);
+      if (old.sunk) uncap(e);
+      const hw = paramsFor(type, { depth: old.depth });
       e.primParams = hw;
       e.name = hardwareName(hw);
-      ctx.restyle(e, { color: color != null ? color : (old.type === 'tapon' ? null : TYPES.tapon.color), roughness: look.roughness, metalness: look.metalness });
+      ctx.restyle(e, TYPES[type]);
+      if (capped && type === 'perno') cap(e);
     });
     ctx.save();
   }
 
   // Lo pasa al otro lado del agujero, mirando hacia alla
   function flipPicked() {
-    const items = picked();
-    if (!items.length) { showToast('Primero elige las piezas que quieres voltear.', 'info'); return; }
+    const items = picked().filter((e) => e.primParams.type !== 'tapon');
+    if (!items.length) { showToast('Primero elige los pernos o tornillos que quieres voltear.', 'info'); return; }
     items.forEach((e) => {
+      const capped = e.primParams.type === 'perno' && capOf(e);
+      if (e.primParams.sunk) uncap(e);
       const up = UP.clone().applyQuaternion(e.mesh.quaternion);
       e.mesh.position.addScaledVector(up, -(e.primParams.depth || 0));
       e.mesh.rotateX(Math.PI);
+      if (capped) cap(e);
     });
     ctx.save();
   }
@@ -395,12 +636,12 @@ export function createHardware(ctx) {
       fields.push(select('Grosor', TORNILLOS.map((d) => [d, `${num(d)} mm`]), choice.tornillo.d, (v) => { choice.tornillo.d = +v; }));
       fields.push(select('Largo', LARGOS_TORNILLO.map((l) => [l, `${l} mm`]), choice.tornillo.len, (v) => { choice.tornillo.len = +v; }));
     } else {
-      fields.push(select('Agujero', [[0, 'Automático'], ...TAPONES.map((d) => [d, `${d} mm`])], choice.tapon.d, (v) => { choice.tapon.d = +v; }));
+      fields.push(el('small', { textContent: 'Solo los pernos soberbios llevan tapita. Tú eliges cuáles.' }));
       fields.push(select('Color', COLORES, choice.color, (v) => { choice.color = v; }));
     }
-    const touch = button(touching ? '✋ Dejar de poner' : '👆 Tocar donde poner', () => {
+    const touch = button(touching ? '✋ Dejar de poner' : t === 'tapon' ? '👆 Tocar un perno' : '👆 Tocar donde poner', () => {
       touching = !touching;
-      if (touching) { ctx.deselect(); showToast('Toca la madera o un agujero para poner.', 'info'); }
+      if (touching) { ctx.deselect(); showToast(t === 'tapon' ? 'Toca un perno para ponerle o sacarle la tapita.' : 'Toca la madera o un agujero para poner.', 'info'); }
       render();
     }, touching ? 'on' : '');
     const close = button('✕', hide, 'close');
@@ -408,9 +649,11 @@ export function createHardware(ctx) {
     panel.replaceChildren(
       el('header', {}, el('b', { textContent: 'Herrajes' }), close),
       ...fields,
-      button('⚡ Poner en los agujeros', fillHoles),
-      touch,
-      el('footer', {}, button('Cambiar elegidos', changePicked), button('Voltear', flipPicked))
+      ...(t === 'tapon'
+        ? [button('Poner tapita a los elegidos', () => capPicked(true)), button('Quitar tapita', () => capPicked(false)), touch,
+          el('footer', {}, button('Cambiar color', changePicked))]
+        : [button('⚡ Poner en los agujeros', fillHoles), touch,
+          el('footer', {}, button('Cambiar elegidos', changePicked), button('Voltear', flipPicked))])
     );
   }
 
@@ -444,5 +687,5 @@ export function createHardware(ctx) {
 
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && touching) { touching = false; render(); } });
 
-  return { open, hide, tap };
+  return { open, hide, tap, seat, capsOf, drill, showHoles, hideHoles, withHoles };
 }

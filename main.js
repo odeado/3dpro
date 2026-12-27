@@ -1839,6 +1839,7 @@ function removeSubtree(rootId) {
 }
 
 function deleteEntries(ids) {
+  ids = ids.concat(hardware.capsOf(ids)); // la tapita se va con su perno
   const units = wholeUnits(ids);
   const free = units.filter(id => !isLocked(sceneObjects.get(id)));
   if (free.length < units.length) showToast('Hay piezas bloqueadas: desbloquealas con el candado para borrarlas.', 'info');
@@ -4404,6 +4405,15 @@ function applyLiveFurnitureSnap(id) {
   const nearDist = 120;
   const centerA = boxA.getCenter(new THREE.Vector3());
 
+  // Pernos, tornillos y tapones: se apoyan en la superficie, no en las cajas
+  if (entry.kind === 'hardware') {
+    const free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+    const at = hardware.seat(entry, free, magnetDist);
+    if (at) showSnapGuide(new THREE.Box3().setFromCenterAndSize(at, new THREE.Vector3(10, 10, 10)));
+    else hideSnapGuides();
+    return;
+  }
+
   // Busca el ajuste MÁS CERCANO por eje (contacto cara-cara, bordes a ras y centros).
   let bestX = null; // { absDiff, diff, box }
   let bestY = null;
@@ -4538,13 +4548,15 @@ let rulerDragStartPos = null;
 let multiDrag = null;
 function startMultiDrag() {
   multiDrag = null;
-  if (multiSelectedIds.size < 2 || selectedId == null) return;
+  if (selectedId == null) return;
+  const caps = hardware.capsOf(selectionIds()); // van con su perno
+  if (multiSelectedIds.size < 2 && !caps.length) return;
   if (toolMode !== 'translate' && toolMode !== 'rotate') return;
   const active = sceneObjects.get(selectedId);
   active.mesh.updateWorldMatrix(true, false);
   multiDrag = {
     inv: active.mesh.matrixWorld.clone().invert(),
-    others: dropNested(selectionIds())
+    others: dropNested(selectionIds().concat(caps))
       .filter(id => id !== selectedId && !isDescendantOf(selectedId, id) && !isLocked(sceneObjects.get(id)))
       .map(id => {
         const mesh = sceneObjects.get(id).mesh;
@@ -8058,7 +8070,8 @@ exportBtn.addEventListener('click', () => {
 });
 
 // --- Exportar 3D OBJ ---
-function exportToOBJ() {
+function exportToOBJ() { return hardware.withHoles(exportToOBJDrilled); }
+function exportToOBJDrilled() {
   let output = `# Exportado desde 3DPro Editor\n# Fecha: ${new Date().toLocaleString()}\n\n`;
   let vertexOffset = 1;
   let normalOffset = 1;
@@ -8145,7 +8158,8 @@ function formatByteSize(bytes) {
   return bytes + ' B';
 }
 
-function exportToFBX() {
+function exportToFBX() { return hardware.withHoles(exportToFBXDrilled); }
+function exportToFBXDrilled() {
   const { bytes, exportedCount } = exportSceneToFBXBinary(new Map([...sceneObjects].filter(([, e]) => !isBoolOperand(e))), {
     getLabel: (e) => getOutlinerDisplayName(e),
     isLightKind
@@ -8168,7 +8182,8 @@ function exportToFBX() {
 
 if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 
-function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
+function exportToGLB(...args) { return hardware.withHoles(() => exportToGLBDrilled(...args)); }
+function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
   rigExportCache.clear();
   const shown = [...objects].filter(([, e]) => !isBoolOperand(e));
@@ -12954,7 +12969,12 @@ function applyCenterGuides(id) {
     other.mesh.updateMatrixWorld(true);
     others.push(entryWorldBox(other));
   });
-  const free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+  let free = ['x', 'y', 'z'].filter(a => !transform.axis || transform.axis.includes(a.toUpperCase()));
+  if (entry.kind === 'hardware') {
+    // Se centra sobre la cara, pero no a lo largo de su eje: quedaria hundido
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion()));
+    free = free.filter(a => Math.abs(up[a]) < 0.7);
+  }
   const px = mmPerPixelAt(boxA.getCenter(new THREE.Vector3()));
   const found = findCenters(boxA, others, free, (COARSE_POINTER ? 14 : 9) * px);
   const move = new THREE.Vector3();
@@ -13355,6 +13375,7 @@ function animate() {
   updateBooleanView();
   updateStickers();
   applyXray();
+  hardware.drill(); // agujeros bajo tornillos y pernos (antes de que Armado mueva las piezas)
   assembly.apply();
   if (fourViewMode) {
     renderFourView();
@@ -13455,6 +13476,8 @@ const hardware = createHardware({
   deselect: () => selectMany([]),
   save: () => { renderLayerList(); if (selectedId != null) selectObject(selectedId); pushHistory(); },
   finish: () => { selectMany([]); renderLayerList(); pushHistory(); },
+  originalOf,
+  remove: (id) => removeSubtree(id),
   addGroup: (name, parentId) => {
     const built = buildObject('null');
     const id = objIdCounter++;
@@ -13485,6 +13508,8 @@ const hardware = createHardware({
     mat.metalness = look.metalness;
   }
 });
+scene.onBeforeRender = () => hardware.showHoles();
+scene.onAfterRender = () => hardware.hideHoles();
 animate();
 
 syncCanvasTop(); // deja el alto del canvas acorde a la barra de arriba (2 o 3 filas) y los limites de orthoCam listos
