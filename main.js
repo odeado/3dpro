@@ -13531,6 +13531,7 @@ const hardware = createHardware({
   save: () => { renderLayerList(); if (selectedId != null) selectObject(selectedId); pushHistory(); },
   finish: () => { selectMany([]); renderLayerList(); pushHistory(); },
   originalOf,
+  reselect: (ids) => selectMany(ids),
   remove: (id) => removeSubtree(id),
   addGroup: (name, parentId) => {
     const built = buildObject('null');

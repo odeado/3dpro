@@ -157,7 +157,7 @@ export function createHardware(ctx) {
   const ray = new THREE.Raycaster(); // el del toque
   const probe = new THREE.Raycaster(); // el que recorre los agujeros
   probe.layers.enableAll(); // las piezas de adentro de un Booleano estan en otra capa
-  const choice = { type: 'tornillo', perno: { d: 0.25 * IN, len: 2 * IN }, tornillo: { d: 4, len: 30 }, color: 'auto' };
+  const choice = { type: 'tornillo', perno: { d: 0.25 * IN, len: 2 * IN }, tornillo: { d: 4, len: 30 }, color: 'auto', perJoint: 0 };
   let panel = null, touching = false;
 
   const all = () => Array.from(sceneObjects.values());
@@ -440,10 +440,11 @@ export function createHardware(ctx) {
 
   const paramsFor = (type, mouth) => ({ type, d: choice[type].d, len: choice[type].len, depth: mouth.depth || 0 });
 
-  function place(mouth, home) {
+  function place(mouth, home, joint) {
     const type = choice.type;
     if (occupied(type, mouth.p)) return false;
     const hw = paramsFor(type, mouth);
+    if (joint) hw.joint = joint; // entre que dos piezas va, para poder rehacer la union
     const look = TYPES[type];
     const color = look.color;
     const group = groupFor(look.group, home);
@@ -605,6 +606,7 @@ export function createHardware(ctx) {
       const capped = old.type === 'perno' && capOf(e);
       if (old.sunk) uncap(e);
       const hw = paramsFor(type, { depth: old.depth });
+      if (old.joint) hw.joint = old.joint;
       e.primParams = hw;
       e.name = hardwareName(hw);
       ctx.restyle(e, TYPES[type]);
@@ -626,6 +628,204 @@ export function createHardware(ctx) {
       if (capped) cap(e);
     });
     ctx.save();
+  }
+
+  // --- Unir: busca que piezas tocan a la elegida y reparte pernos en la union ---
+  const isGlass = (e) => /vidrio|cristal/i.test(e.name || '') || (e.matTransmission || 0) > 0;
+
+  // Donde se tocan dos piezas. Se recorren con rayos paralelos a cada eje de la
+  // primera, asi valen tambien las esquinas redondeadas, los cortes y las caras
+  // de adentro. TOUCH: separacion o encaje que todavia cuenta como tocarse.
+  const TOUCH = 2.5;
+  function contacts(a, b) {
+    const frame = a.e.mesh.getWorldQuaternion(new THREE.Quaternion());
+    const lo = [0, 1, 2].map((k) => Math.max(a.box.min.getComponent(k), b.box.min.getComponent(k)));
+    const hi = [0, 1, 2].map((k) => Math.min(a.box.max.getComponent(k), b.box.max.getComponent(k)));
+    const found = [];
+    for (let k = 0; k < 3; k++) {
+      const i = (k + 1) % 3, j = (k + 2) % 3;
+      if (hi[i] - lo[i] < 4 || hi[j] - lo[j] < 4 || hi[k] - lo[k] < -TOUCH) continue;
+      const count = [i, j].map((x) => Math.min(48, Math.max(4, Math.ceil((hi[x] - lo[x]) / 3))));
+      const step = [(hi[i] - lo[i]) / count[0], (hi[j] - lo[j]) / count[1]];
+      const from = Math.min(a.box.min.getComponent(k), b.box.min.getComponent(k)) - 5;
+      const dir = new THREE.Vector3().setComponent(k, 1).applyQuaternion(frame);
+      const origin = new THREE.Vector3();
+      // Tramos macizos de una pieza a lo largo del rayo
+      const spans = (mesh) => {
+        const t = [];
+        probe.intersectObject(mesh, false).forEach((h) => { if (!t.length || h.distance - t[t.length - 1] > 0.05) t.push(h.distance); });
+        const out = [];
+        for (let n = 0; n + 1 < t.length; n += 2) out.push([from + t[n], from + t[n + 1]]);
+        return out;
+      };
+      const samples = [];
+      for (let p = 0; p < count[0]; p++) {
+        for (let q = 0; q < count[1]; q++) {
+          const u = lo[i] + (p + 0.5) * step[0], v = lo[j] + (q + 0.5) * step[1];
+          origin.setComponent(k, from).setComponent(i, u).setComponent(j, v).applyQuaternion(frame);
+          probe.set(origin, dir);
+          probe.far = Infinity;
+          const sa = spans(a.probeMesh);
+          if (!sa.length) continue;
+          spans(b.probeMesh).forEach(([b0, b1]) => sa.forEach(([a0, a1]) => {
+            // side +1: la segunda pieza esta hacia adelante de la primera
+            const side = Math.abs(a1 - b0) <= TOUCH ? 1 : (Math.abs(b1 - a0) <= TOUCH ? -1 : 0);
+            if (!side) return;
+            const w = side > 0 ? a1 : a0;
+            samples.push({ p, q, u, v, w, side, ta: a1 - a0, tb: b1 - b0, farA: side > 0 ? a0 : a1, farB: side > 0 ? b1 : b0 });
+          }));
+        }
+      }
+      // Cada zona de contacto seguida es una union
+      const left = new Set(samples);
+      const at = new Map();
+      samples.forEach((s) => { const key = `${s.p},${s.q}`; if (!at.has(key)) at.set(key, []); at.get(key).push(s); });
+      samples.forEach((first) => {
+        if (!left.delete(first)) return;
+        const zone = [first];
+        for (let n = 0; n < zone.length; n++) {
+          const s = zone[n];
+          for (let dp = -1; dp <= 1; dp++) {
+            for (let dq = -1; dq <= 1; dq++) {
+              (at.get(`${s.p + dp},${s.q + dq}`) || []).forEach((o) => {
+                if (o.side === s.side && Math.abs(o.w - s.w) < 2 && left.delete(o)) zone.push(o);
+              });
+            }
+          }
+        }
+        found.push({ a, b, k, i, j, step, frame, zone });
+      });
+    }
+    return found;
+  }
+
+  const middle = (list) => list.slice().sort((x, y) => x - y)[Math.floor(list.length / 2)];
+
+  // Puntos de la union: repartidos a lo largo y centrados en el ancho
+  function spots(joint, perJoint) {
+    const { zone, step } = joint;
+    const span = (key, size) => Math.max(...zone.map((s) => s[key])) - Math.min(...zone.map((s) => s[key])) + size;
+    const along = span('u', step[0]) >= span('v', step[1]) ? 'u' : 'v';
+    const across = along === 'u' ? 'v' : 'u';
+    const size = along === 'u' ? step[0] : step[1];
+    const length = span(along, size);
+    if (length < 8 || zone.length < 4) return []; // una puntita suelta no es union
+    const start = Math.min(...zone.map((s) => s[along])) - size / 2;
+    const n = perJoint || (length < 100 ? 1 : (length <= 450 ? 2 : Math.ceil(length / 300) + 1));
+    const margin = Math.min(50, length * 0.15);
+    const out = [];
+    for (let m = 0; m < n; m++) {
+      const want = start + (n === 1 ? length / 2 : margin + (m * (length - 2 * margin)) / (n - 1));
+      const near = Math.min(...zone.map((s) => Math.abs(s[along] - want)));
+      const column = zone.filter((s) => Math.abs(s[along] - want) < near + size * 0.5);
+      const center = column.reduce((sum, s) => sum + s[across], 0) / column.length;
+      const best = column.reduce((x, y) => (Math.abs(y[across] - center) < Math.abs(x[across] - center) ? y : x));
+      out.push({ ...best, [along]: near <= size ? want : best[along], [across]: center });
+    }
+    return out;
+  }
+
+  function joinPicked() {
+    if (choice.type === 'tapon') return;
+    const before = ctx.selectionIds();
+    const chosen = new Set();
+    before.forEach((id) => ctx.subtreeIds(id).forEach((i) => chosen.add(i)));
+    const wood = all().filter((e) => solid(e) && e.kind !== 'hardware' && e.kind !== 'model' && !ctx.isBoolOperand(e) && !isGlass(e));
+    const picks = new Set(wood.filter((e) => chosen.has(e.id)).map((e) => ctx.originalOf(e.id)));
+    if (!picks.size) { showToast('Primero elige la pieza donde van (toca una tabla).', 'info'); return; }
+
+    const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+    const frames = new Map(); // caja de cada pieza vista desde los ejes de otra
+    const prepare = (e, turn) => {
+      e.mesh.updateWorldMatrix(true, false);
+      const geo = ctx.sourceGeometry(e);
+      const probeMesh = new THREE.Mesh(geo, material);
+      probeMesh.matrixAutoUpdate = false;
+      probeMesh.matrixWorld.copy(e.mesh.matrixWorld);
+      const key = `${e.id}|${turn.toArray().map((v) => v.toFixed(3))}`;
+      if (!frames.has(key)) {
+        const m = new THREE.Matrix4().makeRotationFromQuaternion(turn).invert().multiply(e.mesh.matrixWorld);
+        const box = new THREE.Box3(), v = new THREE.Vector3();
+        for (let n = 0; n < geo.attributes.position.count; n++) box.expandByPoint(v.fromBufferAttribute(geo.attributes.position, n).applyMatrix4(m));
+        frames.set(key, box);
+      }
+      return { e, probeMesh, box: frames.get(key) };
+    };
+    const seen = new Set(), joints = [];
+    // primero las originales: lo de una Simetria aparece solo en sus copias
+    wood.filter((e) => picks.has(ctx.originalOf(e.id)))
+      .sort((x, y) => (ctx.generatorOfCopy(x.id) != null) - (ctx.generatorOfCopy(y.id) != null))
+      .forEach((first) => {
+        first.mesh.updateWorldMatrix(true, false);
+        const turn = first.mesh.getWorldQuaternion(new THREE.Quaternion());
+        const a = prepare(first, turn);
+        wood.forEach((other) => {
+          const pair = [first.id, other.id].sort((x, y) => x - y).join(':');
+          if (other === first || seen.has(pair)) return;
+          seen.add(pair);
+          const b = prepare(other, turn);
+          if (a.box.clone().expandByScalar(TOUCH).intersectsBox(b.box)) joints.push(...contacts(a, b));
+        });
+      });
+    material.dispose();
+
+    // Todo se calcula antes de cambiar la escena
+    const type = choice.type, len = choice[type].len;
+    const plan = [];
+    let short = 0, through = 0;
+    joints.forEach((joint) => {
+      const points = spots(joint, choice.perJoint);
+      if (!points.length) return;
+      // Atraviesa la pieza mas delgada en esa direccion y entra en la otra
+      const ta = middle(points.map((s) => s.ta)), tb = middle(points.map((s) => s.tb));
+      const first = ta <= tb + 0.5;
+      const passing = first ? joint.a.e : joint.b.e, other = first ? joint.b.e : joint.a.e;
+      const thick = first ? ta : tb;
+      if (thick > len - 4) { short++; return; }
+      if ((first ? tb : ta) + thick < len) through++;
+      const key = [ctx.originalOf(passing.id), ctx.originalOf(other.id)].sort((x, y) => x - y).join(':');
+      points.forEach((s) => {
+        const at = new THREE.Vector3().setComponent(joint.k, first ? s.farA : s.farB)
+          .setComponent(joint.i, s.u).setComponent(joint.j, s.v).applyQuaternion(joint.frame);
+        const out = new THREE.Vector3().setComponent(joint.k, first ? -s.side : s.side).applyQuaternion(joint.frame);
+        plan.push({ key, home: homeOf(passing), mouth: { p: at, n: out, depth: 0 } });
+      });
+    });
+    if (!plan.length) {
+      showToast(short ? 'Son muy cortos para atravesar esa pieza: elige un largo mayor.'
+        : 'No encontré piezas tocando la elegida (deben quedar pegadas).', 'info');
+      return;
+    }
+
+    // Si esas uniones ya tenian, se reemplazan (asi se cambia cantidad o medida)
+    const keys = new Set(plan.map((s) => s.key));
+    const capped = new Set();
+    const old = all().filter((e) => e.kind === 'hardware' && keys.has(e.primParams.joint)).map((e) => ctx.originalOf(e.id));
+    new Set(old).forEach((id) => {
+      const e = sceneObjects.get(id);
+      if (!e) return;
+      const c = e.primParams.sunk && capOf(e);
+      if (c) { capped.add(e.primParams.joint); ctx.remove(ctx.originalOf(c.id)); }
+      ctx.remove(id);
+    });
+    if (old.length) ctx.refreshGenerators();
+
+    let done = 0;
+    const used = new Set();
+    plan.forEach((s) => {
+      if (place(s.mouth, s.home, s.key)) { done++; used.add(s.key); }
+    });
+    if (type === 'perno' && capped.size) {
+      all().filter((e) => isA(e, 'perno') && capped.has(e.primParams.joint) && ctx.generatorOfCopy(e.id) == null).forEach(cap);
+    }
+    ctx.finish();
+    ctx.reselect(before.filter((id) => sceneObjects.has(id)));
+    const what = type === 'perno' ? (done === 1 ? 'perno' : 'pernos') : (done === 1 ? 'tornillo' : 'tornillos');
+    let note = `Listo: ${done} ${what} en ${used.size} ${used.size === 1 ? 'unión' : 'uniones'}.`;
+    if (!done) note = 'Esas uniones ya tienen los suyos.';
+    if (short) note += ` En ${short} no alcanzan: falta largo.`;
+    if (through) note += ' Ojo: en alguna la punta sale por el otro lado.';
+    showToast(note, done ? 'success' : 'info');
   }
 
   // --- Panel ---
@@ -674,7 +874,9 @@ export function createHardware(ctx) {
       ...(t === 'tapon'
         ? [button('Poner tapita a los elegidos', () => capPicked(true)), button('Quitar tapita', () => capPicked(false)), touch,
           el('footer', {}, button('Cambiar color', changePicked))]
-        : [button('⚡ Poner en los agujeros', fillHoles), touch,
+        : [select('Por unión', [[0, 'Automático'], ...[1, 2, 3, 4, 5, 6].map((n) => [n, String(n)])], choice.perJoint, (v) => { choice.perJoint = +v; }),
+          button('🔗 Unir la pieza elegida', () => { touching = false; render(); joinPicked(); }, 'main'),
+          button('⚡ Poner en los agujeros', fillHoles), touch,
           el('footer', {}, button('Cambiar elegidos', changePicked), button('Voltear', flipPicked))])
     );
   }
@@ -690,6 +892,7 @@ export function createHardware(ctx) {
         #hwPanel select{flex:1;min-width:0;background:#1f1f1f;color:#eee;border:1px solid #454545;border-radius:4px;padding:5px}
         #hwPanel button{background:#3a3a3d;color:#eee;border:1px solid #505055;border-radius:5px;padding:7px;cursor:pointer;font-size:12px}
         #hwPanel button.on{background:#2f6fb0;border-color:#5aa0e0}
+        #hwPanel button.main{background:#2e7d4f;border-color:#56b981;font-weight:600}
         #hwPanel button.close{padding:2px 8px}
         #hwPanel footer{display:flex;gap:6px}
         #hwPanel footer button{flex:1}` }));
