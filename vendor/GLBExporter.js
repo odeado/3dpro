@@ -56,6 +56,39 @@ function textureToPngBytes(tex) {
   }
 }
 
+// El degradado de 2 colores se dibuja con un shader que el GLB no puede llevar:
+// se guarda como color por vertice (mismo calculo que en MaterialFX).
+function gradientColors(entry, mat) {
+  const geo = entry.mesh.geometry;
+  const pos = geo.attributes.position;
+  geo.computeBoundingBox();
+  const { min, max } = geo.boundingBox;
+  const colA = new THREE.Color(entry.gradA || '#ff4fd8');
+  const colB = new THREE.Color(entry.gradB || '#ffd34f');
+  const ang = ((entry.gradAng != null ? entry.gradAng : 90) * Math.PI) / 180;
+  const dx = Math.cos(ang), dy = -Math.sin(ang);
+  const amt = Math.max(0, Math.min(1, entry.gradAmt != null ? entry.gradAmt : 1));
+  const hx = Math.max((max.x - min.x) / 2, 1e-4), hy = Math.max((max.y - min.y) / 2, 1e-4);
+  const cx = (max.x + min.x) / 2, cy = (max.y + min.y) / 2;
+  const ext = Math.max(Math.abs(hx * dx) + Math.abs(hy * dy), 1e-4);
+  // Con textura el color del material la multiplica; sin ella va dentro del vertice.
+  const base = mat.map ? new THREE.Color(0xffffff) : mat.color;
+  const out = new Float32Array(pos.count * 3);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = Math.max(0, Math.min(1, ((pos.getX(i) - cx) * dx + (pos.getY(i) - cy) * dy) / (2 * ext) + 0.5));
+    c.copy(colA).lerp(colB, t);
+    c.setRGB(base.r + (c.r - base.r) * amt, base.g + (c.g - base.g) * amt, base.b + (c.b - base.b) * amt);
+    out.set([c.r, c.g, c.b], i * 3);
+  }
+  // El color mas claro queda en el material y los vertices lo matizan: un
+  // visor que no lea colores por vertice muestra ese color y no blanco.
+  const factor = [0, 0, 0];
+  for (let i = 0; i < out.length; i++) factor[i % 3] = Math.max(factor[i % 3], out[i]);
+  for (let i = 0; i < out.length; i++) out[i] = factor[i % 3] ? out[i] / factor[i % 3] : 0;
+  return { colors: out, factor };
+}
+
 export function exportSceneToGLBBinary(sceneObjects, options = {}) {
   const getLabel = options.getLabel || ((e) => e.name || e.kind || `Obj_${e.id}`);
   const isLightKind = options.isLightKind || ((k) => k === 'light-point' || k === 'light-spot');
@@ -89,6 +122,8 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
   const animations = [];
   const roots = [];
   const getSkin = options.getSkin || (() => null);
+  const getMotion = options.getMotion || (() => null);
+  const assembly = { name: 'Armado', samplers: [], channels: [] };
 
   const appendAccessor = (array, componentType, type, extra = {}) => {
     const bufferView = appendBytes(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), extra.target);
@@ -169,7 +204,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     return texIdx;
   };
 
-  const convertMaterial = (mat) => {
+  const convertMaterial = (mat, gradient) => {
     if (!mat) {
       const idx = materials.length;
       materials.push({
@@ -183,7 +218,9 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     const c = mat.color ? mat.color : new THREE.Color(0xffffff);
     const opacity = mat.opacity != null ? mat.opacity : 1;
     const pbr = {
-      baseColorFactor: [c.r, c.g, c.b, opacity],
+      baseColorFactor: !gradient ? [c.r, c.g, c.b, opacity]
+        : mat.map ? [c.r * gradient[0], c.g * gradient[1], c.b * gradient[2], opacity]
+        : [...gradient, opacity],
       metallicFactor: mat.metalness != null ? mat.metalness : 0,
       roughnessFactor: mat.roughness != null ? mat.roughness : 0.5
     };
@@ -270,6 +307,11 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     const mw = fit.clone().multiply(skin ? skin.matrix : mesh.matrixWorld);
     normalMat.getNormalMatrix(mw);
 
+    // Una pieza del armado se escribe alrededor de su centro, que es lo que se mueve
+    const motion = skin ? null : getMotion(entry);
+    const pivot = motion ? fitPoint(motion.pivot) : [0, 0, 0];
+    if (motion) mw.premultiply(new THREE.Matrix4().makeTranslation(-pivot[0], -pivot[1], -pivot[2]));
+
     // Positions (world space)
     const count = posAttr.count;
     const positions = new Float32Array(count * 3);
@@ -322,13 +364,20 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       attributes.NORMAL = normAcc;
     }
 
-    // UVs (flip V from Three.js bottom-left to glTF top-left)
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+
+    // UVs (flip V from Three.js bottom-left to glTF top-left).
+    // Las veces que se repite la textura van dentro de las UV, para que
+    // cualquier visor la vea del mismo tamano.
+    const map = mats[0] && mats[0].map;
+    const rep = map && map.repeat ? map.repeat : { x: 1, y: 1 };
+    const off = map && map.offset ? map.offset : { x: 0, y: 0 };
     const uvAttr = srcGeo.attributes.uv;
     if (uvAttr && uvAttr.count === count) {
       const uvs = new Float32Array(count * 2);
       for (let i = 0; i < count; i++) {
-        uvs[i * 2] = uvAttr.getX(i);
-        uvs[i * 2 + 1] = 1 - uvAttr.getY(i);
+        uvs[i * 2] = uvAttr.getX(i) * rep.x + off.x;
+        uvs[i * 2 + 1] = 1 - (uvAttr.getY(i) * rep.y + off.y);
       }
       const uvBv = appendBytes(new Uint8Array(uvs.buffer, uvs.byteOffset, uvs.byteLength), 34962);
       const uvAcc = accessors.length;
@@ -346,32 +395,64 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       attributes.WEIGHTS_0 = appendAccessor(skin.weight, 5126, 'VEC4', { target: 34962 });
     }
 
-    // Indices
-    const prim = { attributes };
-    if (srcGeo.index && srcGeo.index.count > 0) {
-      const idxCount = srcGeo.index.count;
-      const useU32 = count > 65535;
-      const idxArr = useU32 ? new Uint32Array(idxCount) : new Uint16Array(idxCount);
-      for (let i = 0; i < idxCount; i++) idxArr[i] = srcGeo.index.getX(i);
-      const idxBv = appendBytes(new Uint8Array(idxArr.buffer, idxArr.byteOffset, idxArr.byteLength), 34963);
-      const idxAcc = accessors.length;
-      accessors.push({
-        bufferView: idxBv,
-        componentType: useU32 ? 5125 : 5123, // UNSIGNED_INT / UNSIGNED_SHORT
-        count: idxCount,
-        type: 'SCALAR'
-      });
-      prim.indices = idxAcc;
+    let gradient = null;
+    if (entry.gradEnabled && mats[0] && mats[0].color && mesh.geometry.attributes.position.count === count) {
+      const { colors, factor } = gradientColors(entry, mats[0]);
+      attributes.COLOR_0 = appendAccessor(colors, 5126, 'VEC3', { target: 34962 });
+      gradient = factor;
     }
 
-    const frontMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-    prim.material = convertMaterial(frontMat);
+    // Indices
+    const addIndices = (idxArr) => {
+      const idxBv = appendBytes(new Uint8Array(idxArr.buffer, idxArr.byteOffset, idxArr.byteLength), 34963);
+      accessors.push({
+        bufferView: idxBv,
+        componentType: idxArr instanceof Uint32Array ? 5125 : 5123, // UNSIGNED_INT / UNSIGNED_SHORT
+        count: idxArr.length,
+        type: 'SCALAR'
+      });
+      return accessors.length - 1;
+    };
+    const index = srcGeo.index && srcGeo.index.count > 0 ? srcGeo.index : null;
+    const total = index ? index.count : count;
+    const IndexArray = count > 65535 ? Uint32Array : Uint16Array;
+    const slice = (start, length) => {
+      const arr = new IndexArray(length);
+      for (let i = 0; i < length; i++) arr[i] = index ? index.getX(start + i) : start + i;
+      return arr;
+    };
+    // Piezas con un material por zona (calcomania extruida: cara y cantos)
+    const groups = mats.length > 1 ? srcGeo.groups.filter(g => g.start < total) : [];
+    let prims;
+    if (groups.length) {
+      const converted = new Map();
+      prims = groups.map(g => {
+        const m = mats[g.materialIndex] || mats[0];
+        if (!converted.has(m)) converted.set(m, convertMaterial(m, m === mats[0] ? gradient : null));
+        return { attributes, indices: addIndices(slice(g.start, Math.min(g.count, total - g.start))), material: converted.get(m) };
+      });
+    } else {
+      const prim = { attributes, material: convertMaterial(mats[0], gradient) };
+      if (index) prim.indices = addIndices(slice(0, total));
+      prims = [prim];
+    }
 
     const meshName = String(getLabel(entry) || `Mesh_${entry.id}`);
     const meshIdx = meshes.length;
-    meshes.push({ name: meshName, primitives: [prim] });
+    meshes.push({ name: meshName, primitives: prims });
     const node = { name: meshName, mesh: meshIdx };
     if (skin) node.skin = getSkinIndex(skin.rig);
+    if (motion) {
+      node.translation = pivot;
+      const times = new Float32Array(motion.frames.map(f => f.t));
+      const input = appendAccessor(times, 5126, 'SCALAR', { min: [times[0]], max: [times[times.length - 1]] });
+      const track = (path, values, type) => {
+        assembly.samplers.push({ input, output: appendAccessor(new Float32Array(values), 5126, type), interpolation: 'LINEAR' });
+        assembly.channels.push({ sampler: assembly.samplers.length - 1, target: { node: nodes.length, path } });
+      };
+      track('translation', motion.frames.flatMap(f => fitPoint(motion.pivot.map((v, k) => v + f.p[k]))), 'VEC3');
+      track('rotation', motion.frames.flatMap(f => f.q), 'VEC4');
+    }
     nodes.push(node);
     roots.push(nodes.length - 1);
     exportedCount++;
@@ -393,6 +474,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     buffers: [{ byteLength: binOffset }]
   };
   if (skins.length > 0) gltf.skins = skins;
+  if (assembly.channels.length > 0) animations.push(assembly);
   if (animations.length > 0) gltf.animations = animations;
   if (images.length > 0) gltf.images = images;
   if (textures.length > 0) gltf.textures = textures;

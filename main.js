@@ -21,6 +21,7 @@ import { syncStickers, stickerGeometry, nearestVertices } from './vendor/Sticker
 import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
+import { createAssembly } from './vendor/Assembly.js';
 import {
   buildFaceGroups,
   extrudeSelectedFaces,
@@ -277,7 +278,7 @@ dirLight.shadow.mapSize.width = 2048;
 dirLight.shadow.mapSize.height = 2048;
 dirLight.shadow.camera.near = 1;
 dirLight.shadow.camera.far = 5000;
-const shadowDist = 1200;
+const shadowDist = 2000;
 dirLight.shadow.camera.left = -shadowDist;
 dirLight.shadow.camera.right = shadowDist;
 dirLight.shadow.camera.top = shadowDist;
@@ -295,7 +296,7 @@ scene.add(hemiLight);
 const ambientLight = new THREE.AmbientLight(0xffffff, BASE_AMBIENT_INTENSITY);
 scene.add(ambientLight);
 
-const groundGeo = new THREE.PlaneGeometry(4000, 4000);
+const groundGeo = new THREE.PlaneGeometry(10000, 10000);
 const groundMat = new THREE.ShadowMaterial({ opacity: 0.25 });
 const ground = new THREE.Mesh(groundGeo, groundMat);
 ground.rotation.x = -Math.PI / 2;
@@ -303,11 +304,11 @@ ground.position.y = -0.1;
 ground.receiveShadow = true;
 scene.add(ground);
 
-// Grilla de 2400 x 2400 mm (2.4 m x 2.4 m), cada cuadro = 50 mm (5 cm)
-const grid = new THREE.GridHelper(2400, 48, 0x5c626a, 0x363a40);
+// Grilla de 6000 x 6000 mm (6 m x 6 m), cada cuadro = 50 mm (5 cm)
+const grid = new THREE.GridHelper(6000, 120, 0x5c626a, 0x363a40);
 scene.add(grid);
 // Cuadros de 10 mm, solo en las vistas planas y cuando hay zoom para verlos
-const fineGrid = new THREE.GridHelper(2400, 240, 0x32363c, 0x32363c);
+const fineGrid = new THREE.GridHelper(6000, 600, 0x32363c, 0x32363c);
 fineGrid.visible = false;
 scene.add(fineGrid);
 const gridViewDir = new THREE.Vector3();
@@ -324,7 +325,7 @@ function aimGrid(cam, viewHeight) {
   [grid, fineGrid].forEach((g, i) => {
     g.rotation.set(axis === 'z' ? Math.PI / 2 : 0, 0, axis === 'x' ? Math.PI / 2 : 0);
     g.position.set(0, 0, 0);
-    if (axis !== 'y') g.position[axis] = side * (2000 + i);
+    if (axis !== 'y') g.position[axis] = side * (3500 + i);
   });
   const flat = !!cam && cam.isOrthographicCamera && (axis !== 'y' || Math.abs(gridViewDir.y) > 0.99);
   fineGrid.visible = grid.visible && flat && 10 * cam.zoom * viewHeight / (cam.top - cam.bottom) >= 8;
@@ -3323,24 +3324,64 @@ function focusCameraOnSelection() {
     if (b.isEmpty()) b.expandByPoint(e.mesh.getWorldPosition(new THREE.Vector3()));
     box.union(b);
   });
-  const sphere = box.getBoundingSphere(new THREE.Sphere());
-  const radius = Math.max(sphere.radius, 40) * 1.15;
-  const aspect = Math.min(1, wrap.clientWidth / wrap.clientHeight);
-
   const offset = activeCamera.position.clone().sub(orbit.target);
   if (offset.lengthSq() < 1) offset.set(120, 100, 160);
-  offset.normalize();
-  if (activeCamera.isPerspectiveCamera) {
-    const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(activeCamera.fov / 2)) * aspect);
-    offset.multiplyScalar(radius / Math.sin(half));
-  } else {
-    offset.multiplyScalar(radius + 5000); // lejos, para que un mueble alto no salga cortado
-    activeCamera.zoom = (ORTHO_HALF_HEIGHT * aspect) / radius;
-    activeCamera.updateProjectionMatrix();
+  frameCamera(activeCamera, box, offset.normalize());
+}
+
+// Acerca la cámara hasta que la caja llene la pantalla, mirando desde `dir`.
+// Se mide contra las 8 esquinas (no una esfera): así un mueble largo y bajo
+// no queda chico.
+function frameCamera(cam, box, dir) {
+  const center = box.getCenter(new THREE.Vector3());
+  const aspect = wrap.clientWidth / wrap.clientHeight || 1;
+  const right = new THREE.Vector3().crossVectors(cam.up, dir).normalize();
+  const up = new THREE.Vector3().crossVectors(dir, right);
+  const tanV = Math.tan(THREE.MathUtils.degToRad(perspCam.fov / 2)), tanH = tanV * aspect;
+  const p = new THREE.Vector3();
+  let halfW = 25, halfH = 25, dist = 120;
+  for (let i = 0; i < 8; i++) {
+    p.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(center);
+    const x = Math.abs(p.dot(right)), y = Math.abs(p.dot(up));
+    halfW = Math.max(halfW, x);
+    halfH = Math.max(halfH, y);
+    dist = Math.max(dist, p.dot(dir) + 1.15 * Math.max(x / tanH, y / tanV));
   }
-  orbit.target.copy(sphere.center);
-  activeCamera.position.copy(sphere.center).add(offset);
-  orbit.update();
+  if (cam.isOrthographicCamera) {
+    dist = box.getSize(p).length() / 2 + 5000; // lejos, para que un mueble alto no salga cortado
+    cam.zoom = Math.min(ORTHO_HALF_HEIGHT * aspect / halfW, ORTHO_HALF_HEIGHT / halfH) / 1.15;
+    cam.updateProjectionMatrix();
+  }
+  cam.position.copy(center).addScaledVector(dir, dist);
+  cam.lookAt(center);
+  if (cam === orbit.object) {
+    orbit.target.copy(center);
+    orbit.update();
+  } else {
+    cam.userData.target = center;
+  }
+}
+
+// Caja de todo lo visible en la escena (vacía si no hay nada).
+function sceneBox() {
+  const box = new THREE.Box3();
+  sceneObjects.forEach(e => { if (e.parentId == null && e.visible) box.union(entryWorldBox(e)); });
+  return box;
+}
+
+// Al abrir un proyecto: todas las cámaras quedan encuadrando el mueble.
+function frameScene() {
+  const box = sceneBox();
+  if (box.isEmpty()) return;
+  // orthoCam solo si está en uso: si no, setView la encuadra al elegirla.
+  const cams = [perspCam, gridFrontCam, gridLeftCam, gridTopCam];
+  if (activeCamera === orthoCam) cams.push(orthoCam);
+  cams.forEach(cam => {
+    const v = cam === perspCam ? VIEWS.perspective : null;
+    const dir = v ? new THREE.Vector3(...v.pos).sub(VIEW_TARGET)
+      : cam.position.clone().sub((cam === orbit.object ? orbit.target : cam.userData.target) || VIEW_TARGET);
+    frameCamera(cam, box, dir.normalize());
+  });
 }
 
 const propsRoughnessVal = document.getElementById('propsRoughnessVal');
@@ -7063,6 +7104,7 @@ function snapshotEntry(e) {
     const geometry = e._rig ? e._rig.base : e.mesh.geometry;
     const s = {
       locked: !!e.locked,
+      asm: e.asm ? { ...e.asm } : null,
       xray: e.xray != null ? e.xray : null,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
       name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
@@ -7309,6 +7351,7 @@ function buildEntryFromSnapshot(s) {
     stickers: s.stickers ? s.stickers.map(k => ({ ...k })) : null,
     decalExtrusion: s.decalExtrusion || null,
     rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
+    asm: s.asm ? { ...s.asm } : null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
     clonerMode: s.clonerMode || null,
     clonerCount: s.clonerCount != null ? s.clonerCount : null,
@@ -7440,6 +7483,7 @@ function rebuildSceneFrom(snap) {
   updateBooleanView();
   sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
+  assembly.refresh();
 }
 
 function restoreSnapshot(snap) {
@@ -7815,6 +7859,7 @@ function loadProjectData(name, data, edgeBands, planchaPicks) {
   history = [snapshotScene()];
   historyIndex = 0;
   updateHistoryButtons();
+  frameScene();
 }
 
 // --- Autoguardado (IndexedDB) ---
@@ -8101,14 +8146,15 @@ function exportToFBX() {
 
 if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 
-function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`) {
+function exportToGLB(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
   rigExportCache.clear();
   const shown = [...objects].filter(([, e]) => !isBoolOperand(e));
   const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown)]), {
     getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : getOutlinerDisplayName(e),
     isLightKind,
-    getSkin: stickerSkinForExport
+    getSkin: stickerSkinForExport,
+    getMotion: motions && ((e) => motions.get(e.host ? e.host.id : e.id))
   });
   if (!exportedCount) {
     showToast('No hay objetos visibles para exportar a GLB.', 'info');
@@ -8277,6 +8323,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
     cam = activeCamera;
   }
   const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
+  if (assembly.isTapping()) { assembly.tap(ownerId); return; }
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
@@ -12385,6 +12432,8 @@ function setView(key) {
   transform.viewport = null;
   useCamera(cam);
   currentViewKey = key;
+  const box = sceneBox(); // la vista nueva sale enfocada en el mueble
+  if (!box.isEmpty()) frameCamera(cam, box, new THREE.Vector3(...v.pos).sub(VIEW_TARGET).normalize());
 
   viewButtons.forEach(b => b.classList.toggle('active', b.dataset.view === key));
   camPillBtns.forEach(b => b.classList.toggle('active', b.dataset.camPill === key));
@@ -13114,6 +13163,7 @@ function animate() {
   updateBooleanView();
   updateStickers();
   applyXray();
+  assembly.apply();
   if (fourViewMode) {
     renderFourView();
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
@@ -13122,12 +13172,29 @@ function animate() {
     renderer.render(scene, activeCamera);
     updateAxisGizmo();
   }
+  assembly.restore();
   restoreXray();
   tickShapes();
   tickSplineOverlay();
   updateHUDPositions();
   updateBrushCursor();
 }
+
+// Animacion de armado (vendor/Assembly.js)
+const assembly = createAssembly({
+  wrap,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  overlays: [transformHelper, handleGroup],
+  view: () => (!fourViewMode && activeCamera === perspCam ? { camera: perspCam, target: orbit.target } : null),
+  getPieces: () => Array.from(sceneObjects.values())
+    .filter(e => e.visible && e.mesh.isMesh && e.kind !== 'null' && e.kind !== 'spline' && !isLightKind(e.kind) &&
+      e.mesh.geometry.attributes.position && !isAncestorHidden(e) && !isBoolOperand(e))
+    .map(e => ({ id: e.id, entry: e, name: getOutlinerDisplayName(e), round: ['cylinder', 'cone', 'pipe', 'capsule'].includes(e.kind) })),
+  deselect: () => selectMany([]),
+  save: () => pushHistory(),
+  exportGLB: (motions) => exportToGLB(sceneObjects, `armado-${Date.now()}`, motions),
+  showToast
+});
 animate();
 
 syncCanvasTop(); // deja el alto del canvas acorde a la barra de arriba (2 o 3 filas) y los limites de orthoCam listos
