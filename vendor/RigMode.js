@@ -175,7 +175,9 @@ export function densify(geometry, scale, maxEdge, maxTris = 24000) {
   const src = geometry.index ? geometry.toNonIndexed() : geometry;
   if (!src.attributes.normal) src.computeVertexNormals();
   const P = src.attributes.position, N = src.attributes.normal, U = src.attributes.uv;
-  const read = i => [P.getX(i), P.getY(i), P.getZ(i), N.getX(i), N.getY(i), N.getZ(i), U ? U.getX(i) : 0, U ? U.getY(i) : 0];
+  const E = src.attributes.rigW; // reparto del archivo: se parte junto con los triangulos
+  const read = i => [P.getX(i), P.getY(i), P.getZ(i), N.getX(i), N.getY(i), N.getZ(i), U ? U.getX(i) : 0, U ? U.getY(i) : 0,
+    ...(E ? E.array.subarray(i * E.itemSize, (i + 1) * E.itemSize) : [])];
   const len = (a, b) => Math.hypot((a[0] - b[0]) * scale.x, (a[1] - b[1]) * scale.y, (a[2] - b[2]) * scale.z);
   const mid = (a, b) => a.map((v, i) => (v + b[i]) / 2);
   const ranges = src.groups.length ? src.groups.map(g => ({ ...g })) : [{ start: 0, count: P.count, materialIndex: 0 }];
@@ -206,15 +208,17 @@ export function densify(geometry, scale, maxEdge, maxTris = 24000) {
   const n = parts.reduce((s, l) => s + l.length, 0) * 3;
   const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), uv = U ? new Float32Array(n * 2) : null;
   const geo = new THREE.BufferGeometry();
+  const ext = E ? new Float32Array(n * E.itemSize) : null;
   let v = 0;
   parts.forEach((l, g) => {
     const start = v;
-    l.forEach(t => t.forEach(q => { pos.set(q.slice(0, 3), v * 3); nor.set(q.slice(3, 6), v * 3); if (uv) uv.set(q.slice(6), v * 2); v++; }));
+    l.forEach(t => t.forEach(q => { pos.set(q.slice(0, 3), v * 3); nor.set(q.slice(3, 6), v * 3); if (uv) uv.set(q.slice(6, 8), v * 2); if (ext) ext.set(q.slice(8), v * E.itemSize); v++; }));
     if (src.groups.length) geo.addGroup(start, v - start, ranges[g].materialIndex);
   });
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (ext) geo.setAttribute('rigW', new THREE.BufferAttribute(ext, E.itemSize));
   return geo;
 }
 
@@ -393,6 +397,58 @@ export function computeWeights(P, bones) {
     for (let k = 0; k < Math.min(4, B); k++) { topI[m * 4 + k] = order[k]; topW[m * 4 + k] = W[m * B + order[k]] / sum; }
   }
   for (let i = 0; i < count; i++) for (let k = 0; k < 4; k++) { index[i * 4 + k] = topI[weld[i] * 4 + k]; weight[i * 4 + k] = topW[weld[i] * 4 + k]; }
+  return { index, weight };
+}
+
+// ------------------------------------------------- reparto que trae el archivo
+const bytes = (text) => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
+/**
+ * El reparto guardado al importar, puesto en los vertices de `geometry` y en el
+ * orden de `bones`: un atributo de `bones.length` numeros por vertice. null = no
+ * sirve (la forma se edito o hay puntos agregados) y hay que calcularlo.
+ */
+export function fileWeights(geometry, file, bones) {
+  if (!file || bones.some(b => !file.keys.includes(b.key))) return null;
+  const to = file.keys.map(k => bones.findIndex(b => b.key === k)), B = bones.length;
+  const at = new Float32Array(bytes(file.p).buffer), I = bytes(file.i), W = bytes(file.w);
+  const P = geometry.attributes.position, out = new Float32Array(P.count * B), cell = 0.5, grid = new Map();
+  const key = (x, y, z) => `${x},${y},${z}`;
+  for (let j = 0; j < at.length / 3; j++) {
+    const k = key(Math.floor(at[j * 3] / cell), Math.floor(at[j * 3 + 1] / cell), Math.floor(at[j * 3 + 2] / cell));
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(j);
+  }
+  const dist = (i, j) => Math.hypot(P.getX(i) - at[j * 3], P.getY(i) - at[j * 3 + 1], P.getZ(i) - at[j * 3 + 2]);
+  let lost = 0;
+  for (let i = 0; i < P.count; i++) {
+    let best = i * 3 < at.length && dist(i, i) < 0.02 ? i : -1; // misma forma: mismo orden
+    if (best < 0) {
+      const c = [P.getX(i), P.getY(i), P.getZ(i)].map(v => Math.floor(v / cell));
+      let d = cell;
+      for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
+        (grid.get(key(c[0] + x, c[1] + y, c[2] + z)) || []).forEach(j => { const q = dist(i, j); if (q < d) { d = q; best = j; } });
+      }
+    }
+    if (best < 0) { lost++; continue; }
+    let sum = 0;
+    for (let c = 0; c < 4; c++) sum += W[best * 4 + c];
+    for (let c = 0; c < 4; c++) if (W[best * 4 + c] && to[I[best * 4 + c]] >= 0) out[i * B + to[I[best * 4 + c]]] += W[best * 4 + c] / sum;
+  }
+  return lost > P.count * 0.02 ? null : new THREE.BufferAttribute(out, B);
+}
+
+/** Las 4 influencias de cada vertice, de un atributo como el de `fileWeights`. */
+export function topWeights(attr) {
+  const B = attr.itemSize, W = attr.array, n = attr.count;
+  const index = new Uint16Array(n * 4), weight = new Float32Array(n * 4), order = Array.from({ length: B }, (_, b) => b);
+  for (let i = 0; i < n; i++) {
+    order.sort((a, b) => W[i * B + b] - W[i * B + a]);
+    let sum = 0;
+    for (let k = 0; k < 4; k++) sum += W[i * B + order[k]];
+    if (!sum) { weight[i * 4] = 1; continue; }
+    for (let k = 0; k < 4; k++) { index[i * 4 + k] = order[k]; weight[i * 4 + k] = W[i * B + order[k]] / sum; }
+  }
   return { index, weight };
 }
 

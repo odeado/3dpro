@@ -44,7 +44,7 @@ import {
 } from './vendor/EditMode.js';
 import {
   MOVES, MY_MOVE, clipFrames, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
-  handlePoint, isHuman, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
+  handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
 } from './vendor/RigMode.js';
 import {
   esc, baseName,
@@ -7600,7 +7600,7 @@ function snapshotEntry(e) {
         s.sculptUv = Array.from(geometry.attributes.uv.array);
       }
     }
-    if (e.rig) s.rig = { ...JSON.parse(JSON.stringify(e.rig)), atRest: !e._rig };
+    if (e.rig) s.rig = { ...copyRig(e.rig), atRest: !e._rig };
     return s;
 }
 
@@ -7700,7 +7700,7 @@ function buildEntryFromSnapshot(s) {
     textureAspect: s.textureAspect || null,
     stickers: s.stickers ? s.stickers.map(k => ({ ...k })) : null,
     decalExtrusion: s.decalExtrusion || null,
-    rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
+    rig: s.rig ? copyRig(s.rig) : null,
     asm: s.asm ? { ...s.asm } : null,
     tour: s.tour ? { ...s.tour } : null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
@@ -8843,7 +8843,7 @@ async function importModelFiles(files) {
         dressModelTexture(entry, tex, p.color);
         syncEntryMaterialFX(entry, getFrontMaterial);
       }));
-      if (p.bones) { entry.rig = { on: false, bones: p.bones, pose: null, keys: [], attach: [] }; riggedId = id; }
+      if (p.bones) { entry.rig = { on: false, bones: p.bones, pose: null, keys: [], attach: [], file: p.weights }; riggedId = id; }
     });
     await Promise.all(textures);
     multiSelectedIds.clear();
@@ -12218,6 +12218,9 @@ let rigDrag = null;
 
 const rigEntry = () => (rigEntryId != null ? sceneObjects.get(rigEntryId) || null : null);
 const hasRig = (entry) => !!(entry && entry.rig);
+// Copia para deshacer y guardar. El reparto del archivo es grande y nunca
+// cambia, asi que las copias comparten el mismo.
+function copyRig({ file, ...rest }) { return { ...JSON.parse(JSON.stringify(rest)), ...(file ? { file } : {}) }; }
 
 // --- calculo ---
 function rigScaleOf(entry) { return entry.mesh.scale; }
@@ -12282,13 +12285,19 @@ function rigCompute(entry) {
   if (geo.index) for (let i = 0; i < geo.index.count; i++) hash = (hash * 31 + geo.index.getX(i)) | 0;
   const key = `${hash}|${P.length}|${s.toArray().map(v => v.toFixed(4))}|${bones.map(b => b.key + b.pos.map(v => v.toFixed(2)) + (b.tip || []).map(v => v.toFixed(2))).join(';')}`;
   let hit = rigCache.get(key);
+  if (hit && hit.file !== entry.rig.file) hit = null;
   if (!hit) {
     if (!geo.boundingBox) geo.computeBoundingBox();
     const size = geo.boundingBox.getSize(new THREE.Vector3()).multiply(s);
-    const dense = densify(geo, s, Math.max(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z)) / 24);
+    // Un modelo importado trae su propio reparto; si no, se calcula por la forma.
+    const own = entry.rig.file ? fileWeights(geo, entry.rig.file, bones) : null;
+    const src = own ? geo.clone().setAttribute('rigW', own) : geo;
+    const dense = densify(src, s, Math.max(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z)) / 24);
+    if (src !== geo) src.dispose();
     const body = new Float32Array(dense.attributes.position.array);
     for (let i = 0; i < body.length; i += 3) { body[i] *= s.x; body[i + 1] *= s.y; body[i + 2] *= s.z; }
-    hit = { dense, rest: { position: dense.attributes.position.array, normal: dense.attributes.normal.array }, skin: computeWeights(body, bones) };
+    hit = { dense, rest: { position: dense.attributes.position.array, normal: dense.attributes.normal.array }, skin: own ? topWeights(dense.attributes.rigW) : computeWeights(body, bones), file: entry.rig.file };
+    dense.deleteAttribute('rigW');
     rigCache.set(key, hit);
     if (rigCache.size > 4) rigCache.delete(rigCache.keys().next().value);
   }
@@ -12684,7 +12693,7 @@ function rigTriangles(entry) {
 function placeSkeleton(entry) {
   const s = rigScaleOf(entry).toArray(), div = v => v && v.map((x, k) => x / (s[k] || 1));
   const bones = fitHumanoid(rigTriangles(entry)).map(b => ({ ...b, pos: div(b.pos), tip: div(b.tip), fill: b.fill.map(s => s.map(div)) }));
-  entry.rig = { on: false, bones, pose: null, keys: [], attach: [] };
+  entry.rig = { on: false, bones, pose: null, keys: [], attach: [], file: entry.rig && entry.rig.file };
 }
 
 function activateRig(entry) {

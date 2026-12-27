@@ -8,7 +8,7 @@ const FPS = 30;
 const SIZES = [['1280x720', 'HD 1280×720'], ['1920x1080', 'Full HD 1920×1080'], ['2560x1440', '2K 2560×1440'], ['3840x2160', '4K 3840×2160']];
 const QUALITY = {
   photo: [[60, 'Rápida (60 pasadas)'], [250, 'Buena (250 pasadas)'], [1000, 'Máxima (1000 pasadas)']],
-  video: [[16, 'Borrador (16 pasadas)'], [48, 'Buena (48 pasadas)'], [128, 'Muy buena (128 pasadas)'], [400, 'Máxima (400 pasadas)']],
+  video: [[16, 'Borrador (16 pasadas)'], [32, 'Rápida (32 pasadas)'], [48, 'Buena (48 pasadas)'], [128, 'Muy buena (128 pasadas)'], [400, 'Máxima (400 pasadas)']],
 };
 
 const CSS = `
@@ -199,6 +199,7 @@ export function initRealRender(ctx) {
       <label>Fuerza de las lámparas <input type="range" data-a="lamps" data-nobox min="-200" max="300" step="10"></label>
       <label class="row"><input type="checkbox" data-a="smooth"> Suavizar el grano</label>
       <label class="row"><input type="checkbox" data-a="floor"> Poner un piso debajo</label>
+      <label class="row"><input type="checkbox" data-a="fast"> ⚡ Más rápido (menos rebotes)</label>
       <button class="big" data-a="go"></button>
       <button data-a="test">Probar un cuadro (mitad del camino)</button>
       <button data-a="stop">⏹ Parar</button>
@@ -206,6 +207,7 @@ export function initRealRender(ctx) {
       <div id="rrBar"><i></i></div>
       <div id="rrStatus"></div>
       <div class="note" data-a="note"></div>
+      <div class="note" data-a="gpu"></div>
     </div>`;
   document.body.appendChild(root);
   const $ = a => root.querySelector(`[data-a="${a}"]`);
@@ -214,7 +216,7 @@ export function initRealRender(ctx) {
   const progress = part => { root.querySelector('#rrBar i').style.width = `${Math.round(Math.min(1, part) * 100)}%`; };
   SIZES.forEach(([v, label]) => $('size').add(new Option(label, v)));
 
-  let prefs = { size: '1920x1080', photo: 250, video: 48, bright: 50, lamps: 150, smooth: true, floor: true };
+  let prefs = { size: '1920x1080', photo: 250, video: 48, bright: 50, lamps: 150, smooth: true, floor: true, fast: true };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY))); } catch { /* sin preferencia */ }
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* sin almacenamiento */ } };
 
@@ -229,7 +231,6 @@ export function initRealRender(ctx) {
     renderer.setPixelRatio(1);
     const tracer = new lib.WebGLPathTracer(renderer);
     Object.assign(tracer, { renderDelay: 0, minSamples: 1, fadeDuration: 0, rasterizeScene: false, dynamicLowRes: false, renderToCanvas: false, synchronizeRenderSize: true });
-    tracer.bounces = 6;
     tracer.transmissiveBounces = 8;
     tracer.filterGlossyFactor = 0.5;
     calmSparks(tracer._pathTracer.material);
@@ -267,6 +268,13 @@ export function initRealRender(ctx) {
       if (job) job.stop = true;
     });
     view.appendChild(renderer.domElement);
+    // Que tarjeta eligio el navegador (queda tambien en el registro)
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const full = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    const card = full.replace(/^ANGLE \([^,]*, /, '').replace(/( \(0x[0-9a-f]+\))?( Direct3D| OpenGL|, ).*$/i, '');
+    $('gpu').textContent = `Tarjeta que usa el navegador: ${card}`;
+    console.warn(`Render: tarjeta ${full}`);
     return engine;
   }
 
@@ -392,6 +400,8 @@ export function initRealRender(ctx) {
     eng.tracer.tiles.set(tiles, tiles);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    // 3 rebotes se ven casi igual que 6 y tardan bastante menos
+    eng.tracer.bounces = prefs.fast ? 3 : 6;
     if (sceneDirty || !eng.scene) {
       disposeScene();
       const built = collect(eng.lib);
@@ -581,7 +591,7 @@ export function initRealRender(ctx) {
     $('stop').style.display = busy ? '' : 'none';
     $('stop').textContent = job && job.video ? '⏹ Parar y guardar lo que va' : '⏹ Parar';
     $('save').disabled = busy || !hasImage;
-    for (const a of ['size', 'quality', 'lamps', 'floor']) $(a).disabled = busy;
+    for (const a of ['size', 'quality', 'lamps', 'floor', 'fast']) $(a).disabled = busy;
   }
 
   function show(tourInfo) {
@@ -599,6 +609,7 @@ export function initRealRender(ctx) {
     $('lamps').value = prefs.lamps;
     $('smooth').checked = prefs.smooth;
     $('floor').checked = prefs.floor;
+    $('fast').checked = prefs.fast;
     $('note').textContent = tour
       ? `El recorrido dura ${tour.seconds} s: son ${Math.ceil((tour.seconds + 0.8) * FPS)} cuadros y cada uno se calcula como una foto, así que puede tardar horas. Primero usa “Probar un cuadro”. Deja esta ventana a la vista; si la minimizas, queda en pausa.`
       : 'Se ve la imagen mejorando de a poco. Puedes pararla cuando te guste. Deja esta ventana a la vista.';
@@ -654,6 +665,7 @@ export function initRealRender(ctx) {
   $('lamps').addEventListener('change', e => { prefs.lamps = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
   $('smooth').addEventListener('change', e => { prefs.smooth = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
   $('floor').addEventListener('change', e => { prefs.floor = e.target.checked; sceneDirty = true; savePrefs(); });
+  $('fast').addEventListener('change', e => { prefs.fast = e.target.checked; savePrefs(); });
   // con la ventana abierta, las teclas no deben mover ni borrar piezas
   window.addEventListener('keydown', e => {
     if (!open) return;

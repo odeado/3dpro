@@ -107,7 +107,7 @@ function reNormal(pos, oldNormal, index) {
 }
 
 // Una malla del archivo -> un trozo por material, ya en coordenadas del mundo.
-function readMesh(mesh, matrix, out) {
+function readMesh(mesh, matrix, out, keyOf) {
   const geo = mesh.geometry, P = geo.attributes.position;
   if (!P || !P.count) return;
   const N = geo.attributes.normal, U = geo.attributes.uv, C = geo.attributes.color;
@@ -119,6 +119,23 @@ function readMesh(mesh, matrix, out) {
     v.applyMatrix4(matrix).toArray(all, i * 3);
   }
   const index = geo.index ? Array.from(geo.index.array) : Array.from({ length: P.count }, (_, i) => i);
+  // El reparto que trae el archivo (cuanto obedece cada vertice a cada hueso),
+  // pasado a los huesos de 3DPro: asi el brazo no se lleva la mochila ni la ropa.
+  let fileW = null;
+  const SI = geo.attributes.skinIndex, SW = geo.attributes.skinWeight;
+  if (skinned && keyOf && SI && SW) {
+    const keys = mesh.skeleton.bones.map(keyOf), B = HUMAN_BONES.length;
+    fileW = new Float32Array(P.count * B);
+    for (let i = 0; i < P.count; i++) {
+      let sum = 0;
+      for (let c = 0; c < 4; c++) {
+        const w = SW.getComponent(i, c), k = keys[SI.getComponent(i, c)];
+        if (w > 0 && k >= 0) { fileW[i * B + k] += w; sum += w; }
+      }
+      if (sum > 0) for (let k = 0; k < B; k++) fileW[i * B + k] /= sum;
+      else { fileW = null; break; }
+    }
+  }
   let normals;
   if (skinned || !N) normals = reNormal(all, N, index);
   else {
@@ -137,7 +154,7 @@ function readMesh(mesh, matrix, out) {
 
   byMat.forEach((list, m) => {
     if (!list.length || !m || m.visible === false) return;
-    const remap = new Map(), pos = [], nor = [], uv = [], col = [], idx = [];
+    const remap = new Map(), pos = [], nor = [], uv = [], col = [], idx = []; const wts = [];
     const map = m.map && m.map.image ? m.map : null;
     if (map) map.updateMatrix();
     const uvv = new THREE.Vector2();
@@ -153,6 +170,7 @@ function readMesh(mesh, matrix, out) {
           uv.push(uvv.x, uvv.y);
         } else uv.push(0, 0);
         if (C && m.vertexColors) col.push(C.getX(i), C.getY(i), C.getZ(i));
+        if (fileW) for (let k = 0; k < HUMAN_BONES.length; k++) wts.push(fileW[i * HUMAN_BONES.length + k]);
       }
       idx.push(j);
     });
@@ -161,7 +179,7 @@ function readMesh(mesh, matrix, out) {
     const color = m.color ? m.color.clone() : new THREE.Color(0xcccccc);
     const metalMap = !!m.metalnessMap;
     const part = {
-      name: mesh.name || m.name || '', skinned, pos, nor, uv, idx,
+      name: mesh.name || m.name || '', skinned, pos, nor, uv, idx, wts: fileW ? wts : null,
       color: color.getHex(),
       roughness: m.roughnessMap ? 0.6 : (m.roughness != null ? m.roughness : 0.5),
       metalness: metalMap ? 0.2 : (m.metalness != null ? m.metalness : 0.05),
@@ -188,14 +206,15 @@ function bakeVertexColors(part, col, base) {
   if (found.size === 1) { part.color = tri[0]; return; }
   if (found.size > 4096) return;
   const pal = makePalette([...found.keys()]);
-  const pos = [], nor = [], uv = [], idx = [];
+  const pos = [], nor = [], uv = [], idx = [], wts = [], B = HUMAN_BONES.length;
   part.idx.forEach((i, k) => {
+    if (part.wts) for (let j = 0; j < B; j++) wts.push(part.wts[i * B + j]);
     pos.push(...part.pos.slice(i * 3, i * 3 + 3));
     nor.push(...part.nor.slice(i * 3, i * 3 + 3));
     uv.push(...pal.uv(found.get(tri[Math.floor(k / 3)])));
     idx.push(k);
   });
-  Object.assign(part, { pos, nor, uv, idx, color: 0xffffff, textureDataUrl: pal.url });
+  Object.assign(part, { pos, nor, uv, idx, color: 0xffffff, textureDataUrl: pal.url, wts: part.wts ? wts : null });
 }
 
 // El cuerpo de un personaje en una sola pieza, para que el esqueleto lo doble
@@ -212,13 +231,14 @@ function mergeBody(parts) {
     if (colors.length > 1) palette = makePalette(colors);
   }
   const big = parts.reduce((a, b) => (b.idx.length > a.idx.length ? b : a));
-  const body = { ...big, name: 'Cuerpo', pos: [], nor: [], uv: [], idx: [] };
+  const body = { ...big, name: 'Cuerpo', pos: [], nor: [], uv: [], idx: [], wts: parts.every(p => p.wts) ? [] : null };
   parts.forEach(p => {
     const offset = body.pos.length / 3, sw = palette && palette.uv(colors.indexOf(p.color));
     for (const x of p.pos) body.pos.push(x);
     for (const x of p.nor) body.nor.push(x);
     for (let i = 0; i < p.pos.length / 3; i++) body.uv.push(...(sw || [p.uv[i * 2], p.uv[i * 2 + 1]]));
     for (const i of p.idx) body.idx.push(i + offset);
+    if (body.wts) for (const x of p.wts) body.wts.push(x);
   });
   if (palette) { body.color = 0xffffff; body.textureDataUrl = palette.url; }
   return body;
@@ -248,7 +268,24 @@ function findJoints(root) {
     }
   }
   if (HUMAN_BONES.some(b => !out[b.key])) return null;
-  return Object.fromEntries(Object.entries(out).filter(([, o]) => o).map(([k, o]) => [k, new THREE.Vector3().setFromMatrixPosition(o.matrixWorld)]));
+  const found = Object.entries(out).filter(([, o]) => o);
+  // A que hueso de 3DPro va un hueso del archivo: el suyo o el del primer
+  // antepasado que tenga uno (dedos -> mano, clavicula -> pecho).
+  const index = new Map(found.map(([k, o]) => [o, HUMAN_BONES.findIndex(b => b.key === (k === 'headtop' ? 'head' : k.replace('toe', 'foot')))]));
+  const keyOf = (bone) => { for (let o = bone; o; o = o.parent) if (index.has(o)) return index.get(o); return 0; };
+  return { at: Object.fromEntries(found.map(([k, o]) => [k, new THREE.Vector3().setFromMatrixPosition(o.matrixWorld)])), keyOf };
+}
+
+// Las 4 influencias mas fuertes de cada vertice, en texto para guardarlas en el proyecto.
+function packWeights(positions, wts) {
+  const B = HUMAN_BONES.length, n = positions.length / 3;
+  const index = new Uint8Array(n * 4), weight = new Uint8Array(n * 4), order = Array.from({ length: B }, (_, k) => k);
+  for (let i = 0; i < n; i++) {
+    order.sort((a, b) => wts[i * B + b] - wts[i * B + a]);
+    for (let c = 0; c < 4; c++) { index[i * 4 + c] = order[c]; weight[i * 4 + c] = Math.round(wts[i * B + order[c]] * 255); }
+  }
+  const text = (a) => { const u = new Uint8Array(a.buffer); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
+  return { keys: HUMAN_BONES.map(b => b.key), p: text(new Float32Array(positions)), i: text(index), w: text(weight) };
 }
 
 function buildBones(joints, body, center) {
@@ -274,17 +311,18 @@ export async function importModel(files) {
   const { root, missing, name } = await loadScene(Array.from(files));
   root.updateMatrixWorld(true);
   let parts = [];
+  const skeleton = findJoints(root);
   root.traverse(o => {
     if (!o.isMesh) return;
     for (let p = o; p; p = p.parent) if (!p.visible) return;
     if (o.isInstancedMesh) {
       const m = new THREE.Matrix4();
       for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m); readMesh(o, o.matrixWorld.clone().multiply(m), parts); }
-    } else readMesh(o, o.matrixWorld.clone(), parts);
+    } else readMesh(o, o.matrixWorld.clone(), parts, skeleton && skeleton.keyOf);
   });
   if (!parts.length) throw new Error('El archivo no trae ninguna figura.');
 
-  let joints = findJoints(root);
+  let joints = skeleton && skeleton.at;
   const hasSkin = parts.some(p => p.skinned);
   const warnings = [];
   let body = null;
@@ -326,7 +364,8 @@ export async function importModel(files) {
       name: p.name.replace(/_/g, ' ').trim() || `Pieza ${n + 1}`, geometry, position: center,
       color: p.color, roughness: p.roughness, metalness: p.metalness, opacity: p.opacity,
       transmission: p.transmission, textureDataUrl: p.textureDataUrl,
-      bones: body && p === body ? buildBones(joints, body, center) : null
+      bones: body && p === body ? buildBones(joints, body, center) : null,
+      weights: body && p === body && p.wts ? packWeights(geometry.attributes.position.array, p.wts) : null
     };
   });
   if (missing.size) warnings.push(`faltan imágenes (${[...missing].slice(0, 3).join(', ')}): elígelas junto con el modelo`);
