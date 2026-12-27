@@ -294,66 +294,106 @@ export function getProceduralTexture(kind, options = {}) {
   return tex;
 }
 
-/**
- * Applies Explorador's world-space/local-box 2-color shader gradient onto a MeshPhysicalMaterial.
- */
-export function syncMaterialGradient(mat, entry) {
-  const enabled = !!entry.gradEnabled;
-  if (!enabled) {
-    if (mat.userData._gradActive) {
-      mat.onBeforeCompile = () => {};
-      mat.customProgramCacheKey = () => '';
-      mat.userData._gradActive = false;
-      mat.needsUpdate = true;
+// Textura a escala real: el dibujo se proyecta por las caras y mide siempre lo
+// mismo en mm, sin importar cuanto mida la pieza. La veta (madera, metal) sigue
+// el lado mas largo de cada cara. boxUV() es la misma regla para el GLB.
+export function boxTile(entry) {
+  if (!entry.texMM) return null;
+  const grain = entry.textureDataUrl ? 0 : entry.texLib === 'madera' ? 1 : entry.texLib === 'metal' ? -1 : 0;
+  return { w: entry.texMM, h: entry.texMM * (entry.texRatio || 1), grain, rot: !!entry.texRot };
+}
+
+export function boxUV(tile, p, n, size) {
+  const ax = Math.abs(n[0]), ay = Math.abs(n[1]), az = Math.abs(n[2]);
+  let a = 0, b = 1;
+  if (ax >= ay && ax >= az) a = 2;
+  else if (ay >= az) b = 2;
+  let u = p[a], v = p[b];
+  if ((tile.grain > 0 && size[a] > size[b]) || (tile.grain < 0 && size[b] > size[a])) [u, v] = [v, u];
+  if (tile.rot) [u, v] = [v, u];
+  return [u / tile.w, v / tile.h];
+}
+
+const BOX_GLSL = `
+varying vec3 vBoxPos, vBoxNormal;
+uniform vec3 uBoxSize;
+uniform vec2 uBoxTile;
+uniform float uBoxGrain, uBoxRot;
+vec2 boxUv() {
+  vec3 n = abs(vBoxNormal);
+  vec3 p = vBoxPos;
+  vec2 uv, s;
+  if (n.x >= n.y && n.x >= n.z) { uv = p.zy; s = uBoxSize.zy; }
+  else if (n.y >= n.z) { uv = p.xz; s = uBoxSize.xz; }
+  else { uv = p.xy; s = uBoxSize.xy; }
+  if ((uBoxGrain > 0.5 && s.x > s.y) || (uBoxGrain < -0.5 && s.y > s.x)) uv = uv.yx;
+  if (uBoxRot > 0.5) uv = uv.yx;
+  return uv / uBoxTile;
+}`;
+
+// Un solo onBeforeCompile para los dos efectos propios: degradado y escala real
+const shaderState = new WeakMap();
+
+export function updateBoxSize(entry, mat) {
+  const st = shaderState.get(mat);
+  const geo = entry.mesh.geometry;
+  if (!st || !geo) return;
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  const sc = entry.mesh.scale, b = geo.boundingBox;
+  st.uniforms.uBoxSize.value.set((b.max.x - b.min.x) * Math.abs(sc.x), (b.max.y - b.min.y) * Math.abs(sc.y), (b.max.z - b.min.z) * Math.abs(sc.z));
+}
+
+export function syncMaterialShader(mat, entry) {
+  const grad = !!entry.gradEnabled;
+  const tile = mat.map ? boxTile(entry) : null;
+  let st = shaderState.get(mat);
+  const key = (grad ? 'g' : '') + (tile ? 'b' : '');
+  if (!key && !st) return;
+  if (!st) {
+    st = { key: '', uniforms: {
+      uGA: { value: new THREE.Color() }, uGB: { value: new THREE.Color() }, uGDir: { value: new THREE.Vector2() },
+      uGAmt: { value: 1 }, uGMin: { value: new THREE.Vector3() }, uGMax: { value: new THREE.Vector3() },
+      uBoxSize: { value: new THREE.Vector3(1, 1, 1) }, uBoxTile: { value: new THREE.Vector2(1, 1) },
+      uBoxGrain: { value: 0 }, uBoxRot: { value: 0 } } };
+    shaderState.set(mat, st);
+  }
+  const U = st.uniforms;
+  if (grad) {
+    const ang = ((entry.gradAng != null ? entry.gradAng : 90) * Math.PI) / 180;
+    U.uGA.value.set(entry.gradA || '#ff4fd8');
+    U.uGB.value.set(entry.gradB || '#ffd34f');
+    U.uGDir.value.set(Math.cos(ang), -Math.sin(ang));
+    U.uGAmt.value = Math.max(0, Math.min(1, entry.gradAmt != null ? entry.gradAmt : 1));
+    U.uGMin.value.set(-40, -40, -40);
+    U.uGMax.value.set(40, 40, 40);
+    const geo = entry.mesh && entry.mesh.geometry;
+    if (geo) {
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      U.uGMin.value.copy(geo.boundingBox.min);
+      U.uGMax.value.copy(geo.boundingBox.max);
     }
+  }
+  if (tile) {
+    U.uBoxTile.value.set(tile.w, tile.h);
+    U.uBoxGrain.value = tile.grain;
+    U.uBoxRot.value = tile.rot ? 1 : 0;
+    updateBoxSize(entry, mat);
+  }
+  if (key === st.key) return;
+  st.key = key;
+  mat.needsUpdate = true;
+  if (!key) {
+    mat.onBeforeCompile = () => {};
+    mat.customProgramCacheKey = () => '';
     return;
   }
-
-  const colA = new THREE.Color(entry.gradA || '#ff4fd8');
-  const colB = new THREE.Color(entry.gradB || '#ffd34f');
-  const ang = ((entry.gradAng != null ? entry.gradAng : 90) * Math.PI) / 180;
-  const dir = new THREE.Vector2(Math.cos(ang), -Math.sin(ang));
-  const amt = Math.max(0, Math.min(1, entry.gradAmt != null ? entry.gradAmt : 1));
-
-  // Compute local bounding box in entry's mesh space
-  const minV = new THREE.Vector3(-40, -40, -40);
-  const maxV = new THREE.Vector3(40, 40, 40);
-  if (entry.mesh && entry.mesh.geometry) {
-    if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
-    if (entry.mesh.geometry.boundingBox) {
-      minV.copy(entry.mesh.geometry.boundingBox.min);
-      maxV.copy(entry.mesh.geometry.boundingBox.max);
-    }
-  }
-
-  if (!mat.userData._gradUniforms) {
-    mat.userData._gradUniforms = {
-      uGA: { value: colA },
-      uGB: { value: colB },
-      uGDir: { value: dir },
-      uGAmt: { value: amt },
-      uGMin: { value: minV },
-      uGMax: { value: maxV }
-    };
-  } else {
-    const U = mat.userData._gradUniforms;
-    U.uGA.value.copy(colA);
-    U.uGB.value.copy(colB);
-    U.uGDir.value.copy(dir);
-    U.uGAmt.value = amt;
-    U.uGMin.value.copy(minV);
-    U.uGMax.value.copy(maxV);
-  }
-
-  if (!mat.userData._gradActive) {
-    const U = mat.userData._gradUniforms;
-    mat.onBeforeCompile = (shader) => {
-      Object.assign(shader.uniforms, U);
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;')
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, U);
+    let vs = shader.vertexShader, fs = shader.fragmentShader;
+    if (grad) {
+      vs = vs.replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;')
         .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGradLocal = transformed;');
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;\nuniform vec3 uGA, uGB, uGMin, uGMax;\nuniform vec2 uGDir;\nuniform float uGAmt;')
+      fs = fs.replace('#include <common>', '#include <common>\nvarying vec3 vGradLocal;\nuniform vec3 uGA, uGB, uGMin, uGMax;\nuniform vec2 uGDir;\nuniform float uGAmt;')
         .replace('#include <color_fragment>', `#include <color_fragment>
         {
           vec2 hf = max((uGMax.xy - uGMin.xy) * 0.5, vec2(1e-4));
@@ -362,11 +402,23 @@ export function syncMaterialGradient(mat, entry) {
           float gt = clamp(dot(vGradLocal.xy - gc, uGDir) / (2.0 * max(ext, 1e-4)) + 0.5, 0.0, 1.0);
           diffuseColor.rgb = mix(diffuseColor.rgb, mix(uGA, uGB, gt), uGAmt);
         }`);
-    };
-    mat.customProgramCacheKey = () => '3dpro_grad';
-    mat.userData._gradActive = true;
-    mat.needsUpdate = true;
-  }
+    }
+    if (tile) {
+      vs = vs.replace('#include <common>', '#include <common>\nvarying vec3 vBoxPos, vBoxNormal;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+        {
+          vec3 sc = vec3(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));
+          vBoxPos = transformed * sc;
+          vBoxNormal = objectNormal / max(sc, vec3(1e-6));
+        }`);
+      fs = fs.replace('#include <common>', '#include <common>\n' + BOX_GLSL)
+        .replace('#include <map_fragment>', THREE.ShaderChunk.map_fragment.replaceAll('vMapUv', 'boxUv()'))
+        .replace('#include <bumpmap_pars_fragment>', THREE.ShaderChunk.bumpmap_pars_fragment.replaceAll('vBumpMapUv', 'boxUv()'));
+    }
+    shader.vertexShader = vs;
+    shader.fragmentShader = fs;
+  };
+  mat.customProgramCacheKey = () => '3dpro_' + key;
 }
 
 /**
@@ -400,12 +452,21 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
     mat.emissiveIntensity = 0;
   }
 
+  // Imagen a escala real: tiene que repetirse, y sin relieve de otra textura
+  if (entry.textureDataUrl && entry.texMM && mat.map) {
+    if (mat.map.wrapS !== THREE.RepeatWrapping) {
+      mat.map.wrapS = mat.map.wrapT = THREE.RepeatWrapping;
+      mat.map.needsUpdate = true;
+    }
+    mat.bumpMap = null;
+  }
+
   // Procedural Texture & Bump (only when no custom PNG image texture is loaded)
   if (!entry.textureDataUrl) {
     if (entry.texLib) {
       const isPainted = entry.texLib.indexOf('p_') === 0;
       const tex = getProceduralTexture(entry.texLib, {
-        tiles: entry.texTiles || 2,
+        tiles: entry.texMM ? 1 : entry.texTiles || 2,
         tint: !isPainted && entry.texTint !== false,
         baseColor: '#' + mat.color.getHexString(),
         inkColor: entry.texInk || '#281810'
@@ -436,7 +497,7 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
   if ('envMapIntensity' in mat) {
     mat.envMapIntensity = entry.matEnvIntensity != null ? entry.matEnvIntensity : 1.15;
   }
-  syncMaterialGradient(mat, entry);
+  syncMaterialShader(mat, entry);
   mat.needsUpdate = true;
 }
 

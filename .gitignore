@@ -1,1 +1,5 @@
 registro/
+*.3dpro
+*.3dpro.gz
+*.c4d
+_to_delete/

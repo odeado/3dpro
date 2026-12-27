@@ -7,6 +7,7 @@
  * despiece mide exactamente lo mismo que antes de redondear.
  */
 import * as THREE from './three.module.js';
+import { mirrorMiter } from './Miter.js';
 
 const HALF = 33;
 const ARC_STEPS = 16;
@@ -178,5 +179,5 @@ export function mirrorCorners(corners, ax) {
   let next = r.slice();
   if (ax === iu) next = [r[1], r[0], r[3], r[2]];
   else if (ax === iv) next = [r[3], r[2], r[1], r[0]];
-  return { axis: corners.axis, r: next, box, flat: mirrorFlat(corners.flat, ax) };
+  return { axis: corners.axis, r: next, box, flat: mirrorFlat(corners.flat, ax), miter: mirrorMiter(corners.miter, ax) };
 }

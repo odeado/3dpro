@@ -96,7 +96,7 @@ export function extractGroupedPanels(rawItems) {
     const espesorMm = Math.round(sorted[2] * 10) / 10;
     const cleanName = baseName(item.name) || 'Pieza';
     // El vidrio no se junta con la madera aunque se llame y mida igual
-    const key = `${cleanName.toLowerCase()}|${Math.round(largoMm)}|${Math.round(anchoMm)}|${Math.round(espesorMm)}${item.glass ? '|vidrio' : ''}`;
+    const key = `${cleanName.toLowerCase()}|${Math.round(largoMm)}|${Math.round(anchoMm)}|${Math.round(espesorMm)}${item.glass ? '|vidrio' : ''}${item.cut ? '|' + item.cut : ''}`;
 
     let g = groups.get(key);
     if (!g) {
@@ -112,6 +112,7 @@ export function extractGroupedPanels(rawItems) {
         cantidad: 0,
         activo: true,
         glass: !!item.glass,
+        cut: item.cut || '',
         bool: false
       };
       groups.set(key, g);

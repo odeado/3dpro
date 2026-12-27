@@ -1,4 +1,5 @@
 import * as THREE from './three.module.js';
+import { boxTile, boxUV } from './MaterialFX.js';
 
 /**
  * Self-contained binary glTF 2.0 (.glb) exporter for 3DPro.
@@ -58,8 +59,7 @@ function textureToPngBytes(tex) {
 
 // El degradado de 2 colores se dibuja con un shader que el GLB no puede llevar:
 // se guarda como color por vertice (mismo calculo que en MaterialFX).
-function gradientColors(entry, mat) {
-  const geo = entry.mesh.geometry;
+function gradientColors(entry, mat, geo) {
   const pos = geo.attributes.position;
   geo.computeBoundingBox();
   const { min, max } = geo.boundingBox;
@@ -299,7 +299,10 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     if (!mesh || !mesh.isMesh || !mesh.geometry) return;
 
     const skin = getSkin(entry);
-    const srcGeo = skin ? skin.geometry : mesh.geometry;
+    let srcGeo = skin ? skin.geometry : mesh.geometry;
+    const tile = !skin && boxTile(entry);
+    // Escala real: cada triangulo necesita sus propios vertices para las UV
+    if (tile && srcGeo.index) srcGeo = srcGeo.toNonIndexed();
     const posAttr = srcGeo.attributes.position;
     if (!posAttr || posAttr.count === 0) return;
 
@@ -373,11 +376,27 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     const rep = map && map.repeat ? map.repeat : { x: 1, y: 1 };
     const off = map && map.offset ? map.offset : { x: 0, y: 0 };
     const uvAttr = srcGeo.attributes.uv;
-    if (uvAttr && uvAttr.count === count) {
+    let real = null;
+    if (tile && map && normAttr && normAttr.count === count) {
+      srcGeo.computeBoundingBox();
+      const sc = mesh.getWorldScale(new THREE.Vector3()), b = srcGeo.boundingBox;
+      const s = [Math.abs(sc.x), Math.abs(sc.y), Math.abs(sc.z)];
+      const size = [(b.max.x - b.min.x) * s[0], (b.max.y - b.min.y) * s[1], (b.max.z - b.min.z) * s[2]];
+      const p = [0, 0, 0], n = [0, 0, 0];
+      real = [];
+      for (let i = 0; i < count; i++) {
+        for (let k = 0; k < 3; k++) {
+          p[k] = posAttr.getComponent(i, k) * s[k];
+          n[k] = normAttr.getComponent(i, k) / (s[k] || 1);
+        }
+        real.push(boxUV(tile, p, n, size));
+      }
+    }
+    if (real || (uvAttr && uvAttr.count === count)) {
       const uvs = new Float32Array(count * 2);
       for (let i = 0; i < count; i++) {
-        uvs[i * 2] = uvAttr.getX(i) * rep.x + off.x;
-        uvs[i * 2 + 1] = 1 - (uvAttr.getY(i) * rep.y + off.y);
+        uvs[i * 2] = real ? real[i][0] : uvAttr.getX(i) * rep.x + off.x;
+        uvs[i * 2 + 1] = 1 - (real ? real[i][1] : uvAttr.getY(i) * rep.y + off.y);
       }
       const uvBv = appendBytes(new Uint8Array(uvs.buffer, uvs.byteOffset, uvs.byteLength), 34962);
       const uvAcc = accessors.length;
@@ -396,8 +415,8 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     }
 
     let gradient = null;
-    if (entry.gradEnabled && mats[0] && mats[0].color && mesh.geometry.attributes.position.count === count) {
-      const { colors, factor } = gradientColors(entry, mats[0]);
+    if (entry.gradEnabled && mats[0] && mats[0].color) {
+      const { colors, factor } = gradientColors(entry, mats[0], srcGeo);
       attributes.COLOR_0 = appendAccessor(colors, 5126, 'VEC3', { target: 34962 });
       gradient = factor;
     }

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>3DPro Editor</title>
-<link rel="manifest" href="./manifest.json">
+<link rel="manifest" href="./manifest.json" crossorigin="use-credentials">
 <link rel="icon" href="./icons/icon-32.png">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
 <meta name="theme-color" content="#1d1d1d">
@@ -1067,6 +1067,9 @@
           <button class="abtn" data-add="board-back">📄 Fondo (3mm)</button>
           <button class="abtn" data-add="board-plinth">📏 Zócalo (18mm)</button>
           <div class="dropdown-divider"></div>
+          <button class="abtn" data-add="opening-puerta">🚪 Puerta en muro</button>
+          <button class="abtn" data-add="opening-ventana">🪟 Ventana en muro</button>
+          <div class="dropdown-divider"></div>
           <button class="abtn" data-add="herraje-perno">🔩 Perno soberbio</button>
           <button class="abtn" data-add="herraje-tornillo">🪛 Tornillo para madera</button>
           <button class="abtn" data-add="herraje-tapon">🔘 Tapita para perno</button>
@@ -1132,9 +1135,16 @@
       <span class="active-mode-pill" id="activeModePill"><span class="active-mode-dot"></span><span id="activeModeText">Mover (G)</span></span>
 
       <div id="shapeRow" class="context-group" style="display:none;">
+        <button id="flipHBtn" class="context-btn btn-mirror" style="display:none;" title="Voltear en espejo de izquierda a derecha (según como la miras)">⇆ Voltear</button>
+        <button id="flipVBtn" class="context-btn btn-mirror" style="display:none;" title="Voltear en espejo de arriba a abajo (según como la miras)">⇅ Voltear</button>
+        <button id="miterBtn" class="context-btn" style="display:none; background:#2e2440; border-color:#6b4fa8; color:#cdb6ff;" title="Unir dos tablas en la esquina con las puntas cortadas en ángulo (marco de puerta o ventana)">◣ Unir a 45°</button>
+        <button id="miterOffBtn" class="context-btn" style="display:none;" title="Volver a dejar las puntas derechas">Quitar corte</button>
         <button id="cornerStartBtn" class="context-btn" style="display:none; background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Elegir qué esquinas redondear">◜ Redondear esquinas</button>
         <button id="quickCornerCloneBtn" class="context-btn" style="display:none; background:#1f3224; border-color:#34603d; color:#8ee8a4;" title="Repetir esta pieza en las 4 esquinas de la base">⛶ 4 esquinas</button>
         <button id="quickExtrudeBtn" class="context-btn" style="display:none; background:#1f3025; border-color:#336143; color:#85e3a8;" title="Dar volumen a la curva">⬆ Extruir spline</button>
+        <button id="quickWallBtn" class="context-btn" style="display:none; background:#33281c; border-color:#8a6a3c; color:#f0cf98;" title="Ancho y alto a lo largo de la curva">🧱 Muro / Marco</button>
+        <div id="quickWallGroup" style="display:none; align-items:center; gap:10px;"><label class="context-slider">Ancho<input data-wall="wallWidth" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span class="wall-unit">mm</span></label><label class="context-slider">Alto<input data-wall="wallHeight" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span class="wall-unit">mm</span></label><label class="context-slider">Línea<select data-wall="wallAlign" class="axis-input" title="Dónde queda la línea que dibujaste"><option value="center">al centro</option><option value="in">por fuera</option><option value="out">por dentro</option></select></label></div>
+        <div id="quickOpeningGroup" style="display:none; align-items:center; gap:6px;"><button class="context-btn" data-open-opening="puerta" style="background:#33281c; border-color:#8a6a3c; color:#f0cf98;" title="Toca el muro donde va">🚪 Puerta</button><button class="context-btn" data-open-opening="ventana" style="background:#1d2c42; border-color:#3b6ea8; color:#9fd0ff;" title="Toca el muro donde va">🪟 Ventana</button></div>
         <button id="quickCurveBtn" class="context-btn" style="display:none; background:#1d2c42; border-color:#3b6ea8; color:#9fd0ff;" title="Cambiar la forma moviendo sus puntos">✒ Editar curva</button>
         <label id="quickDepthLabel" class="context-slider" style="display:none;">Extrusión<input id="quickDepthInput" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="quickDepthUnit">mm</span></label>
       </div>
@@ -1229,6 +1239,7 @@
         <button id="splineFinishBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;" title="Terminar la curva (Enter)">✓ Listo</button>
         <button id="splineNewBtn" class="context-btn" title="Dibujar otra curva">＋ Nueva curva</button>
         <button id="splineExtrudeBtn" class="context-btn" style="background:#1f3025; border-color:#336143; color:#85e3a8;" title="Dar volumen a la curva">⬆ Extruir</button>
+        <button id="splineWallBtn" class="context-btn" style="background:#33281c; border-color:#8a6a3c; color:#f0cf98;" title="Ancho y alto a lo largo de la curva">🧱 Muro / Marco</button>
         <button id="splineLatheBtn" class="context-btn" style="background:#312134; border-color:#613669; color:#e4a1f0;" title="Girar la curva 360° alrededor del eje">🥂 Torno</button>
         <button id="splineTubeBtn" class="context-btn" style="background:#1e2b36; border-color:#33536b; color:#8fd0f0;" title="Tubo que sigue la curva">🧴 Tubo</button>
         <span id="splinePointCount" style="color:#8a929e; font-size:11px; white-space:nowrap;"></span>
@@ -1883,6 +1894,12 @@
                   <input id="tubeTipRadiusInput" type="range" min="1" max="50" step="0.5" value="14" style="width:100%;">
                   <label class="context-slider" style="display:flex; justify-content:space-between; margin-top:6px;">Segmentos Radiales <span id="tubeRadialSegVal">10</span></label>
                   <input id="tubeRadialSegInput" type="range" min="3" max="24" step="1" value="10" style="width:100%;">
+                </div>
+                <button id="wallApplyBtn" class="context-btn" style="display:none; justify-content:center; background:#33281c; border-color:#8a6a3c; color:#f0cf98;">Aplicar Muro / Marco</button>
+                <div id="wallParamsRow" style="display:none;">
+                  <label class="context-slider">Ancho <input data-wall="wallWidth" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span class="wall-unit">mm</span></label>
+                  <label class="context-slider">Alto <input data-wall="wallHeight" data-len class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span class="wall-unit">mm</span></label>
+                  <label class="context-slider">Línea<select data-wall="wallAlign" class="axis-input" title="Dónde queda la línea que dibujaste"><option value="center">al centro</option><option value="in">por fuera</option><option value="out">por dentro</option></select></label>
                 </div>
                 <button id="extrudeApplyBtn" class="context-btn" style="display:none; justify-content:center; background:#1f3025; border-color:#336143; color:#85e3a8;">Aplicar Extrusión de Curva</button>
                 <div id="extrudeParamsRow" style="display:none;">

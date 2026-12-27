@@ -6,6 +6,7 @@
 const ADD_GROUPS = [
   { id: 'formas', label: '🧊 Formas', test: k => /^(cube|sphere|cylinder|cone|plane|torus|capsule|pipe|pyramid|disc|platonic)$/.test(k) },
   { id: 'muebles', label: '🪵 Muebles', test: k => /^board-/.test(k) },
+  { id: 'aberturas', label: '🚪 Puertas y ventanas', test: k => /^opening-/.test(k) },
   { id: 'herrajes', label: '🔩 Pernos y tapones', test: k => /perno|tornillo|tap[oó]n|herraje|screw|bolt|plug|dowel|tarugo/i.test(k) },
   { id: 'curvas', label: '✒️ Curvas', test: k => /^spline-/.test(k) },
   { id: 'monos', label: '🐵 Monos', test: k => /^mono/.test(k) },
