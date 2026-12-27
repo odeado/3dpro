@@ -141,7 +141,7 @@
     overflow-x: auto; scrollbar-width: none;
   }
   #contextBar::-webkit-scrollbar { display: none; }
-  .context-left { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
+  .context-left { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .context-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
   .context-group { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 
@@ -181,6 +181,14 @@
   }
   .context-slider { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
   .context-slider input[type="range"] { width: 66px; cursor: pointer; accent-color: var(--accent); }
+  .shape-num { width: 58px !important; padding: 3px 5px; background: #1b1b1b; border: 1px solid #3c3c3c; border-radius: 4px; }
+  body.corner-mode #defaultToolOptions, body.corner-mode #dimensionHud { display: none !important; }
+  #cornerDots { display: none; position: absolute; inset: 0; pointer-events: none; z-index: 45; overflow: hidden; }
+  #cornerDots.on { display: block; }
+  .corner-dot { position: absolute; left: 0; top: 0; width: 34px; height: 34px; border-radius: 50%; padding: 0;
+    pointer-events: auto; cursor: pointer; touch-action: none; background: rgba(30,32,38,0.75); border: 3px solid #fff; }
+  .corner-dot.on { background: #2f8cff; }
+  .corner-dot::after { content: ''; position: absolute; inset: -6px; border-radius: 50%; } /* zona de toque mas grande */
   .context-slider-value { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: var(--accent-bright); font-size: 11px; }
 
   .quick-add-btn {
@@ -1093,6 +1101,21 @@
     <div class="context-left">
       <span class="active-mode-pill" id="activeModePill"><span class="active-mode-dot"></span><span id="activeModeText">Mover (G)</span></span>
 
+      <div id="shapeRow" class="context-group" style="display:none;">
+        <button id="cornerStartBtn" class="context-btn" style="display:none; background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Elegir qué esquinas redondear">◜ Redondear esquinas</button>
+        <button id="quickExtrudeBtn" class="context-btn" style="display:none; background:#1f3025; border-color:#336143; color:#85e3a8;" title="Dar volumen a la curva">⬆ Extruir spline</button>
+        <label id="quickDepthLabel" class="context-slider" style="display:none;">Extrusión<input id="quickDepthInput" class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="quickDepthUnit">mm</span></label>
+      </div>
+
+      <div id="cornerRow" class="context-group" style="display:none;">
+        <span style="font-size:11px; color:#ffd08a;">Tocá las esquinas</span>
+        <label class="context-slider">Radio<input id="cornerRadiusInput" type="range" min="1" max="300" step="1" value="50"><input id="cornerRadiusNum" class="axis-input shape-num" type="number" inputmode="decimal" min="0.1" step="1"><span id="cornerUnit">mm</span></label>
+        <button id="cornerAllBtn" class="context-btn">Las 4</button>
+        <button id="cornerNoneBtn" class="context-btn">Ninguna</button>
+        <button id="cornerFaceBtn" class="context-btn" title="Redondear las esquinas de otra cara">Otra cara</button>
+        <button id="cornerDoneBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">✓ Listo</button>
+      </div>
+
       <div id="defaultToolOptions" class="context-group">
         <button id="snapToggleBtn" class="context-btn" title="Activar/Desactivar Imán / Snap"><svg aria-hidden="true"><use href="#i-snap"/></svg><span>Imán: OFF</span></button>
         <select id="snapGridSelect" class="axis-input" style="background:#1b1b1b; padding:3px 6px; border:1px solid #3c3c3c; border-radius:4px; font-size:11px; width:auto; text-align:left;" title="Paso de movimiento (0 = suave, solo imán entre caras/bordes)">
@@ -1168,6 +1191,7 @@
         <button class="context-btn spline-preset-btn" data-add="spline-ngon" title="Spline Polígono">⬡ Polígono</button>
         <button class="context-btn spline-preset-btn" data-add="spline-helix" title="Spline Hélice 3D">🌀 Hélice</button>
         <button class="context-btn spline-preset-btn" data-add="spline-cog" title="Spline Engranaje">⚙️ Engranaje</button>
+        <button id="splineExtrudeBtn" class="context-btn" style="background:#1f3025; border-color:#336143; color:#85e3a8;" title="Termina la curva y le da volumen">⬆ Extruir</button>
         <button id="splineFinishBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">Finalizar Curva</button>
         <label class="context-slider"><input id="splineClosedCheck" type="checkbox"> Cerrar</label>
         <label class="context-slider"><input id="splineSharpCheck" type="checkbox"> Punto duro (90°)</label>
@@ -1198,6 +1222,7 @@
   <!-- Viewport Canvas -->
   <div id="canvasWrap">
     <div id="dimensionHud"></div>
+    <div id="cornerDots"></div>
     <div id="altDragTooltip">Alt + arrastrar la flecha = Duplicar</div>
 
     <!-- Blender-style Viewport Camera & Navigation Gizmo Overlay -->

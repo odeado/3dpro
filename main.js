@@ -14,6 +14,7 @@ import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
+import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import {
   buildFaceGroups,
@@ -406,7 +407,7 @@ const SPLINE_PREVIEW_RADIUS = 3; // grosor (mm) del tubo delgado que representa 
 const TUBE_DEFAULT_ROOT_RADIUS = 14; // grosor por defecto al aplicar el generador Tubo (mango/asa/marco tipico)
 const TUBE_DEFAULT_TIP_RADIUS = 14;
 const TUBE_DEFAULT_RADIAL_SEGMENTS = 10;
-const EXTRUDE_DEFAULT_DEPTH = 24;
+const EXTRUDE_DEFAULT_DEPTH = 18; // el espesor de tablero de siempre
 const EXTRUDE_DEFAULT_BEVEL_SIZE = 2;
 
 // --- Texto 3D: varias tipografias para elegir (pedido explicito: "varias
@@ -2389,6 +2390,7 @@ function rebuildPrimitiveGeometry(entry) {
   const nextGeo = geometryFor(entry.kind, entry.primParams);
   if (entry.mesh.geometry) entry.mesh.geometry.dispose();
   entry.mesh.geometry = nextGeo;
+  if (entry.corners) applyCorners(entry);
   if (entry.mesh.material && !Array.isArray(entry.mesh.material)) {
     const openSurf = entry.kind === 'plane' || entry.kind === 'disc' || !!entry.primParams.openEnded;
     entry.mesh.material.side = openSurf ? THREE.DoubleSide : THREE.FrontSide;
@@ -6548,6 +6550,7 @@ function snapshotScene() {
 // que tiene adentro, ver mas abajo) sin repetir esta lista larga de campos
 // en dos lugares.
 function snapshotEntry(e) {
+    dropStaleCorners(e);
     // Con esqueleto se guarda la malla sin doblar: la doblada se recalcula.
     const geometry = e._rig ? e._rig.base : e.mesh.geometry;
     const s = {
@@ -6632,6 +6635,7 @@ function snapshotEntry(e) {
       splinePreset: e.splinePreset || null,
       splineParams: e.splineParams ? { ...e.splineParams } : null,
       primParams: e.primParams ? { ...e.primParams } : null,
+      corners: e.corners ? { axis: e.corners.axis, r: e.corners.r.slice() } : null,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
       symOffset: e.symOffset != null ? e.symOffset : null,
@@ -6863,8 +6867,11 @@ function buildEntryFromSnapshot(s) {
     textReverseDirection: !!s.textReverseDirection,
     textTiltDeg: s.textTiltDeg != null ? s.textTiltDeg : undefined
   };
-  // La textura se restaura de forma ASINCRONICA (decodificar un dataURL pasa
-  // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
+  if (s.corners && s.kind === 'cube' && !s.sculptPositions) {
+    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice() };
+    applyCorners(entry);
+  }
+  // La textura se restaura de forma ASINCRONICA  // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
   // -- por eso no puede ir en "extraOpts" como el resto de las propiedades
   // del material: buildObject() es sincronico y ya devolvio el material
   // armado. Igual que sculptPositions arriba, se aplica ENCIMA del material
@@ -7071,7 +7078,11 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0) {
     // El pelo (hair) queda afuera a proposito, igual que en el espejo de
     // una sola figura de siempre: su geometria no se vuelve a espejar (ver
     // "Pendiente" -- limitacion conocida), solo su posicion/rotacion.
-    if (e.kind !== 'hair' && e.mesh.geometry && e.mesh.geometry.attributes.position) {
+    dropStaleCorners(e);
+    if (e.corners) {
+      e.corners = mirrorCorners(e.corners, ax);
+      applyCorners(e);
+    } else if (e.kind !== 'hair' && e.mesh.geometry && e.mesh.geometry.attributes.position) {
       const geo = e.mesh.geometry;
       const posAttr = geo.attributes.position;
       for (let i = 0; i < posAttr.count; i++) posAttr.setComponent(i, ax, -posAttr.getComponent(i, ax));
@@ -7739,7 +7750,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
       if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
       else { multiSelectedIds.clear(); selectObject(target); }
     }
-  } else if (toolMode !== 'sculpt' && !keepOnMiss) {
+  } else if (toolMode !== 'sculpt' && !keepOnMiss && cornerEntryId == null) {
     // en modo Esculpir, tocar el fondo es para orbitar y ver otro angulo --
     // no tiene que deseleccionar la figura que se esta esculpiendo.
     selectObject(null);
@@ -7838,6 +7849,17 @@ function nextHairPoint(clientX, clientY) {
   const p = new THREE.Vector3();
   raycaster.ray.at(hairRefDistance, p);
   return p;
+}
+
+function nextSplineDraftPoint(clientX, clientY) {
+  const { rect, cam } = getPointerRayContext(clientX, clientY);
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  const normal = new THREE.Vector3(0, 1, 0);
+  if (cam.isOrthographicCamera) cam.getWorldDirection(normal);
+  const p = new THREE.Vector3();
+  return raycaster.ray.intersectPlane(new THREE.Plane(normal, 0), p) ? p : nextHairPoint(clientX, clientY);
 }
 
 function clearHairPreview() {
@@ -8476,7 +8498,7 @@ function removeSplinePointAt(entry, index) {
 // una referencia visual: tocar cerca de una de ellas sigue agregando el
 // siguiente punto del trazo, no la arrastra.
 wrap.addEventListener('pointerdown', (e) => {
-  if (toolMode !== 'spline') return;
+  if (toolMode !== 'spline' || e.target !== renderer.domElement) return;
   const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
   pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -8495,7 +8517,7 @@ wrap.addEventListener('pointerdown', (e) => {
     const entry = sceneObjects.get(splineEditingId);
     if (entry) { addSplinePointAtEndFromScreen(entry, e.clientX, e.clientY); return; }
   }
-  const p = nextHairPoint(e.clientX, e.clientY);
+  const p = nextSplineDraftPoint(e.clientX, e.clientY);
   splinePoints.push(p);
   splineDraftSharp.push(false);
   activeSplinePointIndex = splinePoints.length - 1; // el punto recien puesto queda "activo" para el toggle de Punto duro
@@ -8916,6 +8938,277 @@ if (extrudeApplyBtn) extrudeApplyBtn.addEventListener('click', () => {
   pushHistory();
 });
 
+// =====================================================================
+// REDONDEAR ESQUINAS de una tabla (cubo): se tocan las bolitas de las
+// esquinas que se quieren curvas. El radio queda en mm aunque despues se
+// cambie el tamaño, y el despiece sigue midiendo el rectangulo completo.
+// =====================================================================
+let cornerEntryId = null;
+let cornerRadius = 50;
+const shapeRow = document.getElementById('shapeRow');
+const cornerStartBtn = document.getElementById('cornerStartBtn');
+const quickExtrudeBtn = document.getElementById('quickExtrudeBtn');
+const quickDepthLabel = document.getElementById('quickDepthLabel');
+const quickDepthInput = document.getElementById('quickDepthInput');
+const cornerRow = document.getElementById('cornerRow');
+const cornerRadiusInput = document.getElementById('cornerRadiusInput');
+const cornerRadiusNum = document.getElementById('cornerRadiusNum');
+const cornerDots = document.getElementById('cornerDots');
+const cornerDotEls = CORNER_SIGNS.map((_, i) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'corner-dot';
+  b.title = 'Redondear esta esquina';
+  b.addEventListener('click', () => toggleCorner(i));
+  cornerDots.appendChild(b);
+  return b;
+});
+
+function canRound(e) {
+  return !!(e && e.kind === 'cube' && !e.sculpted && !e.rig && !isLocked(e));
+}
+
+// Si otra herramienta cambio la malla (editar caras, esculpir, un corte),
+// manda la forma nueva y las esquinas dejan de ser editables.
+function dropStaleCorners(e) {
+  if (!e.corners) return;
+  if (e.kind === 'cube' && !e.sculpted && !e.rig && e.mesh.geometry === e._cornerGeo) return;
+  if (e.kind === 'cube') e.sculpted = true; // para que su forma se guarde
+  e.corners = null;
+}
+
+function worldScaleOf(e) {
+  e.mesh.updateWorldMatrix(true, false);
+  return new THREE.Vector3().setFromMatrixScale(e.mesh.matrixWorld);
+}
+
+function cornerKey(e, sc) {
+  return [sc.x.toFixed(4), sc.y.toFixed(4), sc.z.toFixed(4), e.corners.axis, ...e.corners.r].join('|');
+}
+
+function applyCorners(e) {
+  const sc = worldScaleOf(e);
+  const geo = buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r);
+  e.mesh.geometry.dispose();
+  e.mesh.geometry = geo;
+  e._cornerGeo = geo;
+  e._cornerKey = cornerKey(e, sc);
+}
+
+// Si se quitan todas, vuelve a ser el cubo de siempre
+function setCorners(e, axis, r) {
+  if (r.some(v => v > 0)) {
+    e.corners = { axis, r };
+    applyCorners(e);
+  } else {
+    e.corners = null;
+    e.mesh.geometry.dispose();
+    e.mesh.geometry = geometryFor('cube', e.primParams);
+  }
+  refreshDependentCloners(e.id);
+  updateCornerUI();
+}
+
+function thinnestAxis(e) {
+  const s = worldScaleOf(e);
+  const size = { x: Math.abs(s.x), y: Math.abs(s.y), z: Math.abs(s.z) };
+  return ['z', 'x', 'y'].reduce((best, a) => (size[a] < size[best] - 1e-6 ? a : best), 'z');
+}
+
+// Medidas (mm) de la cara que se esta redondeando
+function faceHalves(e, axis) {
+  const s = worldScaleOf(e);
+  const sc = [Math.abs(s.x), Math.abs(s.y), Math.abs(s.z)];
+  const [iu, iv] = FACE_AXES[axis];
+  return [33 * sc[iu], 33 * sc[iv]];
+}
+
+let cornerAxis = 'z';
+
+function startCornerMode() {
+  const e = sceneObjects.get(selectedId);
+  if (!canRound(e)) return;
+  dropStaleCorners(e);
+  cornerEntryId = e.id;
+  cornerAxis = e.corners ? e.corners.axis : thinnestAxis(e);
+  const [hu, hv] = faceHalves(e, cornerAxis);
+  const used = e.corners ? Math.max(...e.corners.r) : 0;
+  cornerRadius = used || Math.max(1, Math.round(Math.min(50, Math.min(hu, hv) / 2)));
+  document.body.classList.add('corner-mode');
+  transform.detach();
+  handleGroup.visible = false;
+  updateCornerUI();
+}
+
+function exitCornerMode() {
+  if (cornerEntryId == null) return;
+  cornerEntryId = null;
+  document.body.classList.remove('corner-mode');
+  const e = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (e) { syncTransformGizmo(e); updateHandles(selectedId); }
+}
+
+function toggleCorner(i) {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  const r = e.corners ? e.corners.r.slice() : [0, 0, 0, 0];
+  r[i] = r[i] > 0 ? 0 : cornerRadius;
+  setCorners(e, cornerAxis, r);
+  pushHistory();
+}
+
+function setCornerRadius(mm) {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e || !Number.isFinite(mm) || mm <= 0) return;
+  cornerRadius = mm;
+  if (e.corners) setCorners(e, cornerAxis, e.corners.r.map(v => (v > 0 ? mm : 0)));
+  else updateCornerUI();
+}
+
+function updateCornerUI() {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  const unit = displayUnit === 'cm' ? 10 : 1;
+  const [hu, hv] = faceHalves(e, cornerAxis);
+  cornerRadiusInput.max = String(Math.max(2, Math.floor(Math.min(2 * hu, 2 * hv))));
+  cornerRadiusInput.value = String(cornerRadius);
+  if (document.activeElement !== cornerRadiusNum) cornerRadiusNum.value = String(Math.round(cornerRadius / unit * 10) / 10);
+  document.getElementById('cornerUnit').textContent = displayUnit;
+  const fitted = fitRadii(e.corners ? e.corners.r : [0, 0, 0, 0], hu, hv);
+  cornerDotEls.forEach((b, i) => {
+    b.classList.toggle('on', fitted[i] > 0);
+    b.setAttribute('aria-pressed', fitted[i] > 0 ? 'true' : 'false');
+  });
+}
+
+// Las bolitas son botones HTML: miden siempre lo mismo y son faciles de tocar
+function layoutCornerDots(e) {
+  const cam = fourViewMode ? GRID_CAMS[activeQuadrant] : activeCamera;
+  const box = wrap.getBoundingClientRect();
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : box;
+  const [iu, iv, iw] = FACE_AXES[cornerAxis];
+  e.mesh.updateWorldMatrix(true, false);
+  cam.updateMatrixWorld();
+  // La cara que mira hacia la camara
+  const localCam = e.mesh.worldToLocal(cam.getWorldPosition(new THREE.Vector3()));
+  const side = localCam.getComponent(iw) >= 0 ? 1 : -1;
+  const center = new THREE.Vector3().setComponent(iw, side * 33);
+  const toScreen = (p) => {
+    const v = p.clone().applyMatrix4(e.mesh.matrixWorld).project(cam);
+    return { x: rect.left - box.left + (v.x + 1) / 2 * rect.width, y: rect.top - box.top + (1 - v.y) / 2 * rect.height, z: v.z };
+  };
+  const c = toScreen(center);
+  CORNER_SIGNS.forEach(([su, sv], i) => {
+    const p = center.clone().setComponent(iu, su * 33).setComponent(iv, sv * 33);
+    const q = toScreen(p);
+    // Un poco hacia afuera de la esquina, para no tapar la curva
+    const dx = q.x - c.x, dy = q.y - c.y, len = Math.hypot(dx, dy) || 1;
+    const b = cornerDotEls[i];
+    b.style.display = q.z < 1 ? '' : 'none';
+    b.style.transform = `translate(${(q.x + dx / len * 16).toFixed(1)}px, ${(q.y + dy / len * 16).toFixed(1)}px) translate(-50%, -50%)`;
+  });
+}
+
+function quickShapeEntry() {
+  return selectedId != null && multiSelectedIds.size < 2 ? sceneObjects.get(selectedId) : null;
+}
+
+// Cada cuadro: mantiene el radio en mm y muestra los botones que corresponden
+function tickShapes() {
+  sceneObjects.forEach(e => {
+    if (!e.corners) return;
+    dropStaleCorners(e);
+    if (e.corners && cornerKey(e, worldScaleOf(e)) !== e._cornerKey) applyCorners(e);
+  });
+  const objectMode = toolMode === 'translate' || toolMode === 'rotate' || toolMode === 'scale';
+  if (cornerEntryId != null) {
+    const e = sceneObjects.get(cornerEntryId);
+    if (!objectMode || selectedId !== cornerEntryId || !canRound(e)) exitCornerMode();
+    else {
+      if (transform.object) transform.detach();
+      handleGroup.visible = false;
+      cornerAxis = e.corners ? e.corners.axis : cornerAxis;
+      layoutCornerDots(e);
+    }
+  }
+  const e = quickShapeEntry();
+  const active = cornerEntryId != null;
+  const round = !active && objectMode && canRound(e);
+  const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= 3;
+  const extruded = !active && objectMode && !!e && e.kind === 'extrude' && !isLocked(e);
+  const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
+  show(cornerRow, active, 'flex');
+  cornerDots.classList.toggle('on', active);
+  show(shapeRow, round || spline || extruded, 'flex');
+  show(cornerStartBtn, round, 'flex');
+  show(quickExtrudeBtn, spline, 'flex');
+  show(quickDepthLabel, extruded, 'flex');
+  if (extruded && document.activeElement !== quickDepthInput) {
+    const unit = displayUnit === 'cm' ? 10 : 1;
+    const v = String(Math.round(e.extrudeDepth / unit * 10) / 10);
+    if (quickDepthInput.value !== v) quickDepthInput.value = v;
+    document.getElementById('quickDepthUnit').textContent = displayUnit;
+  }
+}
+
+function extrudeSelectedSpline() {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!entry || entry.kind !== 'spline') return;
+  if (!entry.splinePoints || entry.splinePoints.length < 3) {
+    showToast('Hacen falta al menos 3 puntos para cerrar la forma y darle volumen.', 'error');
+    return;
+  }
+  applyExtrude(entry, EXTRUDE_DEFAULT_DEPTH, false, EXTRUDE_DEFAULT_BEVEL_SIZE);
+  if (toolMode === 'spline') setMode(lastObjectTransformMode || 'translate');
+  selectObject(entry.id);
+  pushHistory();
+}
+
+cornerStartBtn.addEventListener('click', startCornerMode);
+quickExtrudeBtn.addEventListener('click', extrudeSelectedSpline);
+// En la barra de Curvas: termina el trazo (si hay uno) y lo extruye
+document.getElementById('splineExtrudeBtn').addEventListener('click', () => {
+  if (splinePoints.length >= 3) finishSplineDraw();
+  else if (splinePoints.length) { showToast('Hacen falta al menos 3 puntos.', 'info'); return; }
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!entry || entry.kind !== 'spline') { showToast('Primero dibujá una curva o elegí una.', 'info'); return; }
+  extrudeSelectedSpline();
+});
+quickDepthInput.addEventListener('change', () => {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  const mm = parseFloat(quickDepthInput.value) * (displayUnit === 'cm' ? 10 : 1);
+  if (!entry || entry.kind !== 'extrude' || !(mm > 0)) return;
+  applyExtrude(entry, mm);
+  selectObject(entry.id);
+  refreshDependentCloners(entry.id);
+  pushHistory();
+});
+cornerRadiusInput.addEventListener('input', () => setCornerRadius(parseFloat(cornerRadiusInput.value)));
+cornerRadiusInput.addEventListener('change', () => pushHistory());
+cornerRadiusNum.addEventListener('change', () => {
+  setCornerRadius(parseFloat(cornerRadiusNum.value) * (displayUnit === 'cm' ? 10 : 1));
+  pushHistory();
+});
+document.getElementById('cornerAllBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (e) { setCorners(e, cornerAxis, [1, 1, 1, 1].map(() => cornerRadius)); pushHistory(); }
+});
+document.getElementById('cornerNoneBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (e && e.corners) { setCorners(e, cornerAxis, [0, 0, 0, 0]); pushHistory(); }
+});
+document.getElementById('cornerFaceBtn').addEventListener('click', () => {
+  const e = sceneObjects.get(cornerEntryId);
+  if (!e) return;
+  cornerAxis = { x: 'y', y: 'z', z: 'x' }[cornerAxis];
+  if (e.corners) { setCorners(e, cornerAxis, e.corners.r.slice()); pushHistory(); }
+  else updateCornerUI();
+});
+document.getElementById('cornerDoneBtn').addEventListener('click', exitCornerMode);
+// Elegir otra herramienta sale de las esquinas
+document.querySelectorAll('.tbtn[data-mode]').forEach(b => b.addEventListener('click', exitCornerMode));
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') exitCornerMode(); });
+
 // La mano apoyada mientras se usa el lapiz no cuenta como toque.
 let penId = null, penUpAt = -Infinity;
 const palmIds = new Set();
@@ -8966,7 +9259,7 @@ wrap.addEventListener('pointerdown', (e) => {
 }, { capture: true });
 
 wrap.addEventListener('pointerdown', (e) => {
-  if (toolMode !== 'hair') return;
+  if (toolMode !== 'hair' || e.target !== renderer.domElement) return;
   clearHairPreview();
   hairPoints = [nextHairPoint(e.clientX, e.clientY)];
   hairDragging = true;
@@ -11706,6 +11999,7 @@ function animate() {
     renderer.render(scene, activeCamera);
     updateAxisGizmo();
   }
+  tickShapes();
   updateHUDPositions();
   updateBrushCursor();
 }
