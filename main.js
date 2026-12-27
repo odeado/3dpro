@@ -7,6 +7,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
 import { createSmoothNav } from './vendor/SmoothNav.js';
+import { initPartFX } from './vendor/PartFX.js';
+import { initVideoOut } from './vendor/VideoOut.js';
 import { createWalk } from './vendor/Walk.js';
 import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
@@ -342,7 +344,7 @@ function aimGrid(cam, viewHeight) {
     g.position.set(0, 0, 0);
     if (axis !== 'y') g.position[axis] = side * (3500 + i);
   });
-  const flat = !!cam && cam.isOrthographicCamera && (axis !== 'y' || Math.abs(gridViewDir.y) > 0.99);
+  const flat = !!(cam && cam.isOrthographicCamera) && (axis !== 'y' || Math.abs(gridViewDir.y) > 0.99);
   fineGrid.visible = grid.visible && flat && 10 * cam.zoom * viewHeight / (cam.top - cam.bottom) >= 8;
 }
 
@@ -366,6 +368,7 @@ transform.addEventListener('dragging-changed', (e) => {
 const DEFAULT_COLOR = 0xe0762f;
 
 const sceneObjects = new Map(); // id -> { id, kind, mesh, visible }
+let partFX = null; // efectos por pieza y de ambiente (vendor/PartFX.js)
 let objIdCounter = 1;
 let selectedId = null;
 let toolMode = 'translate'; // 'translate' | 'rotate' | 'scale' | 'sculpt'
@@ -3434,6 +3437,7 @@ function selectObject(id) {
   }
   updateHandles(id);
   renderLayerList();
+  partFX?.syncUI();
 }
 
 function focusCameraOnSelection() {
@@ -7465,6 +7469,7 @@ function snapshotEntry(e) {
       matIor: e.matIor != null ? e.matIor : null,
       matGlow: e.matGlow || 0,
       matGlowColor: e.matGlowColor || null,
+      fx: e.fx ? JSON.parse(JSON.stringify(e.fx)) : null,
       gradEnabled: !!e.gradEnabled,
       gradA: e.gradA || null,
       gradB: e.gradB || null,
@@ -7687,6 +7692,7 @@ function buildEntryFromSnapshot(s) {
     matIor: s.matIor != null ? s.matIor : 1.5,
     matGlow: s.matGlow || 0,
     matGlowColor: s.matGlowColor || null,
+    fx: s.fx ? JSON.parse(JSON.stringify(s.fx)) : null,
     gradEnabled: !!s.gradEnabled,
     gradA: s.gradA || '#ff4fd8',
     gradB: s.gradB || '#ffd34f',
@@ -8340,7 +8346,7 @@ function saveProjectsMap(map) {
 
 function saveProjectAs(name) {
   const map = loadProjectsMap();
-  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) };
+  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() };
   return saveProjectsMap(map);
 }
 
@@ -8353,13 +8359,14 @@ let openedProjectName = null;
 // para saber si "Nuevo proyecto" tiene que avisar antes de limpiar.
 let savedSignature = null;
 function projectSignature() {
-  return JSON.stringify([snapshotScene(), Array.from(panelEdgeBands), Array.from(panelPicks)]);
+  return JSON.stringify([snapshotScene(), Array.from(panelEdgeBands), Array.from(panelPicks), partFX?.getEnv()]);
 }
 
 // Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
 // historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
 // diseño anterior, que no tiene nada que ver con este.
-function loadProjectData(name, data, edgeBands, planchaPicks) {
+function loadProjectData(name, data, edgeBands, planchaPicks, fxEnv) {
+  partFX?.setEnv(fxEnv);
   rebuildSceneFrom(data);
   setCurrentProjectName(name);
   panelPicks.clear();
@@ -8418,7 +8425,7 @@ function writeAutosave() {
   autosaveTimer = null;
   const data = history[historyIndex];
   if (!data || !data.length) return; // no pisar lo ultimo con una escena vacia
-  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) };
+  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() };
   autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
 }
 
@@ -8449,7 +8456,7 @@ function offerAutosaveRecovery() {
     bar.classList.add('show');
     document.getElementById('recoverYesBtn').onclick = () => {
       if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
-      loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks);
+      loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks, rec.fxEnv);
       savedSignature = null; // lo recuperado todavia no esta guardado
       openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
       scheduleAutosave();
@@ -8481,7 +8488,7 @@ function renderProjectListModal() {
     openRowBtn.textContent = '📂';
     openRowBtn.title = 'Abrir';
     openRowBtn.addEventListener('click', () => {
-      loadProjectData(name, map[name].data, map[name].edgeBands, map[name].planchaPicks);
+      loadProjectData(name, map[name].data, map[name].edgeBands, map[name].planchaPicks, map[name].fxEnv);
       openedProjectName = name;
       clearAutosave();
       openModal.classList.remove('show');
@@ -8589,7 +8596,7 @@ function takePhoto() {
   aimGrid(perspCam, h);
   grid.visible = fineGrid.visible = false;
   assembly.apply();
-  renderer.render(scene, perspCam);
+  partFX.draw(perspCam);
   assembly.restore();
   const dataUrl = renderer.domElement.toDataURL('image/png');
   renderer.setPixelRatio(ratio);
@@ -8751,7 +8758,7 @@ exportJsonBtn.addEventListener('click', () => {
   if (raw == null) return;
   const clean = setCurrentProjectName(raw);
   const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
-  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks) }, null, 2);
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -8777,7 +8784,7 @@ importJsonInput.addEventListener('change', (e) => {
       const data = parsed.data || parsed;
       if (Array.isArray(data)) {
         const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
-        loadProjectData(baseName, data, parsed.edgeBands, parsed.planchaPicks);
+        loadProjectData(baseName, data, parsed.edgeBands, parsed.planchaPicks, parsed.fxEnv);
         openedProjectName = null;
         showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
       } else {
@@ -13642,7 +13649,7 @@ function renderFourView(onlyActive) { // onlyActive: las otras vistas quedan com
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, w, h);
     aimGrid(cam, h);
-    renderer.render(scene, cam);
+    partFX.draw(cam);
     if (transform.camera !== activeCamera) {
       transform.camera = activeCamera;
       transformHelper.updateMatrixWorld();
@@ -13660,7 +13667,7 @@ function renderFourView(onlyActive) { // onlyActive: las otras vistas quedan com
     renderer.setViewport(r.x, r.y, r.w, r.h);
     renderer.setScissor(r.x, r.y, r.w, r.h);
     aimGrid(cam, r.h);
-    renderer.render(scene, cam);
+    partFX.draw(cam);
   });
   renderer.setScissorTest(false);
   renderer.setViewport(0, 0, w, h);
@@ -14071,7 +14078,7 @@ function stickerSkinForExport(entry) {
 
 function animate() {
   requestAnimationFrame(animate);
-  if (realRender.isOpen()) return; // la tarjeta grafica queda libre para el render
+  if (realRender.isOpen() || videoOut.busy()) return; // la tarjeta grafica queda libre para el render
   nav.step();
   orbit.update();
   tickRig();
@@ -14158,6 +14165,8 @@ function animate() {
   assembly.apply();
   const walkCam = walk.frame();
   const tourCam = tour.frame();
+  partFX.tick();
+  partFX.applySpin();
   // Las sombras no dependen de la camara: mientras solo se mueve, se reusan.
   // Quieta, se calculan una vez por cuadro (no una por cada vista).
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
@@ -14170,10 +14179,11 @@ function animate() {
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
   } else {
     aimGrid(activeCamera, wrap.clientHeight);
-    renderer.render(scene, activeCamera);
+    partFX.draw(activeCamera);
     updateAxisGizmo();
   }
   renderer.shadowMap.autoUpdate = true; // los demas dibujos (fotos, export) como siempre
+  partFX.restoreSpin();
   assembly.restore();
   restoreXray();
   tickShapes();
@@ -14199,7 +14209,7 @@ function renderTour(cam) {
   renderer.setScissorTest(false);
   const size = renderer.getSize(new THREE.Vector2());
   renderer.setViewport(0, 0, size.x, size.y);
-  renderer.render(scene, cam);
+  partFX.draw(cam);
   hidden.forEach(o => { o.visible = true; });
 }
 const tour = createCameraTour({
@@ -14229,6 +14239,7 @@ const tour = createCameraTour({
   },
   save: () => pushHistory(),
   realVideo: (info) => { selectMany([]); realRender.openVideo(info); },
+  saveVideo: info => { selectMany([]); saveVideo(info); },
   showToast
 });
 
@@ -14439,6 +14450,106 @@ const looks = initLooks({
   pushHistory, takePhoto, toast: showToast
 });
 
+// Efectos por pieza y de ambiente (vendor/PartFX.js)
+const selectedEntries = () => (multiSelectedIds.size ? Array.from(multiSelectedIds) : selectedId != null ? [selectedId] : [])
+  .map(id => sceneObjects.get(id)).filter(e => e && !isLightKind(e.kind) && e.kind !== 'spline');
+const fxSourceOf = e => {
+  if (e.isMirrorOf != null) return sceneObjects.get(e.isMirrorOf) || null;
+  const p = e.parentId != null ? sceneObjects.get(e.parentId) : null;
+  return p && p.clonerChildIds && p.clonerChildIds.includes(e.id) ? sceneObjects.get(p.clonerSourceId) || null : null;
+};
+partFX = initPartFX({
+  THREE, wrap, scene, renderer, sceneObjects, isLightKind,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  after: document.getElementById('matSection'),
+  toast: showToast,
+  camera: () => activeCamera,
+  focusDistance: cam => cam.position.distanceTo(orbit.target),
+  marks: () => [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts, ground],
+  busy: () => transform.dragging || ['edit', 'sculpt', 'rig', 'spline'].includes(toolMode),
+  sourceOf: fxSourceOf,
+  selected: selectedEntries,
+  // las figuras de lo elegido (un grupo cuenta por lo que tiene adentro)
+  targets: () => Array.from(new Set(selectedEntries().flatMap(e => getSubtreeIds(e.id))), id => sceneObjects.get(id))
+    .filter(e => e && !fxSourceOf(e) && e.mesh.isMesh && e.mesh.material && !['spline', 'decal', 'null'].includes(e.kind) && !isLightKind(e.kind)),
+  nameOf: e => e.name || `${KIND_LABEL[e.kind] || e.kind} ${e.id}`,
+  // recorrido por dentro de una pieza, en sus propias coordenadas
+  pathOf(e) {
+    if (e.splinePoints && e.splinePoints.length > 1 && (e.kind === 'tube' || e.kind === 'spline'))
+      return SplinePath.sample(e.splinePoints, handlesOf(e), isClosedCurve(e), 24);
+    const g = e.mesh.geometry;
+    if (!g.boundingBox) g.computeBoundingBox();
+    const b = g.boundingBox, c = b.getCenter(new THREE.Vector3());
+    if (e.kind === 'torus') {
+      const size = b.getSize(new THREE.Vector3());
+      const flat = ['x', 'y', 'z'].reduce((a, k) => size[k] < size[a] ? k : a, 'x');
+      const [u, v] = ['x', 'y', 'z'].filter(k => k !== flat);
+      const r = (size[u] - size[flat]) / 2;
+      return Array.from({ length: 65 }, (_, i) => {
+        const p = c.clone();
+        p[u] += Math.cos(i / 64 * Math.PI * 2) * r;
+        p[v] += Math.sin(i / 64 * Math.PI * 2) * r;
+        return p;
+      });
+    }
+    if (['pipe', 'cylinder', 'capsule'].includes(e.kind))
+      return [new THREE.Vector3(c.x, b.min.y, c.z), new THREE.Vector3(c.x, b.max.y, c.z)];
+    return null;
+  },
+  radiusOf: e => e.kind === 'tube' ? (e.tubeRootRadius || 0) * 0.8 : 0,
+  makeSeeThrough(list) {
+    list.forEach(e => forEachMaterial(e, m => { m.opacity = 0.28; m.transparent = true; m.needsUpdate = true; }));
+    if (selectedId != null) selectObject(selectedId);
+    pushHistory();
+  },
+  envChanged: () => scheduleAutosave(),
+  saveView({ seconds, size }) {
+    selectMany([]);
+    const view = perspCam.clone();
+    saveVideo({ seconds, size, newCamera: () => view, cameraAt() {} });
+  },
+  pushHistory
+});
+
+// Video cuadro a cuadro con los efectos (vendor/VideoOut.js)
+let videoHidden = [];
+const videoOut = initVideoOut({
+  canvas: renderer.domElement,
+  toast: showToast,
+  begin(width, height) {
+    partFX.quiet();
+    videoHidden = hideEditorMarks();
+    renderer.setScissorTest(false);
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+    renderer.setViewport(0, 0, width, height);
+  },
+  end() {
+    videoHidden.forEach(o => { o.visible = true; });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+  }
+});
+function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) {
+  const [width, height] = size.split('x').map(Number);
+  const camera = newCamera();
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  videoOut.save({
+    seconds, width, height, name: '3dpro-video', song: partFX.song(),
+    frame(t, dt) {
+      cameraAt(t, camera);
+      looks.tick();
+      assembly.apply();
+      partFX.tick({ t, dt });
+      partFX.applySpin();
+      partFX.draw(camera);
+      partFX.restoreSpin();
+      assembly.restore();
+    }
+  });
+}
+
 // Render realista: imagen y video (vendor/RealRender.js)
 const realRender = initRealRender({
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
@@ -14449,6 +14560,7 @@ const realRender = initRealRender({
     selectMany([]);
     const hidden = hideEditorMarks();
     if (ground.visible) { ground.visible = false; hidden.push(ground); }
+    const undoFx = partFX.forRender();
     openings.showHoles();
     hardware.showHoles();
     assembly.apply();
@@ -14458,6 +14570,7 @@ const realRender = initRealRender({
       assembly.restore();
       hardware.hideHoles();
       openings.hideHoles();
+      undoFx();
       hidden.forEach(o => { o.visible = true; });
     }
   },
@@ -15329,6 +15442,7 @@ if (partsListCopyBtn) {
 // puerto 8791). Superset acumulado de lo que necesitan todas las baterias
 // de Playwright de esta ronda y las anteriores.
 window.__dbg = {
+  get partFX() { return partFX; },
   sceneObjects,
   THREE,
   get selectedId() { return selectedId; },

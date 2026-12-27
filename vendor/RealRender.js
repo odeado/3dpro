@@ -306,7 +306,8 @@ export function initRealRender(ctx) {
       ctx.scene.traverseVisible(o => {
         if (o.isPointLight || o.isSpotLight) {
           if (!(o.intensity > 0)) return;
-          const light = o.isSpotLight ? new lib.PhysicalSpotLight(o.color, o.intensity, o.distance, o.angle, o.penumbra, o.decay)
+          // el paquete del trazador no trae un foco propio: sirve el de three
+          const light = o.isSpotLight ? new THREE.SpotLight(o.color, o.intensity, o.distance, o.angle, o.penumbra, o.decay)
             : new THREE.PointLight(o.color, o.intensity, o.distance, o.decay);
           light.userData.power = o.intensity;
           light.userData.home = o.getWorldPosition(new THREE.Vector3());

@@ -257,14 +257,26 @@ export function createCameraTour(app) {
     time = (e.target.value / 1000) * settings(c).seconds;
     buttons();
   });
-  $('video').addEventListener('click', () => (video ? stopRecording(true) : record()));
+  $('video').addEventListener('click', () => {
+    if (video) return stopRecording(true);
+    const c = curve();
+    if (!c || !plan) return;
+    if (!window.VideoEncoder || !app.saveVideo) return record(); // navegador antiguo: grabacion en vivo
+    playing = false;
+    buttons();
+    app.saveVideo(shot(c));
+  });
   $('real').addEventListener('click', () => {
     const c = curve();
     if (!c || !plan) return;
     playing = false;
     buttons();
+    app.realVideo(shot(c));
+  });
+  // La camara del recorrido, segundo a segundo
+  function shot(c) {
     const s = settings(c), path = plan;
-    app.realVideo({
+    return {
       seconds: s.seconds,
       newCamera: () => {
         const cam = new THREE.PerspectiveCamera(60, 16 / 9, 10, 200000);
@@ -277,8 +289,8 @@ export function createCameraTour(app) {
         cam.rotation.set(at.pitch, at.yaw + Math.PI, 0);
         cam.updateMatrixWorld();
       }
-    });
-  });
+    };
+  }
   window.addEventListener('keydown', (e) => { if (open && e.key === 'Escape') setOpen(false); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && video) {

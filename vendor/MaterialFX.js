@@ -442,9 +442,10 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
     mat.thickness = tr > 0 ? 18 : 0;
   }
 
-  // Glow / Emissive
+  // Glow / Emissive (las curvas no tienen luz propia)
   const glow = Math.max(0, Math.min(1, entry.matGlow != null ? entry.matGlow : 0));
-  if (glow > 0) {
+  if (!mat.emissive) { /* material de linea */ }
+  else if (glow > 0) {
     mat.emissive.set(entry.matGlowColor || ('#' + mat.color.getHexString()));
     mat.emissiveIntensity = glow * glow * 3.5;
   } else {
