@@ -1,0 +1,8 @@
+# Solo se publica lo que la app necesita
+/*
+!/index.html
+!/main.js
+!/sw.js
+!/manifest.json
+!/icons
+!/vendor
