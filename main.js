@@ -4106,8 +4106,11 @@ function showSnapGuide(contactBox) {
   snapGuideMesh.scale.set(Math.max(1, size.x), Math.max(1, size.y), Math.max(1, size.z));
   snapGuideMesh.visible = true;
 
+  // La placa se acuesta sobre la cara: el lado más fino de la caja es su normal
+  const thin = size.y <= size.x && size.y <= size.z ? 'y' : size.x <= size.z ? 'x' : 'z';
   snapPlaneMesh.position.copy(center);
-  snapPlaneMesh.scale.set(Math.max(1, size.x || size.z), Math.max(1, size.y || size.z));
+  snapPlaneMesh.rotation.set(thin === 'y' ? Math.PI / 2 : 0, thin === 'x' ? Math.PI / 2 : 0, 0);
+  snapPlaneMesh.scale.set(Math.max(1, thin === 'x' ? size.z : size.x), Math.max(1, thin === 'y' ? size.z : size.y), 1);
   snapPlaneMesh.visible = true;
 }
 
@@ -4224,6 +4227,7 @@ function layoutHandles() {
 
 // Estado de Arrastre de Tiradores
 let isDraggingHandle = false;
+const dragStartBox = new THREE.Box3(); // la pieza antes de estirarla
 let handlePointerId = null;
 let handleMoved = false;
 let activeDragHandle = null;
@@ -4249,6 +4253,7 @@ function startHandleDrag(handleMesh, clientX, clientY) {
   if (!entry || !entry.mesh.geometry) return;
 
   isDraggingHandle = true;
+  dragStartBox.copy(entryWorldBox(entry));
   activeDragHandle = handleMesh.userData.def;
   orbit.enabled = false;
   transform.detach();
@@ -4364,16 +4369,29 @@ function onHandleDrag(clientX, clientY) {
   let nearestTargetEdge = null;
   let minRemDist = Infinity;
   let bestScore = Infinity;
+  let targetGuide = null; // lo que se pinta cuando queda pegado
+  let stopped = false;    // hay madera en el camino: el estirado se para ahí
+  const startEdge = wa ? edgeOf(dragStartBox) : 0;
+  const hold = snapEnabled ? magnetHold(stretched.getCenter(new THREE.Vector3())) : 0;
   // "touch": la madera está justo enfrente; gana a quedar a ras de otra pieza.
-  const tryEdge = (value, touch) => {
+  const tryEdge = (value, touch, box) => {
     const rem = Math.abs(value - currentEdgePos);
-    const score = rem + (touch && rem <= snapDist ? 0 : snapDist);
-    if (score < bestScore) { bestScore = score; minRemDist = rem; nearestTargetEdge = value; }
+    const ahead = (value - startEdge) * dragWorldSign;    // desde donde empezó
+    const past = (currentEdgePos - value) * dragWorldSign; // cuánto la atravesó
+    const blocks = touch && ahead >= -0.5 && past > 0 && past <= hold;
+    const score = blocks ? -1e7 + ahead : rem + (touch && rem <= snapDist ? 0 : snapDist);
+    if (score < bestScore) { bestScore = score; minRemDist = rem; nearestTargetEdge = value; targetGuide = box; stopped = blocks; }
+  };
+  const slab = (box, value) => {
+    const g = box.clone();
+    g.min[wa] = value - 0.5;
+    g.max[wa] = value + 0.5;
+    return g;
   };
 
   // El suelo (Y = 0) siempre es un tope válido incluso si no hay otros objetos
   if (wa === 'y') {
-    tryEdge(0, true);
+    tryEdge(0, true, slab(stretched, 0));
   }
 
   if (wa) sceneObjects.forEach((other, otherId) => {
@@ -4383,21 +4401,24 @@ function onHandleDrag(clientX, clientY) {
     other.mesh.updateMatrixWorld(true);
     if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
     faces(other.mesh).forEach(f => {
-      if (f.axis === wa && f.sign === -dragWorldSign && inFront(stretched, f.box, wa, -0.5)) tryEdge(f.at, true);
+      if (f.axis === wa && f.sign === -dragWorldSign && inFront(stretched, f.box, wa, -0.5)) tryEdge(f.at, true, slab(f.box, f.at));
     });
     const boxB = entryWorldBox(other);
     const ahead = inFront(stretched, boxB, wa, -0.5);
-    tryEdge(boxB.min[wa], ahead && dragWorldSign === 1);
-    tryEdge(boxB.max[wa], ahead && dragWorldSign === -1);
+    tryEdge(boxB.min[wa], ahead && dragWorldSign === 1, slab(boxB, boxB.min[wa]));
+    tryEdge(boxB.max[wa], ahead && dragWorldSign === -1, slab(boxB, boxB.max[wa]));
   });
 
   let isTope = false;
-  if (nearestTargetEdge !== null && minRemDist <= snapDist) {
+  if (nearestTargetEdge !== null && (stopped || minRemDist <= snapDist)) {
     isTope = true;
     const snapped = newSize + (nearestTargetEdge - currentEdgePos) * dragWorldSign / dragParentScale;
     if (snapped > 0.1) applySize(snapped);
     minRemDist = 0;
   }
+
+  if (isTope && targetGuide) showSnapGuide(targetGuide);
+  else hideSnapGuides();
 
   // ── HUD badges ───────────────────────────────────────────────────────────
   entry.mesh.updateMatrixWorld(true);
@@ -4428,6 +4449,7 @@ function stopHandleDrag() {
   if (!isDraggingHandle) return;
   isDraggingHandle = false;
   activeDragHandle = null;
+  hideSnapGuides();
   orbit.enabled = true;
   handleMeshes.forEach(m => { m.visible = true; });
   clearDimensionHUD();
@@ -4481,10 +4503,11 @@ function applyLiveFurnitureSnap(id) {
 
   // Apoyarse en una cara que está enfrente gana a quedar a ras o al centro de
   // otra pieza, aunque eso esté un poco más cerca.
-  const trySnap = (axis, diff, contactBox, maxDist = magnetDist, touch = false) => {
+  // "stop": tabla atravesada en este arrastre; la primera del camino manda.
+  const trySnap = (axis, diff, contactBox, maxDist = magnetDist, touch = false, stop = null) => {
     const absDiff = Math.abs(diff);
-    if (absDiff > maxDist) return;
-    const found = { absDiff, diff, box: contactBox, touch, score: absDiff + (touch ? 0 : magnetDist) };
+    if (stop === null && absDiff > maxDist) return;
+    const found = { absDiff, diff, box: contactBox, touch, score: stop === null ? absDiff + (touch ? 0 : magnetDist) : -1e7 + stop };
     if (axis === 'x') {
       if (!bestX || found.score < bestX.score) bestX = found;
     } else if (axis === 'y') {
@@ -4499,6 +4522,8 @@ function applyLiveFurnitureSnap(id) {
     new THREE.Vector3(boxA.min.x, -0.5, boxA.min.z),
     new THREE.Vector3(boxA.max.x, 0.5, boxA.max.z)
   ), magnetDist, true);
+
+  const hold = magnetHold(centerA);
 
   // 2. Snap magnético libre (caras, bordes a ras y centros) incluso sin pre-alineación exacta
   sceneObjects.forEach((other, otherId) => {
@@ -4515,11 +4540,17 @@ function applyLiveFurnitureSnap(id) {
       const a = f.axis;
       if (!inFront(boxA, f.box, a, -0.5)) return;
       const gap = (f.sign > 0 ? boxA.min[a] : boxA.max[a]) - f.at;
-      if (Math.abs(gap) > magnetDist) return;
+      // ¿La cruzó en este arrastre y todavía no empujó lo suficiente para pasar?
+      let stop = null;
+      if (magnetFrom && gap * f.sign < 0 && Math.abs(gap) <= hold) {
+        const ahead = ((f.sign > 0 ? magnetFrom.min[a] : magnetFrom.max[a]) - f.at) * f.sign;
+        if (ahead >= -0.5) stop = ahead;
+      }
+      if (stop === null && Math.abs(gap) > magnetDist) return;
       const guide = f.box.clone();
       guide.min[a] = f.at - 0.5;
       guide.max[a] = f.at + 0.5;
-      trySnap(a, gap, guide, magnetDist, true);
+      trySnap(a, gap, guide, magnetDist, true, stop);
     });
 
     const boxB = entryWorldBox(other);
@@ -4588,6 +4619,11 @@ function magnetReach(point) {
   return Math.max(base, Math.min(45, 12 * mmPerPixelAt(point)));
 }
 
+// Cuánto hay que seguir empujando para atravesar una tabla (unos 45 px).
+function magnetHold(point) {
+  return Math.max(60, Math.min(150, 45 * mmPerPixelAt(point)));
+}
+
 // --- Modo Imán (Snapping) ---
 let snapEnabled = false;
 let guidesOn = localStorage.getItem('editor3d.centerGuides') !== 'off';
@@ -4626,6 +4662,7 @@ if (snapGridSelect) {
 }
 
 let rulerDragStartPos = null;
+let magnetFrom = null; // caja de lo que se mueve, antes de arrastrarlo
 
 // Mover/rotar varias a la vez: el gizmo mueve la activa y el resto recibe el
 // mismo cambio, en el mundo.
@@ -4685,12 +4722,14 @@ transform.addEventListener('dragging-changed', (e) => {
     if (selectedId != null) {
       const entry = sceneObjects.get(selectedId);
       if (entry && entry.mesh) rulerDragStartPos = entry.mesh.position.clone();
+      magnetFrom = entry && entry.mesh ? entryWorldBox(entry) : null;
     }
   } else {
     rulerDragStartPos = null;
     if (snapEnabled && selectedId != null) {
       applyLiveFurnitureSnap(selectedId);
     }
+    magnetFrom = null;
     if (selectedId != null) applyCenterGuides(selectedId);
     applyMultiDrag();
     multiDrag = null;
