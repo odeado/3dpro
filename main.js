@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
 import { createSmoothNav } from './vendor/SmoothNav.js';
+import { createWalk } from './vendor/Walk.js';
 import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
@@ -348,7 +349,8 @@ function aimGrid(cam, viewHeight) {
 const orbit = new OrbitControls(perspCam, renderer.domElement);
 orbit.target.set(0, 20, 0);
 orbit.enableDamping = true;
-const nav = createSmoothNav({ orbit, canvas: renderer.domElement });
+const nav = createSmoothNav({ orbit, canvas: renderer.domElement,
+  tamano: () => sceneBox().getSize(new THREE.Vector3()).length() });
 
 const transform = new TransformControls(perspCam, renderer.domElement);
 let stickerMoveId = null; // pieza cuya calcomanía se está moviendo
@@ -12220,6 +12222,11 @@ let rigDrag = null;
 
 const rigEntry = () => (rigEntryId != null ? sceneObjects.get(rigEntryId) || null : null);
 const hasRig = (entry) => !!(entry && entry.rig);
+// Un modelo importado sin el reparto de su archivo (por ejemplo, uno traido
+// antes de que 3DPro lo guardara) calcula los pesos por la forma, y el brazo se
+// puede llevar la ropa. No se puede arreglar solo: el dato esta en el archivo.
+const lacksFileWeights = (entry) => !!(entry && entry.kind === 'model' && entry.rig && !entry.rig.file);
+const REIMPORT_MSG = 'Ojo: esta figura no trae el reparto de huesos de su archivo y el brazo puede arrastrar el cuerpo. Bórrala y vuelve a importar el archivo.';
 // Copia para deshacer y guardar. El reparto del archivo es grande y nunca
 // cambia, asi que las copias comparten el mismo.
 function copyRig({ file, ...rest }) { return { ...JSON.parse(JSON.stringify(rest)), ...(file ? { file } : {}) }; }
@@ -12619,6 +12626,7 @@ function enterRigMode(entry) {
   selectedRigBone = null;
   rigAddJointMode = false;
   if (body._rig) syncRigAttach(body);
+  if (lacksFileWeights(body) && body.rig.on) showToast(REIMPORT_MSG, 'error');
   return true;
 }
 
@@ -12649,7 +12657,7 @@ function updateRigUI() {
   rigPlayBtn.textContent = rigPlay ? '■ Parar' : '▶ Probar';
   rigPlayBtn.classList.toggle('active', !!rigPlay);
   const sel = rig && rig.bones.find(b => b.key === selectedRigBone);
-  rigStatusLabel.textContent = state === 'none' ? 'Tu mono de pie, mirando al frente' : sel ? sel.name :
+  rigStatusLabel.textContent = state === 'none' ? 'Tu mono de pie, mirando al frente' : lacksFileWeights(entry) ? '⚠ Vuelve a importar su archivo' : sel ? sel.name :
     state === 'fit' ? 'Arrastra la bolita que quedó corrida' : 'Arrastra manos, pies o cabeza';
 }
 
@@ -12727,7 +12735,8 @@ onRigClick('rigBindBtn', (entry) => {
   rigAddJointMode = false;
   activateRig(entry);
   rigChanged();
-  showToast('¡Listo! Arrastra una mano o un pie, o toca "Probar".', 'success');
+  if (lacksFileWeights(entry)) showToast(REIMPORT_MSG, 'error');
+  else showToast('¡Listo! Arrastra una mano o un pie, o toca "Probar".', 'success');
 });
 onRigClick('rigAdjustBtn', (entry) => {
   stopRigPlay();
@@ -14147,14 +14156,15 @@ function animate() {
   sceneObjects.forEach(e => { if (e.texMM) updateBoxSize(e, getFrontMaterial(e)); });
   hardware.drill(); // agujeros bajo tornillos y pernos (antes de que Armado mueva las piezas)
   assembly.apply();
+  const walkCam = walk.frame();
   const tourCam = tour.frame();
   // Las sombras no dependen de la camara: mientras solo se mueve, se reusan.
   // Quieta, se calculan una vez por cuadro (no una por cada vista).
-  const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant);
+  const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = !moving;
-  if (tourCam) {
-    renderTour(tourCam);
+  if (tourCam || walkCam) {
+    renderTour(tourCam || walkCam);
   } else if (fourViewMode) {
     renderFourView(moving);
     transform.camera = activeCamera; // deja la camara "activa" lista para el picking/gizmo del cuadrante tocado
@@ -14219,6 +14229,27 @@ const tour = createCameraTour({
   },
   save: () => pushHistory(),
   realVideo: (info) => { selectMany([]); realRender.openVideo(info); },
+  showToast
+});
+
+// Modo Caminar (vendor/Walk.js)
+const walk = createWalk({
+  THREE,
+  wrap,
+  orbit,
+  camera: perspCam,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  begin: () => {
+    if (fourViewMode && fourViewBtn) fourViewBtn.click();
+    if (activeCamera !== perspCam) switchCameraPreset('perspective');
+    setMode('translate');
+    selectMany([]);
+  },
+  stillValid: () => !fourViewMode && activeCamera === perspCam,
+  sceneBox,
+  solids: () => Array.from(sceneObjects.values())
+    .filter(o => o.kind !== 'null' && o.kind !== 'spline' && !isLightKind(o.kind) && o.visible && !isAncestorHidden(o))
+    .map(o => { o.mesh.updateWorldMatrix(true, true); return o.pickMesh; }),
   showToast
 });
 
