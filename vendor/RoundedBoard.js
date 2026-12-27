@@ -37,10 +37,54 @@ function boxUV([x, y, z], [nx, ny, nz]) {
   return [t(nz > 0 ? x : -x), t(y)];
 }
 
-export function buildRoundedBoardGeometry(scale, axis, radii) {
+export const UNIT_BOX = [-HALF, -HALF, -HALF, HALF, HALF, HALF];
+
+/**
+ * [minX, minY, minZ, maxX, maxY, maxZ] si la malla sigue siendo una caja de
+ * caras planas (aunque tenga las caras cortadas, como el cubo para mono).
+ * null si ya tiene otra forma.
+ */
+export function boxOf(geo) {
+  const pos = geo && geo.attributes.position;
+  if (!pos || pos.count < 8) return null;
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < pos.count; i++) {
+    for (let k = 0; k < 3; k++) {
+      const v = pos.getComponent(i, k);
+      if (v < min[k]) min[k] = v;
+      if (v > max[k]) max[k] = v;
+    }
+  }
+  const size = [0, 1, 2].map(k => max[k] - min[k]);
+  if (size.some(v => !(v > 1e-6))) return null;
+  const eps = Math.max(...size) * 1e-4;
+  for (let i = 0; i < pos.count; i++) {
+    const onFace = [0, 1, 2].some(k => {
+      const v = pos.getComponent(i, k);
+      return v - min[k] < eps || max[k] - v < eps;
+    });
+    if (!onFace) return null;
+  }
+  // La superficie tiene que ser la de la caja: ni huecos ni caras de mas
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const count = geo.index ? geo.index.count : pos.count;
+  let area = 0;
+  for (let i = 0; i < count; i += 3) {
+    const n = (j) => (geo.index ? geo.index.getX(i + j) : i + j);
+    a.fromBufferAttribute(pos, n(0));
+    b.fromBufferAttribute(pos, n(1)).sub(a);
+    c.fromBufferAttribute(pos, n(2)).sub(a);
+    area += b.cross(c).length() / 2;
+  }
+  const full = 2 * (size[0] * size[1] + size[1] * size[2] + size[2] * size[0]);
+  return Math.abs(area - full) < full * 0.005 ? [...min, ...max] : null;
+}
+
+export function buildRoundedBoardGeometry(scale, axis, radii, box = UNIT_BOX) {
   const [iu, iv, iw] = FACE_AXES[axis] || FACE_AXES.z;
   const s = [scale.x, scale.y, scale.z].map(v => Math.max(1e-6, Math.abs(v)));
-  const hu = HALF * s[iu], hv = HALF * s[iv], hw = HALF * s[iw];
+  const half = [0, 1, 2].map(k => (box[k + 3] - box[k]) / 2);
+  const hu = half[iu] * s[iu], hv = half[iv] * s[iv], hw = half[iw] * s[iw];
   const r = fitRadii(radii, hu, hv);
 
   // Contorno en mm, en sentido antihorario, con la normal de cada punto
@@ -102,16 +146,37 @@ export function buildRoundedBoardGeometry(scale, axis, radii) {
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   geo.setIndex(index);
+  geo.translate((box[0] + box[3]) / 2, (box[1] + box[4]) / 2, (box[2] + box[5]) / 2);
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;
+}
+
+// La caja original guardada (para volver a "Ninguna") tambien se espeja
+function mirrorFlat(flat, ax) {
+  if (!flat) return null;
+  const flip = (arr) => arr && arr.map((v, i) => (i % 3 === ax ? -v : v));
+  // Espejar invierte el sentido de los triangulos: se dan vuelta
+  const swap = (arr, size) => {
+    const out = arr.slice();
+    for (let t = 0; t + 3 * size <= out.length; t += 3 * size) {
+      for (let k = 0; k < size; k++) [out[t + size + k], out[t + 2 * size + k]] = [out[t + 2 * size + k], out[t + size + k]];
+    }
+    return out;
+  };
+  const position = flip(flat.position), normal = flip(flat.normal);
+  if (flat.index) return { ...flat, position, normal, index: swap(flat.index, 1) };
+  return { position: swap(position, 3), normal: normal && swap(normal, 3), uv: flat.uv && swap(flat.uv, 2), index: null };
 }
 
 /** Al espejar la pieza sobre el eje local `ax`, las esquinas cambian de lado. */
 export function mirrorCorners(corners, ax) {
   const [iu, iv] = FACE_AXES[corners.axis] || FACE_AXES.z;
   const r = corners.r;
-  if (ax === iu) return { axis: corners.axis, r: [r[1], r[0], r[3], r[2]] };
-  if (ax === iv) return { axis: corners.axis, r: [r[3], r[2], r[1], r[0]] };
-  return { axis: corners.axis, r: r.slice() };
+  const box = (corners.box || UNIT_BOX).slice();
+  [box[ax], box[ax + 3]] = [-box[ax + 3], -box[ax]];
+  let next = r.slice();
+  if (ax === iu) next = [r[1], r[0], r[3], r[2]];
+  else if (ax === iv) next = [r[3], r[2], r[1], r[0]];
+  return { axis: corners.axis, r: next, box, flat: mirrorFlat(corners.flat, ax) };
 }

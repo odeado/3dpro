@@ -14,7 +14,7 @@ import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX } from './vendor/MaterialFX.js';
-import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
+import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import {
   buildFaceGroups,
@@ -6968,7 +6968,7 @@ function snapshotEntry(e) {
       splinePreset: e.splinePreset || null,
       splineParams: e.splineParams ? { ...e.splineParams } : null,
       primParams: e.primParams ? { ...e.primParams } : null,
-      corners: e.corners ? { axis: e.corners.axis, r: e.corners.r.slice() } : null,
+      corners: e.corners ? { ...e.corners, r: e.corners.r.slice(), box: e.corners.box.slice() } : null,
       boolOp: e.boolOp || null,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
@@ -7014,7 +7014,7 @@ function snapshotEntry(e) {
         s.textReverseDirection = !!e.textReverseDirection;
         s.textTiltDeg = e.textTiltDeg != null ? e.textTiltDeg : null;
       }
-    } else if (e.sculpted && geometry && geometry.attributes.position) {
+    } else if (e.sculpted && !e.corners && geometry && geometry.attributes.position) {
       // Solo se guardan los vertices de las figuras que de verdad se
       // esculpieron -- las demas se reconstruyen con su geometria de
       // siempre, mas liviano para el historial de deshacer/rehacer.
@@ -7203,10 +7203,12 @@ function buildEntryFromSnapshot(s) {
     textTiltDeg: s.textTiltDeg != null ? s.textTiltDeg : undefined
   };
   if (s.corners && s.kind === 'cube' && !s.sculptPositions) {
-    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice() };
+    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice(), box: (s.corners.box || UNIT_BOX).slice(), flat: s.corners.flat || null };
+    entry.sculpted = !!entry.corners.flat;
     applyCorners(entry);
   }
-  // La textura se restaura de forma ASINCRONICA  // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
+  // La textura se restaura de forma ASINCRONICA (decodificar un dataURL pasa
+  // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
   // -- por eso no puede ir en "extraOpts" como el resto de las propiedades
   // del material: buildObject() es sincronico y ya devolvio el material
   // armado. Igual que sculptPositions arriba, se aplica ENCIMA del material
@@ -9308,15 +9310,31 @@ const cornerDotEls = CORNER_SIGNS.map((_, i) => {
   return b;
 });
 
+// El boton sale en todo cubo o tabla; si no se puede, al tocarlo dice por que
+function offersRounding(e) {
+  return !!(e && e.kind === 'cube' && !e.rig);
+}
+
+const boxCache = new WeakMap(); // malla -> caja, para no medirla en cada cuadro
+function boxInfo(geo) {
+  const version = geo.attributes.position.version;
+  let c = boxCache.get(geo);
+  if (!c || c.version !== version) { c = { version, box: boxOf(geo) }; boxCache.set(geo, c); }
+  return c.box;
+}
+
 function canRound(e) {
-  return !!(e && e.kind === 'cube' && !e.sculpted && !e.rig && !isLocked(e));
+  if (!offersRounding(e) || isLocked(e)) return false;
+  if (e.corners) { dropStaleCorners(e); if (e.corners) return true; }
+  return !!boxInfo(e.mesh.geometry);
 }
 
 // Si otra herramienta cambio la malla (editar caras, esculpir, un corte),
 // manda la forma nueva y las esquinas dejan de ser editables.
 function dropStaleCorners(e) {
   if (!e.corners) return;
-  if (e.kind === 'cube' && !e.sculpted && !e.rig && e.mesh.geometry === e._cornerGeo) return;
+  if (e.kind === 'cube' && !e.rig && e.mesh.geometry === e._cornerGeo &&
+      e._cornerGeo.attributes.position.version === e._cornerVer) return;
   if (e.kind === 'cube') e.sculpted = true; // para que su forma se guarde
   e.corners = null;
 }
@@ -9332,22 +9350,28 @@ function cornerKey(e, sc) {
 
 function applyCorners(e) {
   const sc = worldScaleOf(e);
-  const geo = buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r);
+  const geo = buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r, e.corners.box);
   e.mesh.geometry.dispose();
   e.mesh.geometry = geo;
   e._cornerGeo = geo;
+  e._cornerVer = geo.attributes.position.version;
   e._cornerKey = cornerKey(e, sc);
 }
 
 // Si se quitan todas, vuelve a ser el cubo de siempre
 function setCorners(e, axis, r) {
+  // La primera vez se recuerda como era la caja, para poder volver
+  const base = e.corners || {
+    box: boxInfo(e.mesh.geometry),
+    flat: e.sculpted ? serializeGeometry(e.mesh.geometry) : null
+  };
   if (r.some(v => v > 0)) {
-    e.corners = { axis, r };
+    e.corners = { axis, r, box: base.box, flat: base.flat };
     applyCorners(e);
-  } else {
+  } else if (e.corners) {
     e.corners = null;
     e.mesh.geometry.dispose();
-    e.mesh.geometry = geometryFor('cube', e.primParams);
+    e.mesh.geometry = base.flat ? geometryFromSerialized(base.flat) : geometryFor('cube', e.primParams);
   }
   refreshDependentCloners(e.id);
   updateCornerUI();
@@ -9355,24 +9379,35 @@ function setCorners(e, axis, r) {
 
 function thinnestAxis(e) {
   const s = worldScaleOf(e);
-  const size = { x: Math.abs(s.x), y: Math.abs(s.y), z: Math.abs(s.z) };
+  const b = cornerBox(e);
+  const size = { x: Math.abs(s.x) * (b[3] - b[0]), y: Math.abs(s.y) * (b[4] - b[1]), z: Math.abs(s.z) * (b[5] - b[2]) };
   return ['z', 'x', 'y'].reduce((best, a) => (size[a] < size[best] - 1e-6 ? a : best), 'z');
+}
+
+function cornerBox(e) {
+  return e.corners ? e.corners.box : (boxInfo(e.mesh.geometry) || UNIT_BOX);
 }
 
 // Medidas (mm) de la cara que se esta redondeando
 function faceHalves(e, axis) {
+  const box = cornerBox(e);
   const s = worldScaleOf(e);
   const sc = [Math.abs(s.x), Math.abs(s.y), Math.abs(s.z)];
   const [iu, iv] = FACE_AXES[axis];
-  return [33 * sc[iu], 33 * sc[iv]];
+  return [(box[iu + 3] - box[iu]) / 2 * sc[iu], (box[iv + 3] - box[iv]) / 2 * sc[iv]];
 }
 
 let cornerAxis = 'z';
 
 function startCornerMode() {
   const e = sceneObjects.get(selectedId);
-  if (!canRound(e)) return;
-  dropStaleCorners(e);
+  if (!offersRounding(e)) return;
+  if (!canRound(e)) {
+    showToast(isLocked(e)
+      ? 'La pieza está bloqueada: desbloqueala con el candado.'
+      : 'Esta pieza ya no es una caja de caras planas, por eso no tiene esquinas para redondear.', 'info');
+    return;
+  }
   cornerEntryId = e.id;
   cornerAxis = e.corners ? e.corners.axis : thinnestAxis(e);
   const [hu, hv] = faceHalves(e, cornerAxis);
@@ -9428,22 +9463,24 @@ function updateCornerUI() {
 // Las bolitas son botones HTML: miden siempre lo mismo y son faciles de tocar
 function layoutCornerDots(e) {
   const cam = fourViewMode ? GRID_CAMS[activeQuadrant] : activeCamera;
-  const box = wrap.getBoundingClientRect();
-  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : box;
+  const view = wrap.getBoundingClientRect();
+  const rect = fourViewMode ? quadrantRectDOM(activeQuadrant) : view;
   const [iu, iv, iw] = FACE_AXES[cornerAxis];
   e.mesh.updateWorldMatrix(true, false);
   cam.updateMatrixWorld();
   // La cara que mira hacia la camara
+  const box = cornerBox(e);
   const localCam = e.mesh.worldToLocal(cam.getWorldPosition(new THREE.Vector3()));
-  const side = localCam.getComponent(iw) >= 0 ? 1 : -1;
-  const center = new THREE.Vector3().setComponent(iw, side * 33);
+  const mid = (k) => (box[k] + box[k + 3]) / 2;
+  const center = new THREE.Vector3(mid(0), mid(1), mid(2));
+  center.setComponent(iw, box[localCam.getComponent(iw) >= mid(iw) ? iw + 3 : iw]);
   const toScreen = (p) => {
     const v = p.clone().applyMatrix4(e.mesh.matrixWorld).project(cam);
-    return { x: rect.left - box.left + (v.x + 1) / 2 * rect.width, y: rect.top - box.top + (1 - v.y) / 2 * rect.height, z: v.z };
+    return { x: rect.left - view.left + (v.x + 1) / 2 * rect.width, y: rect.top - view.top + (1 - v.y) / 2 * rect.height, z: v.z };
   };
   const c = toScreen(center);
   CORNER_SIGNS.forEach(([su, sv], i) => {
-    const p = center.clone().setComponent(iu, su * 33).setComponent(iv, sv * 33);
+    const p = center.clone().setComponent(iu, box[su > 0 ? iu + 3 : iu]).setComponent(iv, box[sv > 0 ? iv + 3 : iv]);
     const q = toScreen(p);
     // Un poco hacia afuera de la esquina, para no tapar la curva
     const dx = q.x - c.x, dy = q.y - c.y, len = Math.hypot(dx, dy) || 1;
@@ -9477,7 +9514,7 @@ function tickShapes() {
   }
   const e = quickShapeEntry();
   const active = cornerEntryId != null;
-  const round = !active && objectMode && canRound(e);
+  const round = !active && objectMode && offersRounding(e);
   const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= 3;
   const extruded = !active && objectMode && !!e && e.kind === 'extrude' && !isLocked(e);
   const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
