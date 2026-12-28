@@ -198,6 +198,7 @@ export function initRealRender(ctx) {
       <label>Claridad <input type="range" data-a="bright" data-nobox min="-200" max="200" step="5"></label>
       <label>Fuerza de las lámparas <input type="range" data-a="lamps" data-nobox min="-200" max="300" step="10"></label>
       <label class="row"><input type="checkbox" data-a="smooth"> Suavizar el grano</label>
+      <label class="row"><input type="checkbox" data-a="effects"> Efectos (rayos, partículas, glow, humo)</label>
       <label class="row"><input type="checkbox" data-a="floor"> Poner un piso debajo</label>
       <label class="row"><input type="checkbox" data-a="fast"> ⚡ Más rápido (menos rebotes)</label>
       <button class="big" data-a="go"></button>
@@ -216,7 +217,7 @@ export function initRealRender(ctx) {
   const progress = part => { root.querySelector('#rrBar i').style.width = `${Math.round(Math.min(1, part) * 100)}%`; };
   SIZES.forEach(([v, label]) => $('size').add(new Option(label, v)));
 
-  let prefs = { size: '1920x1080', photo: 250, video: 48, bright: 50, lamps: 150, smooth: true, floor: true, fast: true };
+  let prefs = { size: '1920x1080', photo: 250, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY))); } catch { /* sin preferencia */ }
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* sin almacenamiento */ } };
 
@@ -250,10 +251,15 @@ export function initRealRender(ctx) {
     quad.frustumCulled = false;
     quadScene.add(quad);
     const quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    // lo que se ve y se guarda: lo calculado y, encima, los efectos de la vista en vivo
+    const out = document.createElement('canvas'), pen = out.getContext('2d');
+    const image = new THREE.CanvasTexture(renderer.domElement);
+    image.generateMipmaps = false;
+    image.minFilter = THREE.LinearFilter;
     engine = {
-      lib, renderer, tracer, scene: null, lights: [], lost: false,
+      lib, renderer, tracer, out, camera: null, scene: null, lights: [], lost: false,
       // pasa lo calculado al lienzo (con claridad y, si se pide, sin grano)
-      show(smooth) {
+      show(smooth, fixed) {
         const mat = smooth ? material : plain;
         // con mas pasadas hay menos grano: se suaviza menos para no perder detalle
         material.uniforms.threshold.value = Math.min(0.1, Math.max(0.02, 0.6 / Math.sqrt(Math.max(1, tracer.samples))));
@@ -261,13 +267,23 @@ export function initRealRender(ctx) {
         quad.material = mat;
         renderer.setRenderTarget(null);
         renderer.render(quadScene, quadCamera);
+        const { width, height } = renderer.domElement;
+        let picture = renderer.domElement;
+        if (prefs.effects && engine.camera) {
+          // una textura no puede cambiar de tamaño: se suelta y se sube de nuevo
+          if (out.width !== width || out.height !== height) image.dispose();
+          image.needsUpdate = true;
+          picture = ctx.drawEffects(engine.camera, image, width, height, fixed);
+        }
+        if (out.width !== width || out.height !== height) { out.width = width; out.height = height; }
+        pen.drawImage(picture, 0, 0);
       },
     };
     renderer.domElement.addEventListener('webglcontextlost', () => {
       engine.lost = true;
       if (job) job.stop = true;
     });
-    view.appendChild(renderer.domElement);
+    view.appendChild(out);
     // Que tarjeta eligio el navegador (queda tambien en el registro)
     const gl = renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
@@ -278,11 +294,13 @@ export function initRealRender(ctx) {
     return engine;
   }
 
-  function makeSky(lib, top, horizon, ground, panels) {
+  function makeSky(lib, top, horizon, ground, panels, overhead) {
     const sky = new lib.ProceduralEquirectTexture(256, 128);
     const dir = new THREE.Vector3(), a = new THREE.Color(top), b = new THREE.Color(horizon), c = new THREE.Color(ground);
     sky.generationCallback = (polar, uv, coord, color) => {
       dir.setFromSpherical(polar);
+      // a oscuras y con piso de espejo: la luz viene solo de arriba, para que el piso se vea negro como en vivo
+      if (overhead) { color.copy(a).lerp(b, 0.5).multiplyScalar(5 * Math.pow(Math.max(0, dir.y), 5)); return; }
       if (dir.y > 0) color.copy(b).lerp(a, Math.pow(dir.y, 0.5));
       else color.copy(b).lerp(c, Math.min(1, -dir.y * 4));
       // ventanas de estudio: dan los brillos en metales y vidrios
@@ -298,6 +316,7 @@ export function initRealRender(ctx) {
     const lights = [];
     const materials = new Map();
     const box = new THREE.Box3();
+    const state = ctx.lightState(), mood = state.mood;
     let triangles = 0, skipped = 0;
     ctx.withSceneReady(() => {
       ctx.scene.updateMatrixWorld(true);
@@ -309,7 +328,8 @@ export function initRealRender(ctx) {
           // el paquete del trazador no trae un foco propio: sirve el de three
           const light = o.isSpotLight ? new THREE.SpotLight(o.color, o.intensity, o.distance, o.angle, o.penumbra, o.decay)
             : new THREE.PointLight(o.color, o.intensity, o.distance, o.decay);
-          light.userData.power = o.intensity;
+          if (o.parent === ctx.scene) light.intensity *= mood.light;
+          light.userData.power = light.intensity;
           light.userData.home = o.getWorldPosition(new THREE.Vector3());
           light.position.copy(light.userData.home);
           if (o.isSpotLight) {
@@ -321,7 +341,7 @@ export function initRealRender(ctx) {
           lights.push(light);
           return;
         }
-        if (!o.isMesh || !o.geometry.attributes.position || o.renderOrder === 999) return;
+        if (!o.isMesh || !o.geometry.attributes.position || o.renderOrder === 999 || o.userData.fxGlow || o.isInstancedMesh && !o.count) return;
         let entry = null;
         for (let n = o; n && !entry; n = n.parent) entry = entries.get(n) || null;
         const list = Array.isArray(o.material) ? o.material : [o.material];
@@ -342,6 +362,7 @@ export function initRealRender(ctx) {
         o.matrixWorld.decompose(mesh.position, mesh.quaternion, mesh.scale);
         mesh.matrixAutoUpdate = false;
         mesh.matrix.copy(o.matrixWorld);
+        mesh.matrixWorldNeedsUpdate = true; // sin esto la caja (y el piso) quedaba en el centro del mundo
         scene.add(mesh);
         triangles += geo.index.count / 3;
         box.expandByObject(mesh);
@@ -349,9 +370,8 @@ export function initRealRender(ctx) {
     });
     if (!triangles) throw new Error('No hay piezas a la vista para renderizar.');
 
-    const state = ctx.lightState();
     if (state.sun.intensity > 0) {
-      const sun = new THREE.DirectionalLight(state.sun.color, state.sun.intensity);
+      const sun = new THREE.DirectionalLight(state.sun.color, state.sun.intensity * mood.light);
       const dir = state.sun.position.clone().sub(state.sun.target.position).normalize();
       sun.userData.dir = dir;
       sun.userData.power = sun.intensity;
@@ -367,15 +387,16 @@ export function initRealRender(ctx) {
     } else {
       top = '#e9eef7'; horizon = '#b9c0cc'; ground = '#4a4a4e';
     }
-    scene.environment = makeSky(lib, top, horizon, ground, !state.sky || state.studio);
-    scene.environmentIntensity = state.skyPower;
-    scene.background = state.sky ? scene.environment : new THREE.Color(0x2b2f33);
+    scene.environment = makeSky(lib, top, horizon, ground, !state.sky || state.studio, mood.night && mood.mirror);
+    scene.environmentIntensity = state.skyPower * mood.env;
+    scene.background = mood.night ? mood.night.clone() : state.sky ? scene.environment : new THREE.Color(0x2b2f33);
 
     if (prefs.floor) {
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
-      const span = Math.max(size.x, size.z, size.y) * 8;
+      const span = Math.max(size.x, size.z, size.y) * 150; // grande, para que no se le vea el borde
       const floor = new THREE.Mesh(new THREE.PlaneGeometry(span, span),
-        new THREE.MeshPhysicalMaterial({ color: state.sky ? 0x8f8a82 : 0x9a9da3, roughness: 0.9, metalness: 0 }));
+        mood.mirror ? new THREE.MeshPhysicalMaterial({ color: new THREE.Color().setScalar(0.8 * mood.mirror), roughness: 0.12, metalness: 1 })
+          : new THREE.MeshPhysicalMaterial({ color: state.sky ? 0x8f8a82 : 0x9a9da3, roughness: 0.9, metalness: 0 }));
       floor.rotation.x = -Math.PI / 2;
       floor.position.set(center.x, box.min.y - Math.max(0.1, size.y / 2000), center.z);
       scene.add(floor);
@@ -402,6 +423,7 @@ export function initRealRender(ctx) {
     eng.tracer.tiles.set(tiles, tiles);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    eng.camera = camera;
     // 3 rebotes se ven casi igual que 6 y tardan bastante menos
     eng.tracer.bounces = prefs.fast ? 3 : 6;
     if (sceneDirty || !eng.scene) {
@@ -544,9 +566,9 @@ export function initRealRender(ctx) {
           engine.tracer.updateCamera();
           await accumulate(samples, task, () => {});
           if (task.stop) break;
-          engine.show(prefs.smooth);
+          engine.show(prefs.smooth, { t: frames / FPS, dt: frames ? 1 / FPS : 0 });
           hasImage = true;
-          held = engine.renderer.domElement;
+          held = engine.out;
         }
         const frame = new VideoFrame(held, { timestamp: Math.round(frames * 1e6 / FPS), duration: Math.round(1e6 / FPS) });
         encoder.encode(frame, { keyFrame: frames % (FPS * 2) === 0 });
@@ -578,7 +600,7 @@ export function initRealRender(ctx) {
     if (engine && engine.lost) {
       status('La tarjeta gráfica se reinició. Cierra esta ventana, vuelve a abrirla y prueba un tamaño más chico.');
       disposeScene();
-      engine.renderer.domElement.remove();
+      engine.out.remove();
       engine = null;
     } else status(`No se pudo renderizar: ${err && err.message ? err.message : err}`);
   }
@@ -593,7 +615,7 @@ export function initRealRender(ctx) {
     $('stop').style.display = busy ? '' : 'none';
     $('stop').textContent = job && job.video ? '⏹ Parar y guardar lo que va' : '⏹ Parar';
     $('save').disabled = busy || !hasImage;
-    for (const a of ['size', 'quality', 'lamps', 'floor', 'fast']) $(a).disabled = busy;
+    for (const a of ['size', 'quality', 'lamps', 'effects', 'floor', 'fast']) $(a).disabled = busy;
   }
 
   function show(tourInfo) {
@@ -610,17 +632,18 @@ export function initRealRender(ctx) {
     $('bright').value = prefs.bright;
     $('lamps').value = prefs.lamps;
     $('smooth').checked = prefs.smooth;
+    $('effects').checked = prefs.effects;
     $('floor').checked = prefs.floor;
     $('fast').checked = prefs.fast;
     $('note').textContent = tour
       ? `El recorrido dura ${tour.seconds} s: son ${Math.ceil((tour.seconds + 0.8) * FPS)} cuadros y cada uno se calcula como una foto, así que puede tardar horas. Primero usa “Probar un cuadro”. Deja esta ventana a la vista; si la minimizas, queda en pausa.`
       : 'Se ve la imagen mejorando de a poco. Puedes pararla cuando te guste. Deja esta ventana a la vista.';
-    if (engine) engine.renderer.domElement.style.visibility = 'hidden';
+    if (engine) engine.out.style.visibility = 'hidden';
     status('');
     progress(0);
     buttons();
   }
-  function reveal() { if (engine) engine.renderer.domElement.style.visibility = ''; }
+  function reveal() { if (engine) engine.out.style.visibility = ''; }
   function photoNow() {
     if (job) return void setTimeout(() => { if (open && !tour) photoNow(); }, 200);
     reveal();
@@ -646,7 +669,7 @@ export function initRealRender(ctx) {
     const release = () => {
       if (open) return;
       if (job) setTimeout(release, 200);
-      else disposeScene();
+      else { disposeScene(); ctx.effectsDone(); }
     };
     release();
   }
@@ -655,7 +678,7 @@ export function initRealRender(ctx) {
   $('stop').addEventListener('click', () => { if (job) job.stop = true; });
   $('go').addEventListener('click', () => (tour ? (reveal(), renderVideo()) : photoNow()));
   $('test').addEventListener('click', testFrame);
-  $('save').addEventListener('click', () => engine.renderer.domElement.toBlob(b => download(b, `render-3dpro-${Date.now()}.png`), 'image/png'));
+  $('save').addEventListener('click', () => engine.out.toBlob(b => download(b, `render-3dpro-${Date.now()}.png`), 'image/png'));
   $('size').addEventListener('change', e => { prefs.size = e.target.value; savePrefs(); });
   $('quality').addEventListener('change', e => { prefs[tour ? 'video' : 'photo'] = Number(e.target.value); savePrefs(); });
   $('bright').addEventListener('input', e => {
@@ -666,6 +689,7 @@ export function initRealRender(ctx) {
   });
   $('lamps').addEventListener('change', e => { prefs.lamps = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
   $('smooth').addEventListener('change', e => { prefs.smooth = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
+  $('effects').addEventListener('change', e => { prefs.effects = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
   $('floor').addEventListener('change', e => { prefs.floor = e.target.checked; sceneDirty = true; savePrefs(); });
   $('fast').addEventListener('change', e => { prefs.fast = e.target.checked; savePrefs(); });
   // con la ventana abierta, las teclas no deben mover ni borrar piezas

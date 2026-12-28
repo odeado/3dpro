@@ -1561,9 +1561,13 @@ export function initPartFX(app) {
     });
   }
   // clean = para foto o video: sin la marca del pivote
-  function applySpin(clean) {
+  // still = los efectos avanzan pero las piezas quedan donde estan (el render ya las tiene)
+  function applySpin(clean, still) {
     restoreSpin();
+    const go = step;
+    if (still) step = 0;
     move();
+    step = go;
     place();
     if (clean) { axisLine.visible = false; dot.style.display = 'none'; } else updPivot();
     step = 0; // si se vuelve a dibujar este mismo cuadro, no avanza de nuevo
@@ -1828,7 +1832,8 @@ export function initPartFX(app) {
   const glowNone = new THREE.MeshBasicMaterial({ visible: false });
 
   // Reemplaza a renderer.render(scene, camera) respetando el cuadro (4 vistas)
-  function draw(camera) {
+  // backdrop = una imagen ya calculada (✨ Render): se dibuja de fondo y encima solo los efectos
+  function draw(camera, backdrop = null) {
     const base = ambient(camera);
     const light = darken(camera);
     const lit = [];
@@ -1836,9 +1841,54 @@ export function initPartFX(app) {
     const undress = hologram.dress();
     const air = !camera.isOrthographicCamera && volOf();
     if (air) volume.shadows(air.shadow ? volumes : [], [fxGroup, ...app.marks().filter(Boolean)], filming);
-    try { paint(camera); } finally { undress(); lit.forEach(([mesh, m]) => { mesh.material = m; }); light(); base(); }
+    try { paint(camera, backdrop); } finally { undress(); lit.forEach(([mesh, m]) => { mesh.material = m; }); light(); base(); }
   }
-  function paint(camera) {
+  const backMat = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false, uniforms: { t: { value: null } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(t, vUv).rgb, 1.0); }' });
+  const holeMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+  // Las piezas ya estan en la imagen: aqui solo tapan lo que queda detras de ellas
+  function drawOverImage(camera, image) {
+    backMat.uniforms.t.value = image;
+    pass(backMat, null);
+    const undo = [];
+    const visit = o => {
+      if (!o.visible) return;
+      const hide = () => { o.visible = false; undo.push(() => { o.visible = true; }); };
+      if (o === hall || (o.parent !== fxGroup && !o.userData.fxGlow && (o.isLine || o.isPoints || o.isSprite))) return hide();
+      if (o === fxGroup) return;
+      if (o.isMesh && !o.userData.fxGlow) {
+        const m = Array.isArray(o.material) ? o.material[0] : o.material;
+        if (!m || m.visible === false) return;
+        if (m.isShadowMaterial || o.renderOrder === 999) return hide();
+        // el holograma se dibuja tal cual; por el vidrio se ven los efectos
+        if (!m.isShaderMaterial || glowing.has(o)) {
+          const old = o.material, clear = (m.transparent && m.opacity < 0.9) || m.transmission > 0.2 || m.depthWrite === false;
+          o.material = clear ? glowNone : holeMat;
+          undo.push(() => { o.material = old; });
+        }
+      }
+      o.children.forEach(visit);
+    };
+    visit(scene);
+    const bg = scene.background, auto = renderer.autoClear, color = renderer.getClearColor(new THREE.Color()), alpha = renderer.getClearAlpha();
+    const blend = wet && wet.material.blending;
+    scene.background = null;
+    renderer.autoClear = false;
+    renderer.setClearColor(0x000000, 0);
+    if (hall.visible) undo.push(() => { hall.visible = true; });
+    hall.visible = false;
+    // el piso ya refleja las piezas: aqui suma solo el reflejo de los efectos
+    if (wet) wet.material.blending = THREE.AdditiveBlending;
+    try { renderer.render(scene, camera); } finally {
+      if (wet) wet.material.blending = blend;
+      renderer.autoClear = auto;
+      renderer.setClearColor(color, alpha);
+      scene.background = bg;
+      undo.reverse().forEach(f => f());
+    }
+  }
+  function paint(camera, backdrop) {
     // las copias y el humo son de la vista 3D, no de las vistas planas
     hall.visible = !camera.isOrthographicCamera;
     if (smoke) smoke.visible = !camera.isOrthographicCamera && !!showOf()?.smoke;
@@ -1846,12 +1896,12 @@ export function initPartFX(app) {
     if (flareTex) parts.forEach(p => { [p.sprite, p.hotSprite, p.lens].forEach(sp => { if (sp && p.light) sp.visible = sp.material.opacity > 0.01 && !camera.isOrthographicCamera; }); });
     // una camara con "fondo desenfocado" (vendor/Cameras.js) manda sobre el ambiente
     const own = camera.isPerspectiveCamera ? camera.userData.blur : null;
-    const dof = own ? { amount: own.amount, focus: 100 }
+    const dof = backdrop ? null : own ? { amount: own.amount, focus: 100 }
       : env.dof && env.dof.on && camera.isPerspectiveCamera ? merged(ENV_FX.dof, env.dof) : null;
     const air = camera.isOrthographicCamera ? null : volOf();
     const glow = hasGlow() || hologram.count > 0 || !!(air && volumes.length);
-    const bounce = app.bounce && app.bounce.active(camera) ? app.bounce : null; // vendor/LightBounce.js
-    if (!dof && !glow && !bounce) { renderer.render(scene, camera); return; }
+    const bounce = !backdrop && app.bounce && app.bounce.active(camera) ? app.bounce : null; // vendor/LightBounce.js
+    if (!dof && !glow && !bounce) { if (backdrop) drawOverImage(camera, backdrop); else renderer.render(scene, camera); return; }
     const view = renderer.getViewport(new THREE.Vector4());
     const ratio = renderer.getPixelRatio();
     const w = Math.max(2, Math.round(view.z * ratio)), h = Math.max(2, Math.round(view.w * ratio));
@@ -1870,6 +1920,8 @@ export function initPartFX(app) {
       u.amount.value = dof.amount / 100 * 0.03;
       u.aspect.value = w / h;
       pass(dofMat, null);
+    } else if (backdrop) {
+      drawOverImage(camera, backdrop);
     } else if (bounce) {
       bounce.render(scene, camera, w, h, app.marks().filter(o => o && !o.receiveShadow));
     } else {
@@ -2263,7 +2315,7 @@ export function initPartFX(app) {
       applySpin(true);
       const undo = [restoreSpin];
       fxGroup.children.forEach(o => {
-        if (o.visible && (!o.isLight || o.userData.shine)) { o.visible = false; undo.push(() => { o.visible = true; }); }
+        if (o.visible && o !== hall && (!o.isLight || o.userData.shine)) { o.visible = false; undo.push(() => { o.visible = true; }); }
       });
       glowing.forEach(g => (Array.isArray(g.mesh.material) ? g.mesh.material : [g.mesh.material]).forEach(m => {
         if (!m.emissive) return;
@@ -2273,6 +2325,14 @@ export function initPartFX(app) {
         undo.push(() => { m.emissive.copy(color); m.emissiveIntensity = power; });
       }));
       return () => undo.reverse().forEach(f => f());
+    },
+    dressHolo: () => hologram.dress(),
+    // cuanto bajan las luces y el fondo con En vivo, Humo en luces o Entorno, y si el piso refleja
+    mood() {
+      const a = ambOf(), sw = showOf(), dim = sw || volOf(), k = dim ? 1 - dim.dark / 100 : 1;
+      const w = env.wet && env.wet.on ? merged(ENV_FX.wet, env.wet).str : sw && sw.floor ? 85 : 0;
+      return { light: (a ? a.light / 100 : 1) * k, env: (a ? a.envI / 100 : 1) * (dim ? Math.max(0.06, k) : 1),
+        night: dim && dim.dark > 30 ? night : null, mirror: w / 100 };
     },
     syncUI: () => ui.sync(),
     getEnv: () => JSON.parse(JSON.stringify(env)),

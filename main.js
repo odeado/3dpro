@@ -15433,6 +15433,39 @@ const realRender = initRealRender({
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   scene, sceneObjects, boxTile, boxUV,
   viewCamera: () => cameras.fix(perspCam.clone()),
+  // Los efectos (rayos, particulas, humo, glow...) encima de la imagen calculada.
+  // Con fixed = { t, dt } avanzan, para el video. Devuelve el lienzo con todo.
+  drawEffects(camera, image, width, height, fixed) {
+    const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+    renderer.setScissorTest(false);
+    if (size.x !== width || size.y !== height) {
+      renderer.setPixelRatio(1);
+      renderer.setSize(width, height, false);
+    }
+    renderer.setViewport(0, 0, width, height);
+    const hidden = hideEditorMarks();
+    if (ground.visible) { ground.visible = false; hidden.push(ground); }
+    openings.showHoles();
+    hardware.showHoles();
+    assembly.apply();
+    if (fixed) partFX.tick(fixed);
+    try {
+      partFX.applySpin(true, true);
+      fur.sync(0);
+      partFX.draw(camera, image);
+    } finally {
+      partFX.restoreSpin();
+      assembly.restore();
+      hardware.hideHoles();
+      openings.hideHoles();
+      hidden.forEach(o => { o.visible = true; });
+    }
+    return renderer.domElement;
+  },
+  effectsDone() {
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+  },
   // La escena tal como se ve en una foto: sin marcas, con huecos y agujeros
   withSceneReady(fn) {
     selectMany([]);
@@ -15444,9 +15477,11 @@ const realRender = initRealRender({
     assembly.apply();
     fur.update(true);
     fur.sync();
+    const undress = partFX.dressHolo(); // el holograma va con los efectos, no como pieza solida
     try {
       fn();
     } finally {
+      undress();
       assembly.restore();
       hardware.hideHoles();
       openings.hideHoles();
@@ -15456,7 +15491,7 @@ const realRender = initRealRender({
   },
   lightState() {
     const look = looks.current();
-    return { sun: dirLight, sky: look.sky, studio: look.id === 'estudio', skyPower: look.sky ? 1 : 0.7,
+    return { sun: dirLight, sky: look.sky, studio: look.id === 'estudio', skyPower: look.sky ? 1 : 0.7, mood: partFX.mood(),
       exposure: renderer.toneMappingExposure };
   }
 });
