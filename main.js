@@ -1989,6 +1989,7 @@ function duplicateSelection() {
     return nid;
   });
   remapJoints(copied);
+  copied.forEach(id => { const e = sceneObjects.get(id); if (copied.has(e.hairHost)) e.hairHost = copied.get(e.hairHost); });
   selectMany(copies);
   pushHistory();
 }
@@ -7811,6 +7812,7 @@ let historyIndex = -1;
 
 function snapshotScene() {
   stopRigPlay(); // que no se guarde un cuadro del medio del movimiento
+  fur?.follow(); // los mechones ya en su lugar junto a su pieza
   return Array.from(sceneObjects.values()).map(snapshotEntry);
 }
 
@@ -7857,6 +7859,7 @@ function snapshotEntry(e) {
       matGlowColor: e.matGlowColor || null,
       fx: e.fx ? JSON.parse(JSON.stringify(e.fx)) : null,
       fur: e.fur ? JSON.parse(JSON.stringify(e.fur)) : null,
+      hairHost: e.hairHost,
       gradEnabled: !!e.gradEnabled,
       gradA: e.gradA || null,
       gradB: e.gradB || null,
@@ -8084,6 +8087,7 @@ function buildEntryFromSnapshot(s) {
     matGlowColor: s.matGlowColor || null,
     fx: s.fx ? JSON.parse(JSON.stringify(s.fx)) : null,
     fur: s.fur ? JSON.parse(JSON.stringify(s.fur)) : null,
+    hairHost: s.hairHost,
     gradEnabled: !!s.gradEnabled,
     gradA: s.gradA || '#ff4fd8',
     gradB: s.gradB || '#ffd34f',
@@ -8392,6 +8396,7 @@ function deepCloneSubtree(rootId, copied) {
     dst.symmetrySourceId = remap(dst.symmetrySourceId);
     dst.isMirrorOf = remap(dst.isMirrorOf);
     dst.textSplineTargetId = remap(dst.textSplineTargetId);
+    if (oldToNew.has(dst.hairHost)) dst.hairHost = oldToNew.get(dst.hairHost);
     if (dst.rig) dst.rig.attach = dst.rig.attach.map(a => ({ ...a, id: remap(a.id) })).filter(a => a.id != null);
   });
   loadRigs(Array.from(oldToNew.values()).map(id => sceneObjects.get(id)));
@@ -9679,13 +9684,21 @@ let hairRefDistance = 200; // profundidad de referencia para cuando el trazo se 
 let pendingHairPoint = null;
 let hairPreviewMesh = null;
 
+// Las piezas de donde puede nacer pelo (ni otros pelos, ni luces, ni grupos).
+function hairSurfaces() {
+  return Array.from(sceneObjects.values())
+    .filter(o => o.mesh.isMesh && !['hair', 'spline', 'null'].includes(o.kind) && !isLightKind(o.kind) && o.visible && !isAncestorHidden(o) && !isOffView(o))
+    .map(o => o.pickMesh);
+}
+let hairRootRay = null; // con que rayo nacio el trazo (para copiarlo al otro lado)
+let hairAirWarned = false;
+
 function nextHairPoint(clientX, clientY) {
   const { rect, cam } = getPointerRayContext(clientX, clientY);
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const pickable = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o) && !isOffView(o)).map(o => o.pickMesh);
-  const hits = raycaster.intersectObjects(pickable, false);
+  const hits = raycaster.intersectObjects(hairSurfaces(), false);
   if (hits.length) {
     hairRefDistance = hits[0].distance;
     return hits[0].point.clone();
@@ -9693,6 +9706,15 @@ function nextHairPoint(clientX, clientY) {
   const p = new THREE.Vector3();
   raycaster.ray.at(hairRefDistance, p);
   return p;
+}
+
+// La copia del otro lado solo vale si ahi tambien hay pieza donde nacer.
+function mirroredRootOnPiece() {
+  if (!hairRootRay) return false;
+  const flip = v => new THREE.Vector3(-v.x, v.y, v.z);
+  raycaster.set(flip(hairRootRay.origin), flip(hairRootRay.direction));
+  const hit = raycaster.intersectObjects(hairSurfaces(), false)[0];
+  return !!hit && hit.point.distanceTo(flip(hairPoints[0])) < Math.max(8, HAIR_ROOT_RADIUS * 3);
 }
 
 function nextSplineDraftPoint(clientX, clientY) {
@@ -9796,7 +9818,8 @@ function finishHairStroke() {
   if (hairPoints.length < 2) { hairPoints = []; return; }
   const mainId = createHairObjectFromPoints(hairPoints);
 
-  if (symmetryXInput && symmetryXInput.checked) {
+  const mirror = document.getElementById('hairMirror');
+  if (mirror && mirror.checked && (document.getElementById('hairAir').checked || mirroredRootOnPiece())) {
     const symPoints = hairPoints.map(p => new THREE.Vector3(-p.x, p.y, p.z));
     createHairObjectFromPoints(symPoints);
   }
@@ -11689,7 +11712,17 @@ wrap.addEventListener('pointerdown', (e) => {
   // si el trazo parte en el aire, que quede a la altura de lo que se mira (no pegado a la camara)
   hairRefDistance = activeCamera.position.distanceTo(orbit.target);
   clearHairPreview();
-  hairPoints = [nextHairPoint(e.clientX, e.clientY)];
+  const root = nextHairPoint(e.clientX, e.clientY); // deja el rayo apuntando aqui
+  const onPiece = raycaster.intersectObjects(hairSurfaces(), false).length > 0;
+  if (!onPiece && !document.getElementById('hairAir').checked) {
+    // fuera de una pieza no nace pelo: ese arrastre gira la vista
+    if (!hairAirWarned) showToast('El pelo sale de una pieza: empieza el trazo encima de ella.', 'info');
+    hairAirWarned = true;
+    hairPoints = [];
+    return;
+  }
+  hairRootRay = raycaster.ray.clone();
+  hairPoints = [root];
   hairDragging = true;
   orbit.enabled = false;
   pendingHairPoint = { clientX: e.clientX, clientY: e.clientY };
@@ -13120,6 +13153,16 @@ function rigSkinForExport(entry) {
       }
       if (owner) break;
     }
+  }
+  // un mechon dibujado obedece a lo mismo que la pieza donde nace
+  if (!owner && entry.kind === 'hair' && sceneObjects.has(entry.hairHost)) {
+    const host = sceneObjects.get(entry.hairHost);
+    if (host._rig) { owner = host; bone = fur.boneOf(entry); }
+    else for (const e of sceneObjects.values()) {
+      const a = e._rig && e.rig.attach.find(x => x.id === host.id);
+      if (a) { owner = e; bone = e.rig.bones.findIndex(b => b.key === a.key); break; }
+    }
+    if (bone < 0) owner = null;
   }
   if (!owner) return null;
   const body = rigBodyMatrix(owner);
@@ -15099,6 +15142,16 @@ fur = createFur({
   endBrush() { if (selectedId != null) selectObject(selectedId); },
   holdView(on) { orbit.enabled = !on; },
   skinForExport: host => rigSkinForExport(host),
+  // como movieron los huesos cada parte de una pieza (para los mechones)
+  rig(host) {
+    if (!host._rig) return null;
+    const bones = rigBody(host).bones, body = rigBodyMatrix(host), mats = host._rig.mats;
+    return {
+      count: bones.length,
+      matrix: k => body.clone().multiply(mats[k]).multiply(body.clone().invert()),
+      distance: (k, p) => distToBone(bones, k, p.applyMatrix4(body.clone().invert()).toArray())
+    };
+  },
   pushHistory
 });
 
@@ -15224,7 +15277,7 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
       fur.update();
       partFX.tick({ t, dt });
       partFX.applySpin(true);
-      fur.sync();
+      fur.sync(dt);
       partFX.draw(camera);
       partFX.restoreSpin();
       assembly.restore();

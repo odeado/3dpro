@@ -2217,11 +2217,24 @@ export function initPartFX(app) {
         useSong(f, f.name).then(() => { audio.el.currentTime = 0; playSong(true); syncEnv(); })
           .catch(() => app.toast('No pude leer esa canción. Prueba con un MP3.', 'error'));
       });
-      panel.append(file, button(audio.name ? '🎵 ' + audio.name : '🎵 Elegir música…', () => file.click()));
+      // el nombre de la cancion se recorta con "…"; entero al dejar el puntero encima
+      const songBtn = button('🎵', () => file.click());
+      const songName = document.createElement('span');
+      songName.textContent = audio.name || 'Elegir música…';
+      songName.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      songBtn.appendChild(songName);
+      songBtn.style.minWidth = '0';
+      if (audio.name) songBtn.title = audio.name + ' (toca para cambiarla)';
+      panel.append(file, songBtn);
       if (audio.name) {
         const on = audio.el && !audio.el.paused;
         panel.appendChild(button(on ? '⏸ Parar música' : '▶ Tocar música', () => { playSong(!on); setTimeout(syncEnv, 80); }));
       }
+      const songHint = document.createElement('div');
+      songHint.className = 'fx-row';
+      songHint.id = 'fxSongHint';
+      songHint.textContent = 'La música mueve solo los efectos donde elijas «Con música»: glow, luces, rayos, partículas, giros y piso de luces.';
+      panel.appendChild(songHint);
       const hint = document.createElement('div');
       hint.className = 'fx-row';
       hint.textContent = 'Los efectos de cada pieza están a la derecha, en Material → Efectos.';

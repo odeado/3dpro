@@ -13,12 +13,12 @@
 import * as THREE from 'three';
 
 export const FUR_STYLES = {
-  peluche:  { label: 'Peluche',  lenK: 0.042, count: 22000, fluff: 0.55, fall: 0.15, curl: 0,    clump: 0.1,  thick: 1.1 },
-  pomposo:  { label: 'Pomposo',  lenK: 0.095, count: 19000, fluff: 0.7,  fall: 0.12, curl: 0.14, clump: 0.3,  thick: 1.1 },
+  peluche:  { label: 'Peluche',  lenK: 0.042, count: 22000, fluff: 0.55, fall: 0.3, curl: 0,    clump: 0.1,  thick: 1.1 },
+  pomposo:  { label: 'Pomposo',  lenK: 0.095, count: 19000, fluff: 0.7,  fall: 0.3, curl: 0.14, clump: 0.3,  thick: 1.1 },
   cortito:  { label: 'Cortito',  lenK: 0.022, count: 24000, fluff: 0.25, fall: 0,    curl: 0,    clump: 0,    thick: 1.1 },
-  liso:     { label: 'Liso',     lenK: 0.18,  count: 15000, fluff: 0.12, fall: 0.8,  curl: 0,    clump: 0.2,  thick: 0.9 },
-  rizado:   { label: 'Rizado',   lenK: 0.085, count: 13000, fluff: 0.5,  fall: 0.1,  curl: 0.85, clump: 0.35, thick: 1 },
-  mechones: { label: 'Mechones', lenK: 0.11,  count: 16000, fluff: 0.4,  fall: 0.35, curl: 0,    clump: 0.85, thick: 1.15 }
+  liso:     { label: 'Liso',     lenK: 0.18,  count: 15000, fluff: 0.12, fall: 0.85,  curl: 0,    clump: 0.2,  thick: 0.9 },
+  rizado:   { label: 'Rizado',   lenK: 0.085, count: 13000, fluff: 0.5,  fall: 0.2,  curl: 0.85, clump: 0.35, thick: 1 },
+  mechones: { label: 'Mechones', lenK: 0.11,  count: 16000, fluff: 0.4,  fall: 0.45, curl: 0,    clump: 0.85, thick: 1.15 }
 };
 const MAX_HAIRS = 45000;
 
@@ -391,6 +391,93 @@ export function buildLockGeometry(points, rootRadius, tipRadius) {
   return geo;
 }
 
+// ---------- movimiento: resortes que se quedan un poco atras ----------
+const CLUSTERS = 96; // grupos de pelos que se mecen juntos (barato tambien en tablet)
+
+function swayMaterial(base, hug) {
+  const m = base.clone();
+  const uniforms = { uLag: { value: Array.from({ length: CLUSTERS }, () => new THREE.Vector3()) }, uHug: { value: hug } };
+  patchSway(m, uniforms);
+  return { material: m, uniforms };
+}
+function patchSway(material, uniforms) {
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, uniforms);
+    shader.vertexShader = `attribute float aLag;\nattribute float aBend;\nuniform vec3 uLag[${CLUSTERS}];\nuniform float uHug;\n` +
+      shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      {
+        vec3 o = uLag[int(aLag + 0.5)] * aBend;
+        vec3 nn = normalize(normal);
+        o -= nn * min(dot(o, nn), 0.0) * 0.85 * uHug; // que no se meta en la pieza
+        transformed += o;
+      }`);
+  };
+  material.customProgramCacheKey = () => 'pelo-con-movimiento';
+  material.needsUpdate = true;
+}
+
+// Reparte los pelos en grupos cercanos y deja anotado cuanto se dobla cada vertice.
+function clusterHairs(built) {
+  const { hairs, perHair, base } = built;
+  const n = Math.min(CLUSTERS, hairs);
+  const reps = [], step = Math.max(1, Math.floor(hairs / 1500));
+  const dist2 = (a, b) => (base[a * 3] - base[b * 3]) ** 2 + (base[a * 3 + 1] - base[b * 3 + 1]) ** 2 + (base[a * 3 + 2] - base[b * 3 + 2]) ** 2;
+  const sample = [];
+  for (let h = 0; h < hairs; h += step) sample.push(h);
+  const far = sample.map(() => Infinity);
+  let next = 0;
+  while (reps.length < n && sample.length) {
+    const r = sample[next];
+    reps.push(r);
+    let best = -1;
+    sample.forEach((h, i) => { far[i] = Math.min(far[i], dist2(h, r)); if (far[i] > best) { best = far[i]; next = i; } });
+  }
+  const verts = built.geometry.attributes.position.count;
+  const lag = new Float32Array(verts), bend = new Float32Array(verts), segs = (perHair - 1) / 3;
+  for (let h = 0; h < hairs; h++) {
+    let c = 0, best = Infinity;
+    for (let i = 0; i < reps.length; i++) { const d = dist2(h, reps[i]); if (d < best) { best = d; c = i; } }
+    for (let k = 0; k < perHair; k++) {
+      const f = Math.floor(k / 3) / segs;
+      lag[h * perHair + k] = c;
+      bend[h * perHair + k] = f * f;
+    }
+  }
+  built.geometry.setAttribute('aLag', new THREE.BufferAttribute(lag, 1));
+  built.geometry.setAttribute('aBend', new THREE.BufferAttribute(bend, 1));
+  return reps.map(h => h * perHair);
+}
+
+// Un paso de los resortes. `verts`: vertices guia; `max`: cuanto se pueden atrasar (mm).
+const tmpT = new THREE.Vector3(), tmpO = new THREE.Vector3(), tmpM = new THREE.Matrix3();
+function swing(state, mesh, verts, uniforms, sway, max, dt) {
+  const n = verts.length, out = uniforms.uLag.value, pos = mesh.geometry.attributes.position;
+  const fresh = !state.x || state.x.length !== n * 3;
+  if (fresh) { state.x = new Float64Array(n * 3); state.v = new Float64Array(n * 3); }
+  tmpM.setFromMatrix4(mesh.matrixWorld).invert();
+  const stiff = 260 - 190 * sway, drag = 2 * 0.2 * Math.sqrt(stiff);
+  const steps = Math.max(1, Math.ceil(dt / (1 / 120))), h = dt / steps;
+  const { x, v } = state;
+  for (let i = 0; i < n; i++) {
+    tmpT.fromBufferAttribute(pos, verts[i]).applyMatrix4(mesh.matrixWorld);
+    const t = [tmpT.x, tmpT.y, tmpT.z], o = i * 3;
+    for (let a = 0; a < 3; a++) {
+      if (fresh || !(sway > 0)) { x[o + a] = t[a]; v[o + a] = 0; continue; }
+      for (let q = 0; q < steps; q++) {
+        v[o + a] += (stiff * (t[a] - x[o + a]) - drag * v[o + a]) * h;
+        x[o + a] += v[o + a] * h;
+      }
+    }
+    tmpO.set(x[o] - t[0], x[o + 1] - t[1], x[o + 2] - t[2]);
+    const len = tmpO.length(), limit = max * Math.min(1, sway * 2);
+    if (len > limit) {
+      tmpO.multiplyScalar(limit / len);
+      for (let a = 0; a < 3; a++) { x[o + a] = t[a] + tmpO.getComponent(a); v[o + a] *= 0.7; }
+    }
+    out[i].copy(tmpO).applyMatrix3(tmpM);
+  }
+}
+
 // Muestra dibujada de cada estilo, para los botones.
 function thumbnail(style) {
   const st = FUR_STYLES[style], cv = document.createElement('canvas');
@@ -536,6 +623,7 @@ export function createFur(ctx) {
     if (!it) return;
     group.remove(it.mesh);
     it.mesh.geometry.dispose();
+    it.mesh.material.dispose();
     items.delete(id);
   }
 
@@ -567,7 +655,7 @@ export function createFur(ctx) {
         const built = buildFur(rest, s, down, fur, own.marks, look);
         if (!built) { drop(id); return; }
         if (!it) {
-          const mesh = new THREE.Mesh(built.geometry, materialFor(fur.shine));
+          const mesh = new THREE.Mesh(built.geometry);
           mesh.matrixAutoUpdate = false;
           mesh.receiveShadow = true;
           mesh.raycast = () => {};
@@ -578,10 +666,18 @@ export function createFur(ctx) {
           it.mesh.geometry.dispose();
           it.mesh.geometry = built.geometry;
         }
-        Object.assign(it, { built, sig, at: now, poseSig: null, restPos: null });
+        Object.assign(it, { built, sig, at: now, poseSig: null, restPos: null, reps: clusterHairs(built), shine: null });
       }
       it.mesh.visible = true;
-      it.mesh.material = materialFor(fur.shine);
+      if (it.shine !== (fur.shine || 0)) {
+        if (it.uniforms) it.mesh.material.dispose();
+        const made = swayMaterial(materialFor(fur.shine), 1);
+        it.mesh.material = made.material;
+        it.uniforms = made.uniforms;
+        it.shine = fur.shine || 0;
+      }
+      it.sway = fur.sway != null ? fur.sway : 0.5;
+      it.len = fur.len;
       if (e._rig) {
         const poseSig = `${shown.uuid}:${shown.attributes.position.version}`;
         if (it.poseSig !== poseSig) {
@@ -598,15 +694,122 @@ export function createFur(ctx) {
     });
   }
 
-  // Justo antes de dibujar: cada pelaje en el lugar de su pieza.
-  function sync() {
+  // Justo antes de dibujar: cada pelaje en el lugar de su pieza, y se mece.
+  let last = 0;
+  function sync(step) {
+    const now = performance.now();
+    const dt = step != null ? step : Math.min(0.05, last ? (now - last) / 1000 : 0);
+    last = now;
+    follow();
     items.forEach((it, id) => {
       const e = sceneObjects.get(id);
       if (!e) return;
       e.mesh.updateWorldMatrix(true, false);
       it.mesh.matrix.copy(e.mesh.matrixWorld);
+      it.mesh.matrixWorld.copy(e.mesh.matrixWorld);
       it.mesh.matrixWorldNeedsUpdate = true;
+      if (it.uniforms) swing(it, it.mesh, it.reps, it.uniforms, it.sway, it.len * 1.1, dt);
     });
+    sceneObjects.forEach(e => { if (e.kind === 'hair' && e.visible) swingLock(e, dt); });
+  }
+
+  // ---------- mechones dibujados: pegados a su pieza, y se mecen ----------
+  const tri = new THREE.Triangle(), near = new THREE.Vector3();
+  function nearestPiece(point) {
+    let found = null, best = 8; // mm
+    const box = new THREE.Box3();
+    sceneObjects.forEach(e => {
+      if (!e.mesh.isMesh || e.mesh.material.visible === false || ['hair', 'spline', 'decal'].includes(e.kind)) return;
+      const geo = e.mesh.geometry, P = geo.attributes.position;
+      if (!P) return;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      e.mesh.updateWorldMatrix(true, false);
+      if (box.copy(geo.boundingBox).applyMatrix4(e.mesh.matrixWorld).distanceToPoint(point) > best) return;
+      const I = geo.index, n = I ? I.count : P.count;
+      for (let t = 0; t + 2 < n; t += 3) {
+        [tri.a, tri.b, tri.c].forEach((v, k) => v.fromBufferAttribute(P, I ? I.getX(t + k) : t + k).applyMatrix4(e.mesh.matrixWorld));
+        const d = tri.closestPointToPoint(point, near).distanceTo(point);
+        if (d < best) { best = d; found = e.id; }
+      }
+    });
+    return found;
+  }
+
+  const same = (a, b) => a.elements.every((v, i) => Math.abs(v - b.elements[i]) < 2e-3);
+  // Cuanto se movio la piel (por los huesos) donde nace el mechon.
+  function boneMove(host, bone) {
+    const rig = ctx.rig(host);
+    return rig && bone >= 0 ? rig.matrix(bone) : new THREE.Matrix4();
+  }
+  function boneNear(host, point) {
+    const rig = ctx.rig(host);
+    if (!rig) return -1;
+    let best = 0, d = Infinity;
+    for (let k = 0; k < rig.count; k++) {
+      const q = rig.distance(k, point.clone().applyMatrix4(rig.matrix(k).invert()));
+      if (q < d) { d = q; best = k; }
+    }
+    return best;
+  }
+
+  function follow() {
+    sceneObjects.forEach(e => {
+      if (e.kind !== 'hair') return;
+      e.mesh.updateWorldMatrix(true, false);
+      // los de antes (y los nuevos) se pegan a la pieza donde nacen
+      if (e.hairHost === undefined) e.hairHost = nearestPiece(new THREE.Vector3().setFromMatrixPosition(e.mesh.matrixWorld));
+      const host = e.hairHost != null && sceneObjects.get(e.hairHost);
+      if (!host) return;
+      host.mesh.updateWorldMatrix(true, false);
+      let f = e._follow;
+      const rigged = !!ctx.rig(host);
+      // primera vez, o si movieron el mechon a mano: se anota donde va
+      if (!f || f.host !== host || f.rigged !== rigged || !same(e.mesh.matrixWorld, f.last)) {
+        const moved = f && f.host === host && f.rigged === rigged;
+        const bone = moved ? f.bone : boneNear(host, new THREE.Vector3().setFromMatrixPosition(e.mesh.matrixWorld));
+        const rest = host.mesh.matrixWorld.clone().invert()
+          .multiply(boneMove(host, bone).invert()).multiply(e.mesh.matrixWorld);
+        // al entrar o salir de los huesos vale lo ya anotado
+        const keep = f && f.host === host && f.rigged !== rigged && same(e.mesh.matrixWorld, f.last);
+        f = e._follow = { host, rigged, bone, rest: keep ? f.rest : rest, last: e.mesh.matrixWorld.clone() };
+        if (!keep) return;
+      }
+      const want = boneMove(host, f.bone).multiply(host.mesh.matrixWorld).multiply(f.rest);
+      if (same(want, e.mesh.matrixWorld)) return;
+      const parent = e.mesh.parent;
+      parent.updateWorldMatrix(true, false);
+      parent.matrixWorld.clone().invert().multiply(want).decompose(e.mesh.position, e.mesh.quaternion, e.mesh.scale);
+      e.mesh.updateWorldMatrix(false, false);
+      f.last.copy(e.mesh.matrixWorld);
+    });
+  }
+
+  function swingLock(e, dt) {
+    const geo = e.mesh.geometry, material = e.mesh.material;
+    if (!geo.attributes.position || !material || Array.isArray(material)) return;
+    if (!geo.userData.tip) {
+      const P = geo.attributes.position, v = new THREE.Vector3();
+      let max = 0, tip = 0;
+      const far = new Float32Array(P.count);
+      for (let i = 0; i < P.count; i++) {
+        far[i] = v.fromBufferAttribute(P, i).length(); // el mechon nace en su origen
+        if (far[i] > max) { max = far[i]; tip = i; }
+      }
+      geo.setAttribute('aLag', new THREE.BufferAttribute(new Float32Array(P.count), 1));
+      geo.setAttribute('aBend', new THREE.BufferAttribute(far.map(d => (d / (max || 1)) ** 2), 1));
+      geo.userData.tip = { vertex: tip, length: max };
+    }
+    let st = material.userData.sway;
+    if (!st || !st.uniforms) {
+      const uniforms = { uLag: { value: Array.from({ length: CLUSTERS }, () => new THREE.Vector3()) }, uHug: { value: 0 } };
+      patchSway(material, uniforms);
+      st = {};
+      // fuera de userData al copiar: no es parte del material guardado
+      Object.defineProperty(material.userData, 'sway', { value: { uniforms, state: st }, configurable: true, writable: true });
+      st = material.userData.sway;
+    }
+    e.mesh.updateWorldMatrix(true, false);
+    swing(st.state, e.mesh, [geo.userData.tip.vertex], st.uniforms, 0.55, geo.userData.tip.length * 0.45, dt);
   }
 
   // ---------- ponerlo y ajustarlo ----------
@@ -643,6 +846,7 @@ export function createFur(ctx) {
         tip: old.tip || null,
         pattern: old.pattern || 'pieza',
         shine: old.shine != null ? old.shine : 0.45,
+        sway: old.sway != null ? old.sway : 0.5,
         seed: old.seed || 1 + Math.floor(Math.random() * 1e6),
         marks: old.marks || []
       };
@@ -773,6 +977,8 @@ export function createFur(ctx) {
         ${slider('count', 'Cantidad', 1000, 40000, 500)}
         ${slider('fluff', 'Esponjoso', 0, 1, 0.05)}
         ${slider('shine', 'Brillo', 0, 1, 0.05)}
+        ${slider('fall', 'Gravedad', 0, 1, 0.05)}
+        ${slider('sway', 'Movimiento', 0, 1, 0.05)}
         <label class="fur-row"><span>Color</span><input type="color" data-c="color"><span style="margin-left:8px;">Puntas</span><input type="color" data-c="tip"></label>
         <div class="fur-buttons">
           <button type="button" data-brush="quitar">✂️ Quitar donde pinte</button>
@@ -782,7 +988,6 @@ export function createFur(ctx) {
         <details>
           <summary>Más opciones</summary>
           <div style="display:flex; flex-direction:column; gap:8px; padding-top:6px;">
-            ${slider('fall', 'Caída', 0, 1, 0.05)}
             ${slider('curl', 'Rulos', 0, 1, 0.05)}
             ${slider('clump', 'Mechones', 0, 1, 0.05)}
             ${slider('thick', 'Grosor', 0.3, 2.5, 0.05)}
@@ -847,7 +1052,7 @@ export function createFur(ctx) {
     const colorKey = first && (first.fur.pattern === 'pieza' ? 'pieza' : first.fur.colorKey);
     section.querySelectorAll('[data-color]').forEach(b => b.classList.toggle('active', colorKey === b.dataset.color));
     if (!first || quiet) return;
-    section.querySelectorAll('[data-k]').forEach(i => { if (i !== document.activeElement || i.type !== 'range') i.value = first.fur[i.dataset.k]; });
+    section.querySelectorAll('[data-k]').forEach(i => { if (i !== document.activeElement || i.type !== 'range') i.value = first.fur[i.dataset.k] != null ? first.fur[i.dataset.k] : 0.5; });
     section.querySelector('[data-c="color"]').value = first.fur.color;
     section.querySelector('[data-c="tip"]').value = first.fur.tip || '#' + new THREE.Color(first.fur.color).lerp(new THREE.Color(1, 1, 1), 0.16).getHexString();
     section.querySelector('[data-p="size"]').value = prefs.size || 12;
@@ -898,7 +1103,8 @@ export function createFur(ctx) {
 
   refresh();
   return {
-    update, sync, refresh, exportEntries,
+    update, sync, follow, refresh, exportEntries,
+    boneOf: e => (e._follow ? e._follow.bone : -1),
     exportSkin: entry => skins.get(entry.id) || null,
     painting: () => !!brush,
     stopPainting: () => { if (brush) setBrush(null); }
