@@ -2,12 +2,13 @@
 // Copia lo que se ve a una escena aparte y la dibuja en su propio lienzo, sin
 // tocar la escena de trabajo. main.js entrega lo que necesita en initRealRender().
 import * as THREE from './three.module.js';
+import { createCleaner } from './CleanRender.js';
 
 const PREF_KEY = '3dpro-render';
 const FPS = 30;
 const SIZES = [['1280x720', 'HD 1280×720'], ['1920x1080', 'Full HD 1920×1080'], ['2560x1440', '2K 2560×1440'], ['3840x2160', '4K 3840×2160']];
 const QUALITY = {
-  photo: [[60, 'Rápida (60 pasadas)'], [250, 'Buena (250 pasadas)'], [1000, 'Máxima (1000 pasadas)']],
+  photo: [[30, 'Rápida (30 pasadas)'], [100, 'Buena (100 pasadas)'], [500, 'Máxima (500 pasadas)']],
   video: [[16, 'Borrador (16 pasadas)'], [32, 'Rápida (32 pasadas)'], [48, 'Buena (48 pasadas)'], [128, 'Muy buena (128 pasadas)'], [400, 'Máxima (400 pasadas)']],
 };
 
@@ -136,11 +137,11 @@ function bakeGeometry(mesh, entry, material, tile, boxUV) {
 }
 
 // Materiales iguales se comparten: una sala grande tiene miles de piezas
-function materialFor(source, vertexColors, cache) {
+function materialFor(source, vertexColors, cache, lamp) {
   const keys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'alphaMap'];
   const signature = [source.color && source.color.getHex(), source.roughness, source.metalness, source.opacity, source.transparent,
     source.side, source.alphaTest, source.clearcoat, source.transmission, source.ior, source.emissive && source.emissive.getHex(),
-    source.emissiveIntensity, vertexColors, ...keys.map(k => source[k] && source[k].uuid)].join();
+    source.emissiveIntensity, vertexColors, lamp, ...keys.map(k => source[k] && source[k].uuid)].join();
   let material = cache.get(signature);
   if (material) return material;
   material = new THREE.MeshPhysicalMaterial();
@@ -163,6 +164,7 @@ function materialFor(source, vertexColors, cache) {
     material.emissive.copy(source.emissive);
     material.emissiveIntensity = source.emissiveIntensity;
   }
+  if (lamp) material.castShadow = false; // la luz sale de adentro de la pieza
   cache.set(signature, material);
   return material;
 }
@@ -179,6 +181,36 @@ function calmSparks(material) {
     `vec3 direct = directLightContribution( - ray.direction, surf, state, hitPoint );
     float peak = max( direct.r, max( direct.g, direct.b ) );
     gl_FragColor.rgb += direct * min( 1.0, ( i > 0 ? 0.6 : 8.0 ) / max( peak, 1e-4 ) );`);
+  // Con muchas lamparas: mira varias por punto y elige segun cuanto alumbran ahi
+  // (antes elegia una cualquiera, y casi siempre tocaba una lejana)
+  swap('vec3 directLightContribution( vec3 worldWo,', `LightRecord bestLight( vec3 origin, vec3 normal, vec3 r ) {
+      const int LOOK = 16;
+      LightRecord best;
+      best.pdf = 0.0;
+      float sum = 0.0, bestWeight = 0.0, pick = r.y;
+      for ( int j = 0; j < LOOK; j ++ ) {
+        float at = ( r.x + float( j ) ) / float( LOOK );
+        LightRecord one = randomLightSample( lights.tex, iesProfiles, lights.count, origin, vec3( min( at, 0.999999 ), fract( r.yz + float( j ) * vec2( 0.7548777, 0.5698403 ) ) ) );
+        float weight = one.pdf > 0.0 ? luminance( one.emission ) * ( max( dot( one.direction, normal ), 0.0 ) + 0.01 ) : 0.0;
+        if ( ! ( weight > 0.0 ) ) continue;
+        sum += weight;
+        float take = weight / sum;
+        if ( pick < take ) { best = one; bestWeight = weight; pick = pick / take; } else { pick = ( pick - take ) / ( 1.0 - take ); }
+      }
+      best.pdf = sum > 0.0 ? bestWeight * float( LOOK ) / sum : 0.0;
+      return best;
+    }
+    vec3 directLightContribution( vec3 worldWo,`);
+  swap('LightRecord lightRec = randomLightSample( lights.tex, iesProfiles, lights.count, rayOrigin, rand3( 6 ) );', 'LightRecord lightRec = bestLight( rayOrigin, surf.normal, rand3( 6 ) );');
+  // el cielo recibe siempre una parte fija de los intentos
+  swap('float lightsDenom;', 'float lightsDenom; float skyShare; uniform vec3 fillLight; uniform float fillReach;');
+  swap('float( lights.count + 1u );', 'lights.count != 0u ? float( lights.count ) / 0.75 : 1.0; skyShare = lights.count != 0u ? 0.25 : 1.0;');
+  while (material.fragmentShader.includes('envPdf /= lightsDenom;')) swap('envPdf /= lightsDenom;', 'envPdf *= skyShare;');
+  swap('if ( ! material.castShadow && isShadowRay ) {', 'if ( ! material.castShadow ) {');
+  // luz de relleno: la suma lo que se alcanza a ver desde cada punto, asi los rincones quedan mas oscuros
+  swap('// accumulate emissive color', 'if ( i > 0 ) gl_FragColor.rgb += fillLight * surf.color * state.throughputColor * surfaceHit.dist / ( surfaceHit.dist + fillReach );\n// accumulate emissive color');
+  material.uniforms.fillLight = { value: new THREE.Color(0) };
+  material.uniforms.fillReach = { value: 1 };
   material.needsUpdate = true;
 }
 
@@ -197,6 +229,7 @@ export function initRealRender(ctx) {
       <label>Calidad <select data-a="quality"></select></label>
       <label>Claridad <input type="range" data-a="bright" data-nobox min="-200" max="200" step="5"></label>
       <label>Fuerza de las lámparas <input type="range" data-a="lamps" data-nobox min="-200" max="300" step="10"></label>
+      <label>Luz de relleno <input type="range" data-a="fill" data-nobox min="0" max="200" step="10"></label>
       <label class="row"><input type="checkbox" data-a="smooth"> Suavizar el grano</label>
       <label class="row"><input type="checkbox" data-a="effects"> Efectos (rayos, partículas, glow, humo)</label>
       <label class="row"><input type="checkbox" data-a="floor"> Poner un piso debajo</label>
@@ -217,8 +250,9 @@ export function initRealRender(ctx) {
   const progress = part => { root.querySelector('#rrBar i').style.width = `${Math.round(Math.min(1, part) * 100)}%`; };
   SIZES.forEach(([v, label]) => $('size').add(new Option(label, v)));
 
-  let prefs = { size: '1920x1080', photo: 250, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true };
+  let prefs = { size: '1920x1080', photo: 100, fill: 40, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY))); } catch { /* sin preferencia */ }
+  prefs.photo = { 60: 30, 250: 100, 1000: 500 }[prefs.photo] || prefs.photo; // ahora se limpia con menos pasadas
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* sin almacenamiento */ } };
 
   let open = false, job = null, engine = null, tour = null, hasImage = false, sceneDirty = true, baseExposure = 1;
@@ -235,7 +269,7 @@ export function initRealRender(ctx) {
     tracer.transmissiveBounces = 8;
     tracer.filterGlossyFactor = 0.5;
     calmSparks(tracer._pathTracer.material);
-    const material = new lib.DenoiseMaterial({ sigma: 2.5, threshold: 0.05, kSigma: 1.2 });
+    const cleaner = createCleaner(renderer);
     const plain = new THREE.ShaderMaterial({
       uniforms: { map: { value: null } },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
@@ -257,14 +291,10 @@ export function initRealRender(ctx) {
     image.generateMipmaps = false;
     image.minFilter = THREE.LinearFilter;
     engine = {
-      lib, renderer, tracer, out, camera: null, scene: null, lights: [], lost: false,
+      lib, renderer, tracer, cleaner, out, camera: null, scene: null, lights: [], lost: false,
       // pasa lo calculado al lienzo (con claridad y, si se pide, sin grano)
       show(smooth, fixed) {
-        const mat = smooth ? material : plain;
-        // con mas pasadas hay menos grano: se suaviza menos para no perder detalle
-        material.uniforms.threshold.value = Math.min(0.1, Math.max(0.02, 0.6 / Math.sqrt(Math.max(1, tracer.samples))));
-        mat.uniforms.map.value = tracer.target.texture;
-        quad.material = mat;
+        plain.uniforms.map.value = smooth ? cleaner.clean(tracer.target.texture) : tracer.target.texture;
         renderer.setRenderTarget(null);
         renderer.render(quadScene, quadCamera);
         const { width, height } = renderer.domElement;
@@ -310,6 +340,21 @@ export function initRealRender(ctx) {
     return sky;
   }
 
+  // Una pieza que brilla es tambien una lampara: en cada pasada la luz sale de otro punto de ella
+  function lampOf(o, m) {
+    const glow = o.userData.renderLamp;
+    const own = !glow && m.emissive && !m.emissiveMap ? m.emissiveIntensity * Math.max(m.emissive.r, m.emissive.g, m.emissive.b) : 0;
+    if (!glow && !(own > 0.2)) return null;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    const box = o.geometry.boundingBox.clone(), size = box.getSize(new THREE.Vector3()), s = new THREE.Vector3().setFromMatrixScale(o.matrixWorld);
+    size.multiply(s);
+    const area = 2 * (size.x * size.y + size.y * size.z + size.x * size.z);
+    const light = new THREE.PointLight(glow ? glow.color : m.emissive, glow ? glow.power : m.emissiveIntensity * area / 4, 0, 2);
+    light.userData = { power: light.intensity, box, matrix: o.matrixWorld.clone() };
+    light.position.copy(box.getCenter(new THREE.Vector3())).applyMatrix4(o.matrixWorld);
+    return light;
+  }
+
   // Copia a una escena aparte todo lo que se ve ahora
   function collect(lib) {
     const scene = new THREE.Scene();
@@ -341,6 +386,8 @@ export function initRealRender(ctx) {
           lights.push(light);
           return;
         }
+        // lo que corta en un Booleano esta en otra capa: no se ve ni se dibuja
+        if (!(o.layers.mask & 1)) return;
         if (!o.isMesh || !o.geometry.attributes.position || o.renderOrder === 999 || o.userData.fxGlow || o.isInstancedMesh && !o.count) return;
         let entry = null;
         for (let n = o; n && !entry; n = n.parent) entry = entries.get(n) || null;
@@ -357,7 +404,9 @@ export function initRealRender(ctx) {
         }
         const vertexColors = !!(main.vertexColors || (own && own.gradEnabled));
         // el degradado es solo de la pieza, no del bisel de otro color
-        const made = list.map(m => materialFor(m, vertexColors && (m === main || m.vertexColors), materials));
+        const lamp = lampOf(o, main);
+        const made = list.map(m => materialFor(m, vertexColors && (m === main || m.vertexColors), materials, !!lamp));
+        if (lamp) { scene.add(lamp); lights.push(lamp); }
         const mesh = new THREE.Mesh(geo, Array.isArray(o.material) ? made : made[0]);
         o.matrixWorld.decompose(mesh.position, mesh.quaternion, mesh.scale);
         mesh.matrixAutoUpdate = false;
@@ -401,7 +450,8 @@ export function initRealRender(ctx) {
       floor.position.set(center.x, box.min.y - Math.max(0.1, size.y / 2000), center.z);
       scene.add(floor);
     }
-    return { scene, lights, triangles, skipped };
+    const span = box.getSize(new THREE.Vector3());
+    return { scene, lights, triangles, skipped, reach: Math.max(span.x, span.y, span.z) * 0.02, fill: new THREE.Color(horizon).lerp(new THREE.Color(0xffffff), 0.5).multiplyScalar(mood.light) };
   }
 
   function disposeScene() {
@@ -441,12 +491,19 @@ export function initRealRender(ctx) {
       eng.tracer.updateLights();
     }
     expose();
+    fillUp();
+    eng.cleaner.capture(eng.scene, camera, width, height);
     return eng;
   }
 
   function setLamps() {
     const factor = Math.pow(2, prefs.lamps / 100);
     engine.lights.forEach(l => { if (!l.isDirectionalLight) l.intensity = l.userData.power * factor; });
+  }
+  function fillUp() {
+    const u = engine.tracer._pathTracer.material.uniforms;
+    u.fillLight.value.copy(engine.info.fill).multiplyScalar(prefs.fill / 100);
+    u.fillReach.value = engine.info.reach;
   }
   function expose() {
     if (engine) engine.renderer.toneMappingExposure = baseExposure * Math.pow(2, prefs.bright / 100);
@@ -460,7 +517,10 @@ export function initRealRender(ctx) {
       return v;
     };
     for (const l of engine.lights) {
-      if (l.isDirectionalLight) l.position.copy(l.userData.dir).addScaledVector(random(), 0.02);
+      if (l.userData.box) {
+        const { min, max } = l.userData.box;
+        l.position.set(min.x + (max.x - min.x) * Math.random(), min.y + (max.y - min.y) * Math.random(), min.z + (max.z - min.z) * Math.random()).applyMatrix4(l.userData.matrix);
+      } else if (l.isDirectionalLight) l.position.copy(l.userData.dir).addScaledVector(random(), 0.02);
       else if (l.isPointLight) l.position.copy(l.userData.home).addScaledVector(random(), 8);
       l.updateMatrixWorld();
     }
@@ -482,11 +542,11 @@ export function initRealRender(ctx) {
       await nextFrame();
       const now = performance.now(), took = now - last;
       last = now;
-      if (took < 30) perFrame = Math.min(64, perFrame + 1);
-      else if (took > 70) perFrame = Math.max(1, Math.floor(perFrame * 0.6));
+      if (took < 70) perFrame = Math.min(256, Math.ceil(perFrame * 1.3));
+      else if (took > 140) perFrame = Math.max(1, Math.floor(perFrame * 0.6));
       if (now - shown > 700 && tracer.samples >= 1) {
         shown = now;
-        engine.show(prefs.smooth && tracer.samples >= 8);
+        engine.show(prefs.smooth);
         onTick(tracer.samples);
       }
     }
@@ -564,6 +624,7 @@ export function initRealRender(ctx) {
         if (frames <= moving) {
           tour.cameraAt(Math.min(tour.seconds, frames / FPS), camera);
           engine.tracer.updateCamera();
+          engine.cleaner.capture(engine.scene, camera, width, height);
           await accumulate(samples, task, () => {});
           if (task.stop) break;
           engine.show(prefs.smooth, { t: frames / FPS, dt: frames ? 1 / FPS : 0 });
@@ -615,7 +676,7 @@ export function initRealRender(ctx) {
     $('stop').style.display = busy ? '' : 'none';
     $('stop').textContent = job && job.video ? '⏹ Parar y guardar lo que va' : '⏹ Parar';
     $('save').disabled = busy || !hasImage;
-    for (const a of ['size', 'quality', 'lamps', 'effects', 'floor', 'fast']) $(a).disabled = busy;
+    for (const a of ['size', 'quality', 'lamps', 'fill', 'effects', 'floor', 'fast']) $(a).disabled = busy;
   }
 
   function show(tourInfo) {
@@ -631,6 +692,7 @@ export function initRealRender(ctx) {
     $('size').value = prefs.size;
     $('bright').value = prefs.bright;
     $('lamps').value = prefs.lamps;
+    $('fill').value = prefs.fill;
     $('smooth').checked = prefs.smooth;
     $('effects').checked = prefs.effects;
     $('floor').checked = prefs.floor;
@@ -669,7 +731,7 @@ export function initRealRender(ctx) {
     const release = () => {
       if (open) return;
       if (job) setTimeout(release, 200);
-      else { disposeScene(); ctx.effectsDone(); }
+      else { disposeScene(); if (engine) engine.cleaner.free(); ctx.effectsDone(); }
     };
     release();
   }
@@ -688,6 +750,7 @@ export function initRealRender(ctx) {
     if (engine && hasImage && !job) engine.show(prefs.smooth);
   });
   $('lamps').addEventListener('change', e => { prefs.lamps = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
+  $('fill').addEventListener('change', e => { prefs.fill = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
   $('smooth').addEventListener('change', e => { prefs.smooth = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
   $('effects').addEventListener('change', e => { prefs.effects = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
   $('floor').addEventListener('change', e => { prefs.floor = e.target.checked; sceneDirty = true; savePrefs(); });

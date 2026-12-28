@@ -2324,6 +2324,14 @@ export function initPartFX(app) {
         m.emissiveIntensity = g.k * (0.6 + g.shine * 2.4);
         undo.push(() => { m.emissive.copy(color); m.emissiveIntensity = power; });
       }));
+      // lo que brilla alumbra como una lampara con la forma de la pieza
+      const wide = floorFrame().max * 0.55;
+      glowing.forEach((g, mesh) => {
+        if (!(g.shine > 0) || !(g.k > 0)) return;
+        const reach = Math.max(frameOf(g.mesh).mid * 3, wide) * g.reach * 0.13;
+        mesh.userData.renderLamp = { color: g.color, power: g.k * g.shine * 1.6 / Math.sqrt(glowing.size) * reach * reach };
+        undo.push(() => { delete mesh.userData.renderLamp; });
+      });
       return () => undo.reverse().forEach(f => f());
     },
     dressHolo: () => hologram.dress(),
