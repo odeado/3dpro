@@ -8,11 +8,15 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
 import { createSmoothNav } from './vendor/SmoothNav.js';
 import { initPartFX } from './vendor/PartFX.js';
+import { createSoftbody } from './vendor/Softbody.js';
 import { initVideoOut } from './vendor/VideoOut.js';
+import { createFur, buildLockGeometry } from './vendor/Fur.js';
 import { createWalk } from './vendor/Walk.js';
 import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
 import { TextGeometry } from './vendor/three-addons/geometries/TextGeometry.js';
+import { buildBevelSolid, buildRoundPrimitive, textShapes, completeSpanish, mergeByPart, ROUND_KINDS } from './vendor/Bevel.js';
+import { syncBevelLooks, createBevelColorPanel } from './vendor/BevelColors.js';
 import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
@@ -22,16 +26,19 @@ import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLo
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX, updateBoxSize, boxTile, boxUV } from './vendor/MaterialFX.js';
 import { initRealRender } from './vendor/RealRender.js';
 import { initLooks } from './vendor/Looks.js';
+import { createLightBounce } from './vendor/LightBounce.js';
 import { initValueSteppers } from './vendor/ValueStepper.js';
 import { computeMiter, buildMiterGeometry, miterAngle, miterLabel } from './vendor/Miter.js';
 import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
 import { syncStickers, stickerGeometry, nearestVertices } from './vendor/Stickers.js';
 import { findCenters, drawCenters, createGuideLines } from './vendor/SmartGuides.js';
+import { renderDesign, createDesignPng } from './vendor/DesignPng.js';
 import { faces, inFront, tiltedFaces, overFace } from './vendor/SnapFaces.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import { createAssembly } from './vendor/Assembly.js';
 import { createCameraTour } from './vendor/CameraTour.js';
+import { createCameras, buildCamera, CAMERA_DEFAULTS } from './vendor/Cameras.js';
 import { createHardware, buildHardwareGeometry } from './vendor/Hardware.js';
 import { createOpenings, buildOpeningGeometry, openingPanelMaterial } from './vendor/Openings.js';
 import { createThread, buildThreadGeometry, THREADABLE } from './vendor/Thread.js';
@@ -50,6 +57,9 @@ import {
   MOVES, MY_MOVE, clipFrames, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
 } from './vendor/RigMode.js';
+import { SculptMesh } from './vendor/Sculpt.js';
+import { GEN_LABELS, isGenOp, isMaskOp, genName, genBadge, genSymbol, genParams, computeGenerator, createGenPanel, maskCanvas, coarseParams } from './vendor/Generators.js';
+import { remesh, surfaceOf, initRemesh } from './vendor/Remesh.js';
 import {
   esc, baseName,
   BOARD_PRESETS,
@@ -369,6 +379,8 @@ const DEFAULT_COLOR = 0xe0762f;
 
 const sceneObjects = new Map(); // id -> { id, kind, mesh, visible }
 let partFX = null; // efectos por pieza y de ambiente (vendor/PartFX.js)
+let softbody = null; // tela y cuerda que caen (vendor/Softbody.js)
+let fur = null; // pelaje de peluche (vendor/Fur.js)
 let objIdCounter = 1;
 let selectedId = null;
 let toolMode = 'translate'; // 'translate' | 'rotate' | 'scale' | 'sculpt'
@@ -395,6 +407,7 @@ let hairGroupId = null;
 let rowDrag = null;
 
 const KIND_LABEL = {
+  cloth: 'Tela', rope: 'Cuerda',
   cube: '🧊 Cubo', sphere: '⚪ Esfera', cylinder: '🥫 Cilindro',
   cone: '🔺 Cono', plane: '▭ Plano', torus: '🍩 Toroide',
   capsule: '💊 Cápsula', pipe: '⭕ Tubo Hueco', pyramid: '📐 Pirámide',
@@ -406,7 +419,7 @@ const KIND_LABEL = {
   hair: '💇 Pelo', spline: '🧵 Curva', lathe: '🥂 Revolución', tube: '🧴 Tubo',
   extrude: '📐 Extrusión', wall: '🧱 Muro / Marco', text: '🔤 Texto 3D',
   boolean: '✂️ Booleano', subdiv: '✨ Subdividido', loft: '⛵ Loft',
-  'light-point': '💡 Luz Puntual', 'light-spot': '🔦 Luz Foco', decal: '🏷️ Calcomanía'
+  'light-point': '💡 Luz Puntual', 'light-spot': '🔦 Luz Foco', camera: '🎥 Cámara', decal: '🏷️ Calcomanía'
 };
 
 // Una luz (Puntual/Foco) no tiene superficie ni volumen -- igual que un
@@ -416,8 +429,13 @@ const KIND_LABEL = {
 // el nodo de una luz es un THREE.Group sin geometria propia -- igual que un
 // Nulo). Centralizado para los lugares que sí necesitan distinguirla a
 // propósito de un Nulo (Lista de Piezas, exportar OBJ).
-function isLightKind(kind) {
+// Las camaras tampoco tienen superficie: quedan fuera de todo lo mismo que las
+// luces (despiece, exportar, iman, caminar). isLampKind es solo lo que alumbra.
+function isLampKind(kind) {
   return kind === 'light-point' || kind === 'light-spot';
+}
+function isLightKind(kind) {
+  return isLampKind(kind) || kind === 'camera';
 }
 
 // El slider de "Intensidad" en Atributos usa numeros comodos y familiares
@@ -446,7 +464,7 @@ const LIGHT_INTENSITY_SCALE = 50;
 // tipos ('lathe' y 'tube', ambos generados a partir de una curva). Funcion
 // centralizada para no repetir la lista en cada lugar.
 function isCustomGeomKind(kind) {
-  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'wall' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft' || kind === 'model';
+  return kind === 'hair' || kind === 'spline' || kind === 'lathe' || kind === 'tube' || kind === 'extrude' || kind === 'wall' || kind === 'text' || kind === 'boolean' || kind === 'subdiv' || kind === 'loft' || kind === 'model' || kind === 'cloth' || kind === 'rope';
 }
 
 // "let" (no "const"): los deslizadores de grosor en la barra de contexto
@@ -493,7 +511,7 @@ function loadFont(key) {
   if (fontCache[src]) return Promise.resolve(fontCache[src]);
   if (fontLoadPromises[src]) return fontLoadPromises[src];
   fontLoadPromises[src] = new Promise((resolve) => {
-    fontLoader.load(FONT_SOURCES[src].url, (font) => { fontCache[src] = font; resolve(font); },
+    fontLoader.load(FONT_SOURCES[src].url, (font) => { completeSpanish(font); fontCache[src] = font; resolve(font); },
       undefined, (err) => { console.error('No se pudo cargar la tipografia', src, err); resolve(null); });
   });
   return fontLoadPromises[src];
@@ -503,23 +521,20 @@ Object.keys(FONT_SOURCES).forEach(k => loadFont(k)); // precarga de entrada, en 
 // Arma la geometria 3D de un texto con la tipografia ya cargada -- si la
 // tipografia pedida todavia no esta lista, devuelve una geometria vacia (el
 // llamador se encarga de reconstruir de nuevo cuando termine de cargar).
-function buildTextGeometry(text, fontKey, size, depth, bevelEnabled, bevelSize) {
+function buildTextGeometry(text, fontKey, size, depth, bevelEnabled, bevelSize, bevelType, bevelSeg) {
   const font = fontCache[fontKey] || fontCache[TEXT_DEFAULT_FONT];
   if (!font || !text) return new THREE.BufferGeometry();
-  const geo = new TextGeometry(text, {
-    font, size, depth, curveSegments: 8,
-    bevelEnabled: !!bevelEnabled,
-    bevelThickness: bevelEnabled ? bevelSize : 0,
-    bevelSize: bevelEnabled ? bevelSize : 0,
-    bevelSegments: 2,
-  });
+  const beveled = !!bevelEnabled && bevelSize > 0;
+  const geo = beveled
+    ? buildBevelSolid(textShapes(font, text, size), depth, { type: bevelType || 'round', size: bevelSize, seg: bevelSeg || 3 })
+    : new TextGeometry(text, { font, size, depth, curveSegments: 8, bevelEnabled: false });
   geo.computeBoundingBox();
   // El texto arranca con su origen en la esquina inferior izquierda de la
   // primera letra -- se centra en su propio medio para que el gizmo y los
   // tiradores queden en el centro, igual que en cualquier otra figura.
   const bb = geo.boundingBox;
   geo.translate(-(bb.max.x + bb.min.x) / 2, -(bb.max.y + bb.min.y) / 2, -(bb.max.z + bb.min.z) / 2);
-  geo.computeVertexNormals();
+  if (!beveled) geo.computeVertexNormals(); // el biselado ya trae sus normales suaves
   return geo;
 }
 
@@ -652,7 +667,8 @@ function serializeGeometry(geo) {
     // diferencia de un solido de verdad. Se guarda null en ese caso.
     normal: geo.attributes.normal ? Array.from(geo.attributes.normal.array) : null,
     uv: geo.attributes.uv ? Array.from(geo.attributes.uv.array) : null,
-    index: geo.index ? Array.from(geo.index.array) : null
+    index: geo.index ? Array.from(geo.index.array) : null,
+    ...(geo.userData.parts ? { parts: geo.userData.parts } : {}) // cara, bisel y costado
   };
 }
 
@@ -662,6 +678,7 @@ function geometryFromSerialized(data) {
   if (data.normal) geo.setAttribute('normal', new THREE.Float32BufferAttribute(data.normal, 3));
   if (data.uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
   if (data.index) geo.setIndex(data.index);
+  if (data.parts) geo.userData.parts = data.parts;
   geo.computeBoundingSphere();
   return geo;
 }
@@ -827,6 +844,9 @@ function resolvePrimParams(kind, primParams) {
 function geometryFor(kind, primParams) {
   if (kind === 'decal') return new THREE.PlaneGeometry(100, 100, 1, 1);
   const spec = PRIM_SPECS[kind] || PRIM_SPECS.cube;
+  if (ROUND_KINDS.includes(kind) && primParams && primParams.bevelSize > 0 && !primParams.openEnded) {
+    return buildRoundPrimitive(kind, resolvePrimParams(kind, primParams));
+  }
   return spec.build(resolvePrimParams(kind in PRIM_SPECS ? kind : 'cube', primParams));
 }
 
@@ -862,6 +882,8 @@ function buildObject(kind, colorHex, extra) {
     group.add(hitMesh);
     return { node: group, pickMesh: hitMesh };
   }
+
+  if (kind === 'camera') return buildCamera();
 
   if (kind === 'light-point' || kind === 'light-spot') {
     const lc = (extra && extra.lightColor != null) ? extra.lightColor : 0xffe9b3;
@@ -1030,11 +1052,17 @@ function addBoardPreset(boardKey) {
 }
 
 function addPrimitive(kind) {
+  if (kind === 'tela' || kind === 'cortina' || kind === 'cuerda') {
+    ensureObjectModeForInsert();
+    if (kind === 'tela') softbody.addCloth(); else if (kind === 'cortina') softbody.addCurtain(); else softbody.addRope();
+    return;
+  }
   if (kind && kind.startsWith('opening-')) { ensureObjectModeForInsert(); openOpenings(kind.slice(8)); return; }
   if (kind && kind.startsWith('herraje-')) openings.hide();
   if (kind === 'herraje-rosca') { ensureObjectModeForInsert(); hardware.hide(); thread.show(); return; }
   if (kind && kind.startsWith('herraje-')) { thread.hide(); }
   if (kind && kind.startsWith('herraje-')) { ensureObjectModeForInsert(); hardware.open(kind.slice(8)); return; }
+  if (kind && kind.startsWith('gen-')) { addGenerator(kind.slice(4)); return; }
   if (kind === 'mono-guide') { showMonoGuide(0); return; }
   if (kind === 'mono' || kind === 'mono-cube') { ensureObjectModeForInsert(); addMono(kind); return; }
   if (kind && kind.startsWith('board-')) { addBoardPreset(kind); return; }
@@ -1042,6 +1070,7 @@ function addPrimitive(kind) {
   ensureObjectModeForInsert();
   if (kind === 'text') { addTextPrimitive(); return; }
   if (kind === 'light-point' || kind === 'light-spot') { addLight(kind); return; }
+  if (kind === 'camera') { cameras.create(); return; }
   const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
   const built = buildObject(kind, undefined, { primParams });
   const pos = nextPlacement();
@@ -1664,7 +1693,7 @@ function layoutTextOnSpline(entry) {
       fwd.set(fwX, fwY, fwZ);
     }
 
-    const letterGeo = buildTextGeometry(ch, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize);
+    const letterGeo = buildTextGeometry(ch, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize, entry.bevelType, entry.bevelSeg);
     if (!letterGeo.attributes.position || letterGeo.attributes.position.count === 0) { letterGeo.dispose(); continue; }
     m.makeBasis(tangent, up, fwd);
     m.setPosition(P);
@@ -1673,7 +1702,7 @@ function layoutTextOnSpline(entry) {
   }
 
   if (pieces.length === 0) return false;
-  const merged = mergeIndexedGeometries(pieces);
+  const merged = mergeByPart(pieces) || mergeIndexedGeometries(pieces);
   pieces.forEach(g => g.dispose());
   entry.mesh.geometry.dispose();
   entry.mesh.geometry = merged;
@@ -1708,7 +1737,7 @@ function rebuildTextGeometry(entry) {
     // vacia pegada en pantalla.
     entry.textSplineTargetId = null;
   }
-  const geo = buildTextGeometry(entry.text, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize);
+  const geo = buildTextGeometry(entry.text, entry.fontKey, entry.textSize, entry.textDepth, entry.textBevel, entry.textBevelSize, entry.bevelType, entry.bevelSeg);
   entry.mesh.geometry.dispose();
   entry.mesh.geometry = geo;
 }
@@ -1790,7 +1819,7 @@ function toggleModifier(id) {
   renderLayerList();
   pushHistory();
   if (entry.genOff) {
-    showToast(entry.boolOp ? 'Booleano apagado: ves las piezas sin cortar. El despiece y la exportación no cambian.'
+    showToast(isGenOp(entry.boolOp) ? `${genName(entry.boolOp)} apagado: ves solo lo de adentro.` : entry.boolOp ? 'Booleano apagado: ves las piezas sin cortar. El despiece y la exportación no cambian.'
       : 'Apagado: ves solo el original. El despiece y la exportación siguen contando las copias.', 'info');
   }
 }
@@ -1838,7 +1867,7 @@ function entryWorldBox(entry, withOff = false) {
   entry.mesh.updateWorldMatrix(true, true);
   getSubtreeIds(entry.id).forEach(id => {
     const e = sceneObjects.get(id);
-    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || isBoolOperand(e) || (!withOff && isOffCopy(id))))) return;
+    if (!e.mesh.geometry || (id !== entry.id && (!e.visible || (isBoolOperand(e) && !isBoolOperand(entry)) || (!withOff && isOffCopy(id))))) return;
     if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
     box.union(tmp.copy(e.mesh.geometry.boundingBox).applyMatrix4(e.mesh.matrixWorld));
   });
@@ -1936,9 +1965,9 @@ function removeObject(id) { if (sceneObjects.has(id)) deleteEntries([id]); }
 // Copia una figura entera dejandola en el mismo lugar y en el mismo grupo.
 // La copia de una pieza que esta dentro de un Clonador/Simetria sale al lado
 // del generador, porque ahi adentro solo va la original.
-function cloneInPlace(id) {
+function cloneInPlace(id, copied) {
   const src = sceneObjects.get(id);
-  const newId = deepCloneSubtree(id);
+  const newId = deepCloneSubtree(id, copied);
   const clone = sceneObjects.get(newId);
   clone.locked = false;
   parentNodeOf(src.parentId).add(clone.mesh);
@@ -1953,11 +1982,13 @@ function cloneInPlace(id) {
 function duplicateSelection() {
   const ids = dropNested(selectionIds());
   if (!ids.length) return;
+  const copied = new Map();
   const copies = ids.map(id => {
-    const nid = cloneInPlace(id);
+    const nid = cloneInPlace(id, copied);
     moveEntryWorld(sceneObjects.get(nid), 24, 0, 24);
     return nid;
   });
+  remapJoints(copied);
   selectMany(copies);
   pushHistory();
 }
@@ -2594,22 +2625,278 @@ function isSolidBooleanCandidate(entry) {
 // lleva las piezas ADENTRO. La primera es la pieza y las demas la cortan (o
 // se le unen). Las de adentro no se dibujan: se ven en rojo transparente al
 // elegir el Booleano, y al moverlas o cambiarlas el resultado se rehace.
+// Cada cosa de adentro puede ser una pieza o un grupo entero (tambien una
+// Simetria o un Clonador): el grupo cuenta como una sola pieza.
 // =====================================================================
-const BOOL_LABELS = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección' };
+const BOOL_LABELS = { union: 'Unión', subtract: 'Resta', intersect: 'Intersección', ...GEN_LABELS };
+
+// Las piezas solidas de una cosa de adentro: ella misma o todo su grupo.
+// Un Booleano de adentro cuenta por su resultado, no por sus piezas.
+function boolLeaves(root, curves) {
+  if (!root) return [];
+  if (curves ? isCurveLeaf(root) : isSolidBooleanCandidate(root)) return [root];
+  if (root.kind !== 'null') return [];
+  const out = [];
+  sceneObjects.forEach(e => { if (e.parentId === root.id && e.visible) out.push(...boolLeaves(e, curves)); });
+  return out;
+}
+
+function isBoolPiece(entry, curves) {
+  const leaf = curves === true ? isCurveLeaf(entry) : isSolidBooleanCandidate(entry);
+  return leaf || !!(entry && entry.kind === 'null' && boolLeaves(entry, curves === true).length);
+}
+
+// La cosa de adentro de un Booleano vivo que contiene a esta (o es esta).
+function boolOperandRoot(entry) {
+  for (let cur = entry, guard = 0; cur && cur.parentId != null && guard++ < 50; ) {
+    const p = sceneObjects.get(cur.parentId);
+    if (!p) break;
+    if (p.boolOp) return isBoolPiece(cur, isMaskOp(p.boolOp)) ? cur : null;
+    cur = p;
+  }
+  return null;
+}
 
 function isBoolOperand(entry) {
-  const p = entry && entry.parentId != null ? sceneObjects.get(entry.parentId) : null;
-  return !!(p && p.boolOp && isSolidBooleanCandidate(entry));
+  return !!boolOperandRoot(entry);
 }
 
 function boolOperands(bool) {
-  return Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id && isSolidBooleanCandidate(e));
+  return Array.from(sceneObjects.values()).filter(e => e.parentId === bool.id && isBoolPiece(e, isMaskOp(bool.boolOp)));
+}
+
+// =====================================================================
+// GENERADORES Metaball, Atomos y Spline Mask (vendor/Generators.js): usan la
+// misma regla del Booleano vivo -- lo de adentro manda sobre el resultado.
+// =====================================================================
+const isCurveLeaf = e => !!(e && e.kind === 'spline' && e.splinePoints && e.splinePoints.length >= 2);
+const curvePointsOf = (entry, matrix) => SplinePath.sample(entry.splinePoints, handlesOf(entry), !!entry.closed)
+  .map(p => p.applyMatrix4(matrix));
+
+function genInput(op, groups, params) {
+  return groups.map(parts => parts.map(p => isMaskOp(op)
+    ? { points: curvePointsOf(p.entry, p.matrix) }
+    : { geometry: op === 'atom' ? atomSource(p.entry, params) : boolSourceGeometry(p.entry), matrix: p.matrix }));
+}
+
+// Atomos usa la figura con menos cortes, para que no quede un monton de bolitas.
+const atomSources = new WeakMap();
+function atomSource(entry, params) {
+  const coarse = coarseParams(entry, params);
+  if (!coarse) return boolSourceGeometry(entry);
+  const key = entry.kind + JSON.stringify(coarse);
+  let made = atomSources.get(entry);
+  if (!made || made.key !== key) {
+    if (made) made.geo.dispose();
+    atomSources.set(entry, made = { key, geo: geometryFor(entry.kind, coarse) });
+  }
+  return made.geo;
+}
+
+const genPanel = createGenPanel(boolPropsSection, {
+  setParam(key, v, done) {
+    const gen = boolContext(sceneObjects.get(selectedId));
+    if (!gen || !isGenOp(gen.boolOp)) return;
+    const next = { ...genParams(gen.boolOp, gen.genP), [key]: v };
+    const changed = genParams(gen.boolOp, gen.genP)[key] !== v;
+    gen.genP = next;
+    updateBooleans(done);
+    if (done && (changed || gen._genDirty)) { gen._genDirty = false; pushHistory(); }
+    else if (changed) gen._genDirty = true;
+  },
+  setOp(op) {
+    const gen = boolContext(sceneObjects.get(selectedId));
+    if (!gen) return;
+    gen.boolOp = op;
+    updateBooleans(true);
+    renderLayerList();
+    selectObject(selectedId);
+    pushHistory();
+  },
+  addPiece(id) {
+    const gen = boolContext(sceneObjects.get(selectedId));
+    const piece = sceneObjects.get(id);
+    if (!gen || !piece) return;
+    if (addBooleanOperand(gen, boolUnit(piece), gen.boolOp)) afterGenChange(gen);
+  },
+  addBall() {
+    const gen = boolContext(sceneObjects.get(selectedId));
+    if (!gen) return;
+    const box = entryWorldBox(gen);
+    const ball = makeGenPrim('sphere', new THREE.Vector3(box.max.x + 14, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2), 0.7);
+    if (addBooleanOperand(gen, ball, gen.boolOp)) {
+      afterGenChange(gen);
+      selectObject(ball.id); // queda elegida para acomodarla
+    }
+  },
+  release() { const gen = boolContext(sceneObjects.get(selectedId)); if (gen) releaseBoolean(gen); },
+  flatten() { const gen = boolContext(sceneObjects.get(selectedId)); if (gen) flattenBoolean(gen); },
+  toDecal() { const gen = boolContext(sceneObjects.get(selectedId)); if (gen) maskToDecal(gen); }
+});
+
+function afterGenChange(gen) {
+  updateBooleanView();
+  renderLayerList();
+  selectObject(gen.id);
+  pushHistory();
+}
+
+function updateGenPanel(entry) {
+  const found = boolContext(entry);
+  const gen = found && isGenOp(found.boolOp) ? found : null;
+  const candidates = [];
+  if (gen) {
+    const curves = isMaskOp(gen.boolOp);
+    sceneObjects.forEach(c => {
+      if (c === gen || !c.visible || !isBoolPiece(c, curves) || boolUnit(c) !== c || boolOperandRoot(c)) return;
+      if (isDescendantOf(c.id, gen.id) || isDescendantOf(gen.id, c.id)) return;
+      candidates.push([c.id, getOutlinerDisplayName(c)]);
+    });
+  }
+  genPanel.update(gen, candidates);
+}
+
+// Una figura suelta para meter en un generador (no guarda en el historial).
+function makeGenPrim(kind, pos, scale) {
+  const primParams = PRIM_SPECS[kind] ? { ...PRIM_SPECS[kind].defaults } : undefined;
+  const built = buildObject(kind, undefined, { primParams });
+  built.node.position.copy(pos);
+  built.node.scale.setScalar(scale || 1);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  const entry = { id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: null, collapsed: false, primParams };
+  sceneObjects.set(id, entry);
+  return entry;
+}
+
+function makeGenCurve(presetKey, pos, scale) {
+  const params = resolveSplineParams(presetKey, {});
+  const data = generateSplinePresetData(presetKey, params);
+  // Se dibuja de frente (plano XY) para que se vea en la vista normal.
+  const flat = data.points.every(p => Math.abs(p.y - data.points[0].y) < 1e-6);
+  const points = data.points.map(p => (flat ? new THREE.Vector3(p.x, -p.z, 0) : p.clone()).multiplyScalar(scale || 1));
+  const mesh = buildSplineLineObject(buildSplineLineGeometry(points, data.closed, data.sharp), SPLINE_DEFAULT_COLOR);
+  mesh.position.copy(pos);
+  scene.add(mesh);
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  const spec = SPLINE_PRESETS[presetKey];
+  const entry = { id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false,
+    name: '➰ ' + spec.label, collapsed: false, splinePoints: points, closed: true, splineSharp: data.sharp };
+  sceneObjects.set(id, entry);
+  return entry;
+}
+
+// Mete las piezas dentro de un generador nuevo.
+function wrapInGenerator(roots, op) {
+  const first = roots[0];
+  const curves = isMaskOp(op);
+  first.mesh.updateWorldMatrix(true, false);
+  const node = parentNodeOf(first.parentId);
+  node.updateWorldMatrix(true, false);
+  const local = node.matrixWorld.clone().invert().multiply(first.mesh.matrixWorld);
+  const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+  local.decompose(pos, quat, scl);
+  const inv = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1)).invert().multiply(node.matrixWorld.clone().invert());
+  const groups = roots.map(root => {
+    root.mesh.updateWorldMatrix(true, true);
+    return boolLeaves(root, curves).filter(e => !isOffCopy(e.id))
+      .map(e => ({ entry: e, matrix: inv.clone().multiply(e.mesh.matrixWorld) }));
+  });
+  const params = genParams(op);
+  const geo = computeGenerator(op, params, genInput(op, groups, params));
+  if (!geo) { showToast(curves ? 'Las curvas no dejan nada: hacé que se crucen.' : 'No se pudo armar con esas piezas.', 'info'); return null; }
+  const snap = snapshotEntry(boolLeaves(first, curves)[0]); // de ahi salen color y material
+  Object.assign(snap, { id: objIdCounter++, kind: 'boolean', boolOp: op, genP: params, parentId: first.parentId, name: null,
+    px: pos.x, py: pos.y, pz: pos.z, sx: 1, sy: 1, sz: 1, visible: true, collapsed: false, locked: false, xray: null,
+    primParams: null, corners: null, rig: null, isMirrorOf: null, splinePreset: null, splineParams: null, hairGeometry: serializeGeometry(geo) });
+  const euler = new THREE.Euler().setFromQuaternion(quat);
+  Object.assign(snap, { rx: euler.x, ry: euler.y, rz: euler.z });
+  ['sculptPositions', 'sculptIndex', 'sculptUv', 'sculptLoose', 'stickers', 'splinePoints', 'splineSharp', 'splineHandles', 'closed'].forEach(k => delete snap[k]);
+  geo.dispose();
+  const gen = buildEntryFromSnapshot(snap);
+  node.add(gen.mesh);
+  sceneObjects.set(gen.id, gen);
+  reorderEntry(gen.id, first.id, true);
+  let previous = null;
+  roots.forEach(root => {
+    reparentEntry(root, gen.id);
+    if (previous) reorderEntry(root.id, previous.id, false);
+    previous = root;
+    root.visible = true;
+    root.mesh.visible = true;
+  });
+  gen._boolSig = boolSignature(gen, boolGroups(gen));
+  return gen;
+}
+
+// Boton del menu Agregar: con piezas elegidas las usa; sin nada, arma un ejemplo.
+function addGenerator(kind) {
+  ensureObjectModeForInsert();
+  const op = kind === 'mask' ? 'mask-subtract' : kind;
+  const curves = kind === 'mask';
+  const picked = Array.from(new Set(selectionIds().map(id => sceneObjects.get(id)).filter(Boolean).map(boolUnit)));
+  let roots = picked.filter(e => isBoolPiece(e, curves) && !boolOperandRoot(e) && !isLocked(e));
+  roots = roots.filter(r => !roots.some(o => o !== r && isDescendantOf(r.id, o.id)));
+  let demo = false;
+  if (picked.length && !roots.length) {
+    showToast(curves ? 'Spline Mask trabaja con curvas cerradas: elegí curvas, o nada para ver un ejemplo.'
+      : 'Elegí figuras o grupos, o nada para ver un ejemplo.', 'info');
+    return;
+  }
+  if (!roots.length) {
+    demo = true;
+    const at = nextPlacement();
+    const spot = new THREE.Vector3(at.x, 60, at.z);
+    if (kind === 'meta') roots = [makeGenPrim('sphere', spot, 1), makeGenPrim('sphere', spot.clone().add(new THREE.Vector3(58, 16, 0)), 0.7)];
+    else if (kind === 'atom') roots = [makeGenPrim('platonic', spot, 1.3)];
+    else roots = [makeGenCurve('spline-circle', spot, 1), makeGenCurve('spline-star', spot, 0.8)];
+  }
+  if (kind === 'atom') {
+    const made = roots.map(r => wrapInGenerator([r], op)).filter(Boolean); // una estructura por figura
+    if (!made.length) return;
+    afterGenChange(made[made.length - 1]);
+  } else {
+    const gen = wrapInGenerator(roots, op);
+    if (!gen) return;
+    multiSelectedIds.clear();
+    afterGenChange(gen);
+  }
+  showToast(demo ? `Ejemplo de ${genName(op)}. Tocá dos veces para mover lo de adentro.`
+    : `${genName(op)} listo. Lo de adentro se sigue pudiendo mover.`, 'success');
+}
+
+async function maskToDecal(gen) {
+  updateBooleans(true);
+  const color = gen.mesh.material && gen.mesh.material.color ? '#' + gen.mesh.material.color.getHexString() : '#4fa8e8';
+  const art = maskCanvas(genInput(gen.boolOp, boolGroups(gen)).map(g => g.map(x => x.points)), gen.boolOp, color);
+  if (!art) { showToast('No queda nada para hacer calcomanía.', 'info'); return; }
+  const blob = await new Promise(resolve => art.canvas.toBlob(resolve, 'image/png'));
+  // queda justo delante de la figura, del mismo tamaño
+  gen.mesh.updateWorldMatrix(true, false);
+  const { u, v, n, w } = art.plane;
+  const front = w + genParams(gen.boolOp, gen.genP).depth / 2 + 1;
+  const local = new THREE.Vector3().addScaledVector(u, art.center.x).addScaledVector(v, art.center.y).addScaledVector(n, front);
+  const basis = new THREE.Matrix4().makeBasis(u, v, n);
+  const world = gen.mesh.matrixWorld.clone().multiply(basis.setPosition(local));
+  const before = objIdCounter;
+  await addDecalWithFile(new File([blob], 'spline-mask.png', { type: 'image/png' }));
+  const decal = sceneObjects.get(before);
+  if (!decal || decal.kind !== 'decal') return;
+  world.decompose(decal.mesh.position, decal.mesh.quaternion, decal.mesh.scale);
+  decal.mesh.scale.set(art.width / 100, art.height / 100, 1);
+  decal.name = 'Calcomanía de Spline Mask';
+  renderLayerList();
+  selectObject(decal.id);
+  history[historyIndex] = snapshotScene();
 }
 
 // El Booleano vivo que se esta trabajando: el elegido, o el que lo contiene.
 function boolContext(entry) {
   if (!entry) return null;
-  if (isBoolOperand(entry)) return sceneObjects.get(entry.parentId);
+  const root = boolOperandRoot(entry);
+  if (root) return sceneObjects.get(root.parentId);
   return entry.boolOp ? entry : null;
 }
 
@@ -2630,29 +2917,66 @@ function boolStandIn(geometry, matrix) {
   return m;
 }
 
-// Resultado en las medidas propias del Booleano. null = no quedo nada.
-function computeBoolean(parts, op) {
-  if (!parts.length) return null;
-  parts.forEach(p => p.mesh.updateMatrix());
-  let acc = boolSourceGeometry(parts[0]).clone().applyMatrix4(parts[0].mesh.matrix);
+// Las piezas de una cosa de adentro, cada una con su lugar medido dentro del
+// Booleano.
+function boolPartsOf(bool, root) {
+  return boolLeaves(root, isMaskOp(bool.boolOp)).filter(e => !isOffCopy(e.id)).map(e => {
+    e.mesh.updateMatrix();
+    const matrix = e.mesh.matrix.clone();
+    for (let p = sceneObjects.get(e.parentId), guard = 0; p && p !== bool && guard++ < 50; p = sceneObjects.get(p.parentId)) {
+      p.mesh.updateMatrix();
+      matrix.premultiply(p.mesh.matrix);
+    }
+    return { entry: e, matrix };
+  });
+}
+
+function boolCombine(acc, geometry, matrix, op) {
   const identity = new THREE.Matrix4();
-  for (let i = 1; i < parts.length; i++) {
-    const next = performBooleanCSG(boolStandIn(acc, identity), boolStandIn(boolSourceGeometry(parts[i]), parts[i].mesh.matrix), op);
-    acc.dispose();
-    if (!next || !next.attributes.position || next.attributes.position.count < 3) return null;
-    acc = next;
+  const next = performBooleanCSG(boolStandIn(acc, identity), boolStandIn(geometry, matrix), op);
+  acc.dispose();
+  return next && next.attributes.position && next.attributes.position.count >= 3 ? next : null;
+}
+
+// Junta las piezas de un grupo en una sola forma.
+function boolMerge(parts) {
+  let acc = boolSourceGeometry(parts[0].entry).clone().applyMatrix4(parts[0].matrix);
+  for (let i = 1; i < parts.length && acc; i++) acc = boolCombine(acc, boolSourceGeometry(parts[i].entry), parts[i].matrix, 'union');
+  return acc;
+}
+
+// Resultado en las medidas propias del Booleano. Recibe una lista por cada
+// cosa de adentro. null = no quedo nada.
+function computeBoolean(groups, op) {
+  const used = groups.filter(g => g.length);
+  if (!used.length) return null;
+  let acc = boolMerge(used[0]);
+  const identity = new THREE.Matrix4();
+  for (let i = 1; i < used.length && acc; i++) {
+    if (op === 'intersect') { // cruzar con el grupo entero, no pieza por pieza
+      const tool = boolMerge(used[i]);
+      acc = tool ? boolCombine(acc, tool, identity, op) : null;
+      if (tool) tool.dispose();
+    } else {
+      used[i].forEach(p => { if (acc) acc = boolCombine(acc, boolSourceGeometry(p.entry), p.matrix, op); });
+    }
   }
+  if (!acc) return null;
   acc.computeBoundingBox();
   acc.computeBoundingSphere();
   return acc;
 }
 
-function boolSignature(bool, parts) {
-  return bool.boolOp + parts.map(p => {
-    p.mesh.updateMatrix();
-    const g = p.mesh.geometry;
-    return `|${p.id}:${g.uuid}:${g.attributes.position.version}:${p.mesh.matrix.elements.map(v => v.toFixed(4)).join(',')}`;
-  }).join('');
+// El ojo de una cosa de adentro apaga su corte.
+function boolGroups(bool) {
+  return boolOperands(bool).filter(p => p.visible).map(p => boolPartsOf(bool, p));
+}
+
+function boolSignature(bool, groups) {
+  return bool.boolOp + (bool.genP ? JSON.stringify(bool.genP) : '') + groups.map(parts => '/' + parts.map(p => {
+    const g = p.entry.mesh.geometry;
+    return `|${p.entry.id}:${g.uuid}:${g.attributes.position.version}:${p.matrix.elements.map(v => v.toFixed(4)).join(',')}`;
+  }).join('')).join('');
 }
 
 // Rehace los Booleanos cuyas piezas cambiaron. Mientras se arrastra va
@@ -2664,16 +2988,16 @@ function updateBooleans(force) {
   bools.sort((a, b) => depth(b) - depth(a)).forEach(bool => {
     const all = boolOperands(bool);
     if (!all.length) { bool.boolOp = null; return; } // sin piezas queda como figura fija
-    const parts = all.filter(p => p.visible); // el ojo de una pieza apaga su corte
-    const sig = boolSignature(bool, parts);
+    const groups = boolGroups(bool);
+    const sig = boolSignature(bool, groups);
     if (sig === bool._boolSig) return;
     const now = performance.now();
     if (!force && now < (bool._boolNext || 0)) return;
-    const geo = computeBoolean(parts, bool.boolOp);
+    const geo = isGenOp(bool.boolOp) ? computeGenerator(bool.boolOp, bool.genP, genInput(bool.boolOp, groups, bool.genP)) : computeBoolean(groups, bool.boolOp);
     bool._boolNext = performance.now() + (performance.now() - now) * 3;
     bool._boolSig = sig;
     if (!geo) {
-      if (parts.length) showToast('Con las piezas así no queda nada del Booleano: se muestra la forma anterior.', 'info');
+      if (groups.some(g => g.length)) showToast(`Con las piezas así no queda nada del ${isGenOp(bool.boolOp) ? genName(bool.boolOp) : 'Booleano'}: se muestra la forma anterior.`, 'info');
       return;
     }
     bool.mesh.geometry.dispose();
@@ -2687,21 +3011,39 @@ function updateBooleans(force) {
 const boolGhosts = new THREE.Group();
 scene.add(boolGhosts);
 const boolGhostMap = new Map();
+// Esconde (capa 1: ni se dibuja ni se toca) lo que esta dentro de un
+// Booleano, con los ejes y marcas de sus grupos.
+function setBoolLayers(entry, layer, entryNodes) {
+  const walk = node => {
+    node.layers.set(layer);
+    node.children.forEach(c => { if (!entryNodes.has(c)) walk(c); });
+  };
+  walk(entry.mesh);
+}
+
 function updateBooleanView() {
+  let entryNodes = null;
   sceneObjects.forEach(e => {
-    const hidden = (isBoolOperand(e) && !sceneObjects.get(e.parentId).genOff) || !!(e.boolOp && e.genOff);
+    const root = boolOperandRoot(e);
+    const hidden = (!!root && !sceneObjects.get(root.parentId).genOff) || !!(e.boolOp && e.genOff);
     if (hidden !== !!e._operand) {
       e._operand = hidden;
-      e.mesh.layers.set(hidden ? 1 : 0); // capa 1: ni se dibuja ni se toca
+      if (!entryNodes) entryNodes = new Set(Array.from(sceneObjects.values(), o => o.mesh));
+      setBoolLayers(e, hidden ? 1 : 0, entryNodes);
     }
   });
   const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
   const bool = boolContext(sel);
   const wanted = new Map();
   if (bool && !bool.genOff && toolMode !== 'sculpt' && bool.visible && !isAncestorHidden(bool)) {
-    boolOperands(bool).forEach((p, i) => {
-      // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
-      if (p.visible && (i > 0 || p.id === selectedId)) wanted.set(p.id, { p, base: i === 0 });
+    boolOperands(bool).forEach((root, i) => {
+      if (!root.visible) return;
+      boolPartsOf(bool, root).forEach(({ entry: p }) => {
+        const chosen = selectedId === p.id || isDescendantOf(p.id, selectedId);
+        // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
+        const gen = isGenOp(bool.boolOp); // ahi todas las piezas son iguales y se tocan
+        if (gen || i > 0 || (chosen && selectedId !== bool.id)) wanted.set(p.id, { p, base: gen || i === 0, chosen });
+      });
     });
   }
   boolGhostMap.forEach((ghost, id) => {
@@ -2712,10 +3054,12 @@ function updateBooleanView() {
     ghost.children[0].material.dispose();
     boolGhostMap.delete(id);
   });
-  wanted.forEach(({ p, base }, id) => {
+  wanted.forEach(({ p, base, chosen }, id) => {
     let ghost = boolGhostMap.get(id);
     if (!ghost) {
-      ghost = new THREE.Mesh(p.mesh.geometry, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+      ghost = p.kind === 'spline'
+        ? new THREE.Line(p.mesh.geometry, new THREE.LineBasicMaterial({ transparent: true, depthTest: false }))
+        : new THREE.Mesh(p.mesh.geometry, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, depthWrite: false }));
       ghost.add(new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ transparent: true, depthTest: false })));
       ghost.matrixAutoUpdate = false;
       ghost.renderOrder = 5;
@@ -2728,13 +3072,13 @@ function updateBooleanView() {
       ghost.userData.geo = p.mesh.geometry.uuid;
       ghost.geometry = p.mesh.geometry; // compartida con la pieza: no se libera aca
       lines.geometry.dispose();
-      lines.geometry = new THREE.EdgesGeometry(p.mesh.geometry, 30);
+      lines.geometry = ghost.isLine ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(p.mesh.geometry, 30);
     }
     const color = base ? 0x4da3ff : 0xff6b6b;
     ghost.material.color.setHex(color);
-    ghost.material.opacity = id === selectedId ? 0.28 : 0.1;
+    ghost.material.opacity = ghost.isLine ? (chosen ? 1 : 0.7) : chosen ? 0.28 : 0.1;
     lines.material.color.setHex(color);
-    lines.material.opacity = id === selectedId ? 1 : 0.6;
+    lines.material.opacity = chosen ? 1 : 0.6;
     p.mesh.updateWorldMatrix(true, false);
     ghost.matrix.copy(p.mesh.matrixWorld);
     ghost.matrixWorldNeedsUpdate = true;
@@ -2751,9 +3095,20 @@ function addBooleanOperand(bool, entry, op) {
   return true;
 }
 
+// Una pieza que es de un Clonador o Simetria entra con su generador entero.
+function boolUnit(entry) {
+  if (!entry) return entry;
+  const g = generatorOfCopy(entry.id);
+  let cur = g != null ? sceneObjects.get(g) : entry;
+  while (cur.parentId != null && isGenerator(sceneObjects.get(cur.parentId))) cur = sceneObjects.get(cur.parentId);
+  return cur;
+}
+
 function applyBooleanOp(entryA, entryB, op) {
-  if (!isSolidBooleanCandidate(entryA) || !isSolidBooleanCandidate(entryB) || entryA.id === entryB.id) {
-    showToast('Elegí dos figuras sólidas distintas para aplicar el Booleano.', 'error');
+  entryA = boolUnit(entryA);
+  entryB = boolUnit(entryB);
+  if (!isBoolPiece(entryA) || !isBoolPiece(entryB) || entryA.id === entryB.id) {
+    showToast('Elegí dos figuras o grupos distintos para aplicar el Booleano.', 'error');
     return false;
   }
   entryA = boolContext(entryA) || entryA;
@@ -2761,11 +3116,11 @@ function applyBooleanOp(entryA, entryB, op) {
     showToast('Esa pieza ya está dentro del Booleano.', 'info');
     return false;
   }
-  if ([entryA, entryB].some(e => isLocked(e) || generatorOfCopy(e.id) != null || isGenerator(sceneObjects.get(e.parentId)))) {
-    showToast('Una pieza está bloqueada o es parte de un Clonador o Simetría: desbloqueala o usá "Convertir en piezas".', 'info');
+  if (isLocked(entryA) || isLocked(entryB)) {
+    showToast('Una pieza está bloqueada: desbloqueala con el candado.', 'info');
     return false;
   }
-  if (entryA.boolOp) {
+  if (entryA.boolOp && !isGenOp(entryA.boolOp)) {
     if (!addBooleanOperand(entryA, entryB, op)) return false;
   } else {
     // El Booleano nace donde esta la primera pieza, sin escala propia (asi
@@ -2778,20 +3133,23 @@ function applyBooleanOp(entryA, entryB, op) {
     const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
     local.decompose(pos, quat, scl);
     const inv = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1)).invert().multiply(node.matrixWorld.clone().invert());
-    const parts = [entryA, entryB].map(e => ({ kind: e.kind, sculpted: e.sculpted, corners: e.corners, _rig: e._rig,
-      mesh: { geometry: e.mesh.geometry, updateMatrix() {}, matrix: inv.clone().multiply(e.mesh.matrixWorld) } }));
-    const geo = computeBoolean(parts, op);
+    const groups = [entryA, entryB].map(root => {
+      root.mesh.updateWorldMatrix(true, true);
+      return boolLeaves(root).filter(e => !isOffCopy(e.id))
+        .map(e => ({ entry: e, matrix: inv.clone().multiply(e.mesh.matrixWorld) }));
+    });
+    const geo = computeBoolean(groups, op);
     if (!geo) {
       showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
       return false;
     }
-    const snap = snapshotEntry(entryA);
+    const snap = snapshotEntry(boolLeaves(entryA)[0]); // de ahi salen color y material
     Object.assign(snap, { id: objIdCounter++, kind: 'boolean', boolOp: op, parentId: entryA.parentId, name: null,
       px: pos.x, py: pos.y, pz: pos.z, sx: 1, sy: 1, sz: 1, visible: true, collapsed: false, locked: false,
       primParams: null, corners: null, rig: null, isMirrorOf: null, hairGeometry: serializeGeometry(geo) });
     const euler = new THREE.Euler().setFromQuaternion(quat);
     Object.assign(snap, { rx: euler.x, ry: euler.y, rz: euler.z });
-    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose; delete snap.stickers;
+    delete snap.sculptPositions; delete snap.sculptIndex; delete snap.sculptUv; delete snap.sculptLoose; delete snap.stickers; delete snap.genP;
     geo.dispose();
     const bool = buildEntryFromSnapshot(snap);
     node.add(bool.mesh);
@@ -2802,7 +3160,7 @@ function applyBooleanOp(entryA, entryB, op) {
     reorderEntry(entryB.id, entryA.id, false);
     entryB.visible = true;
     entryB.mesh.visible = true;
-    bool._boolSig = boolSignature(bool, boolOperands(bool));
+    bool._boolSig = boolSignature(bool, boolGroups(bool));
   }
   const bool = boolContext(entryB) || entryA;
   multiSelectedIds.clear();
@@ -2842,7 +3200,7 @@ function flattenBoolean(bool) {
 
 function boolBlocksEdit(entry) {
   if (!entry || !(entry.boolOp || isBoolOperand(entry))) return false;
-  showToast('Es un Booleano: para esculpir o editar la forma, primero usá "Convertir en pieza".', 'info');
+  showToast('Es un Booleano o generador: para esculpir o editar la forma, primero usá "Convertir en pieza".', 'info');
   return true;
 }
 
@@ -2998,6 +3356,7 @@ function selectObject(id) {
   if (id == null || !multiSelectedIds.has(id)) multiSelectedIds.clear();
   selectedId = id;
   const entry = id != null ? sceneObjects.get(id) : null;
+  softbody?.select(entry);
   if (entry) {
     expandAncestorsOf(id);
     syncTransformGizmo(entry);
@@ -3013,9 +3372,11 @@ function selectObject(id) {
     if (entry.mesh.material) {
       if (matSection) matSection.style.display = 'block';
       const frontMat = getFrontMaterial(entry);
-      propsColor.value = '#' + frontMat.color.getHexString();
-      propsRoughness.value = frontMat.roughness != null ? frontMat.roughness : 0.5;
-      propsMetalness.value = frontMat.metalness != null ? frontMat.metalness : 0.05;
+      // Con una capa encima se muestran los valores de la base
+      const layer = entry.layer;
+      propsColor.value = layer ? layer.color : '#' + frontMat.color.getHexString();
+      propsRoughness.value = layer ? layer.rough : frontMat.roughness != null ? frontMat.roughness : 0.5;
+      propsMetalness.value = layer ? layer.metal : frontMat.metalness != null ? frontMat.metalness : 0.05;
       propsOpacity.value = frontMat.opacity != null ? frontMat.opacity : 1.0;
       propsWireframe.checked = !!frontMat.wireframe;
       if (materialTextureInfoRow) materialTextureInfoRow.style.display = entry.textureDataUrl ? 'block' : 'none';
@@ -3043,7 +3404,7 @@ function selectObject(id) {
     // Propiedades de Luz (Puntual/Foco) -- no tienen material (mesh.material
     // no existe, es un Group), asi que viven en su propia seccion aparte.
     if (lightPropsSection) {
-      const isLight = isLightKind(entry.kind);
+      const isLight = isLampKind(entry.kind);
       lightPropsSection.style.display = isLight ? 'block' : 'none';
       if (isLight) {
         const light = entry.mesh.userData.light;
@@ -3227,9 +3588,9 @@ function selectObject(id) {
       subdivApplyBtn.style.display = isSolidBooleanCandidate(entry) ? 'flex' : 'none';
     }
     if (boolPropsSection) {
-      const canBool = isSolidBooleanCandidate(entry);
-      boolPropsSection.style.display = canBool ? 'block' : 'none';
+      const canBool = isBoolPiece(entry);
       const liveBool = boolContext(entry);
+      boolPropsSection.style.display = canBool && !(liveBool && isGenOp(liveBool.boolOp)) ? 'block' : 'none';
       document.getElementById('boolLiveRow').style.display = liveBool ? 'block' : 'none';
       [[boolUnionBtn, 'union'], [boolSubBtn, 'subtract'], [boolIntBtn, 'intersect']].forEach(([b, op]) => {
         if (b) b.style.outline = liveBool && liveBool.boolOp === op ? '2px solid #f5a623' : '';
@@ -3238,7 +3599,8 @@ function selectObject(id) {
         const prev = boolTargetSelect.value;
         boolTargetSelect.innerHTML = `<option value="">${liveBool ? 'Agregar otra pieza...' : 'Elegir segundo objeto...'}</option>`;
         sceneObjects.forEach(cand => {
-          if (cand.id === entry.id || !cand.visible || !isSolidBooleanCandidate(cand)) return;
+          if (cand.id === entry.id || !cand.visible || !isBoolPiece(cand) || boolUnit(cand) !== cand) return;
+          if (isDescendantOf(cand.id, entry.id) || isDescendantOf(entry.id, cand.id)) return;
           if (liveBool && (cand === liveBool || isDescendantOf(cand.id, liveBool.id) || isDescendantOf(liveBool.id, cand.id))) return;
           const opt = document.createElement('option');
           opt.value = String(cand.id);
@@ -3248,6 +3610,7 @@ function selectObject(id) {
         if (prev && Array.from(boolTargetSelect.options).some(o => o.value === prev)) boolTargetSelect.value = prev;
       }
     }
+    updateGenPanel(entry);
     if (loftPropsRow) {
       const isSpline = entry.kind === 'spline';
       loftPropsRow.style.display = isSpline ? 'block' : 'none';
@@ -3438,6 +3801,7 @@ function selectObject(id) {
   updateHandles(id);
   renderLayerList();
   partFX?.syncUI();
+  fur?.refresh();
 }
 
 function focusCameraOnSelection() {
@@ -3490,7 +3854,7 @@ function frameCamera(cam, box, dir) {
 // Caja de todo lo visible en la escena (vacía si no hay nada).
 function sceneBox() {
   const box = new THREE.Box3();
-  sceneObjects.forEach(e => { if (e.parentId == null && e.visible) box.union(entryWorldBox(e)); });
+  sceneObjects.forEach(e => { if (e.parentId == null && e.visible && e.kind !== 'camera') box.union(entryWorldBox(e)); });
   return box;
 }
 
@@ -3519,6 +3883,9 @@ const matTransmissionInput = document.getElementById('matTransmissionInput');
 const matTransmissionVal = document.getElementById('matTransmissionVal');
 const matIorRow = document.getElementById('matIorRow');
 const matIorInput = document.getElementById('matIorInput');
+const matThickInput = document.getElementById('matThickInput');
+const matThickVal = document.getElementById('matThickVal');
+const matThickRow = document.getElementById('matThickRow');
 const matIorVal = document.getElementById('matIorVal');
 const matGlowInput = document.getElementById('matGlowInput');
 const matGlowVal = document.getElementById('matGlowVal');
@@ -3567,6 +3934,10 @@ function syncMaterialFXUI(entry) {
   if (matIorRow) matIorRow.style.display = tr > 0 ? 'flex' : 'none';
   const ior = entry.matIor != null ? entry.matIor : 1.5;
   if (matIorInput) matIorInput.value = ior;
+  const thick = entry.matThickness != null ? entry.matThickness : 50;
+  if (matThickInput) matThickInput.value = thick;
+  if (matThickVal) matThickVal.textContent = thick;
+  if (matThickRow) matThickRow.style.display = entry.matTransmission > 0 ? 'flex' : 'none';
   if (matIorVal) matIorVal.textContent = ior;
   const gw = Math.round((entry.matGlow || 0) * 100);
   if (matGlowInput) matGlowInput.value = gw;
@@ -3616,6 +3987,7 @@ if (matPresetSelect) {
       entry.matClearcoat = p.clearcoat || 0;
       entry.matTransmission = p.transmission || 0;
       entry.matIor = p.ior || 1.5;
+      entry.matThickness = null;
       entry.matGlow = p.glow || 0;
       entry.matGlowColor = p.glowColor || p.color || ('#' + fm.color.getHexString());
       syncEntryMaterialFX(entry, getFrontMaterial);
@@ -3698,7 +4070,8 @@ propsWireframe.addEventListener('change', () => {
 // Clearcoat, Transmission, IOR, Glow, Gradient & Procedural Textures listeners
 [
   [matClearcoatInput, (e, v) => { e.matClearcoat = v / 100; if (matClearcoatVal) matClearcoatVal.textContent = v; }],
-  [matTransmissionInput, (e, v) => { e.matTransmission = v / 100; if (matTransmissionVal) matTransmissionVal.textContent = v; if (matIorRow) matIorRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matTransmissionInput, (e, v) => { e.matTransmission = v / 100; if (matTransmissionVal) matTransmissionVal.textContent = v; if (matIorRow) matIorRow.style.display = v > 0 ? 'flex' : 'none'; if (matThickRow) matThickRow.style.display = v > 0 ? 'flex' : 'none'; }],
+  [matThickInput, (e, v) => { e.matThickness = v; if (matThickVal) matThickVal.textContent = v; }],
   [matIorInput, (e, v) => { e.matIor = v; if (matIorVal) matIorVal.textContent = v; }],
   [matGlowInput, (e, v) => { e.matGlow = v / 100; if (matGlowVal) matGlowVal.textContent = v; if (matGlowColorRow) matGlowColorRow.style.display = v > 0 ? 'flex' : 'none'; }],
   [matGradAngInput, (e, v) => { e.gradAng = v; if (matGradAngVal) matGradAngVal.textContent = v; }],
@@ -3820,7 +4193,7 @@ if (propsDecalSideColor) {
 function getSelectedLight() {
   if (selectedId == null) return null;
   const entry = sceneObjects.get(selectedId);
-  if (!entry || !isLightKind(entry.kind)) return null;
+  if (!entry || !isLampKind(entry.kind)) return null;
   return { entry, light: entry.mesh.userData.light };
 }
 
@@ -4478,7 +4851,7 @@ function onHandleDrag(clientX, clientY) {
     if (isDescendantOf(otherId, selectedId) || isDescendantOf(selectedId, otherId)) return;
     if (isOwnCopy(otherId, selectedId)) return;
     other.mesh.updateMatrixWorld(true);
-    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
+    if (isBoolOperand(other) && boolContext(other) !== boolContext(entry)) return;
     faces(other.mesh).forEach(f => {
       if (f.sign * u[f.axis] >= 0) return; // no mira hacia la pieza
       const r = reachPlane(f.axis, f.at);
@@ -4565,7 +4938,7 @@ function magnetTargets(id, entry) {
   sceneObjects.forEach((other, otherId) => {
     if (otherId === id || other.kind === 'null' || other.kind === 'hardware' || isLightKind(other.kind) || !other.visible || isAncestorHidden(other) || isOffView(other)) return;
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId) || isOwnCopy(otherId, id)) return;
-    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
+    if (isBoolOperand(other) && boolContext(other) !== boolContext(entry)) return;
     list.push(other);
   });
   return list;
@@ -4711,7 +5084,7 @@ function applyLiveFurnitureSnap(id) {
     if (multiSelectedIds.size && selectionIds().some(s => s === otherId || isDescendantOf(otherId, s))) return; // se mueven juntas
     if (isDescendantOf(otherId, id) || isDescendantOf(id, otherId)) return;
     if (isOwnCopy(otherId, id)) return;
-    if (isBoolOperand(other) && other.parentId !== entry.parentId) return;
+    if (isBoolOperand(other) && boolContext(other) !== boolContext(entry)) return;
 
     other.mesh.updateMatrixWorld(true);
 
@@ -5676,6 +6049,8 @@ function syncClonerChildrenLive(clonerEntry) {
     if (!c) return;
     c.mesh.scale.copy(src.mesh.scale).multiplyScalar(clonerChildScaleFactor(clonerEntry, c));
     c.stickers = src.stickers;
+    c.bevelLook = src.bevelLook;
+    c.sideLook = src.sideLook;
     if (!srcMats.length || !c.mesh.material) return;
     const dstMats = Array.isArray(c.mesh.material) ? c.mesh.material : [c.mesh.material];
     for (let i = 0; i < srcMats.length && i < dstMats.length; i++) {
@@ -6720,7 +7095,7 @@ const OUTLINER_CLEAN_NAMES = {
   null: 'Grupo', hair: 'Pelo', spline: 'Curva', lathe: 'Revolución',
   tube: 'Tubo', extrude: 'Extrusión', wall: 'Muro / Marco', text: 'Texto 3D',
   boolean: 'Booleano', subdiv: 'Subdividido', loft: 'Loft', thread: 'Rosca', hardware: 'Herraje',
-  'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', decal: 'Calcomanía'
+  'light-point': 'Luz Puntual', 'light-spot': 'Luz Foco', camera: 'Cámara', decal: 'Calcomanía'
 };
 
 function getOutlinerDisplayName(entry) {
@@ -6730,6 +7105,7 @@ function getOutlinerDisplayName(entry) {
       : `Simetría ${(entry.symAxis || 'x').toUpperCase()}`;
   }
   if (entry.name) return entry.name;
+  if (isGenOp(entry.boolOp)) return genName(entry.boolOp);
   return OUTLINER_CLEAN_NAMES[entry.kind] || entry.kind;
 }
 
@@ -6746,10 +7122,13 @@ function getOutlinerTypeMeta(entry) {
     case 'disc':        return { icon: 'i-type-plane', cls: 'icon-mesh' };
     case 'torus':       return { icon: 'i-type-torus', cls: 'icon-mesh' };
     case 'spline':      return { icon: 'i-type-spline', cls: 'icon-spline' };
+    case 'cloth':       return { icon: 'i-type-plane', cls: 'icon-mesh' };
+    case 'rope':        return { icon: 'i-type-spline', cls: 'icon-mesh' };
     case 'text':        return { icon: 'i-type-text', cls: 'icon-text' };
     case 'hair':        return { icon: 'i-hair', cls: 'icon-hair' };
     case 'light-point':
     case 'light-spot':  return { icon: 'i-type-light', cls: 'icon-light' };
+    case 'camera':      return { icon: 'i-type-camera', cls: 'icon-light' };
     case 'decal':       return { icon: 'i-type-decal', cls: 'icon-decal' };
     default:            return { icon: 'i-type-mesh', cls: 'icon-mesh' };
   }
@@ -6856,7 +7235,7 @@ function openOutlinerContextMenu(x, y, id) {
   addSep();
   addItem('Agrupar', 'Ctrl+G', groupSelection);
   if (isGenerator(entry) || entry.boolOp) {
-    const what = entry.clonerMode != null ? 'Clonador' : entry.boolOp ? 'Booleano' : 'Simetría';
+    const what = entry.clonerMode != null ? 'Clonador' : isGenOp(entry.boolOp) ? genName(entry.boolOp) : entry.boolOp ? 'Booleano' : 'Simetría';
     addItem((entry.genOff ? 'Activar ' : 'Desactivar ') + what, '', () => toggleModifier(id));
   }
   if (isGenerator(entry)) {
@@ -7034,12 +7413,12 @@ function renderLayerList() {
     row.appendChild(typeIcon);
 
     // Dentro de un Booleano: que hace cada pieza.
-    if (isBoolOperand(entry)) {
+    if (boolOperandRoot(entry) === entry) {
       const bool = sceneObjects.get(entry.parentId);
       const first = boolOperands(bool)[0] === entry;
       const tag = document.createElement('span');
-      tag.textContent = first ? '●' : { union: '+', subtract: '−', intersect: '∩' }[bool.boolOp];
-      tag.title = first ? 'Pieza base' : BOOL_LABELS[bool.boolOp] + ' sobre la pieza base';
+      tag.textContent = isGenOp(bool.boolOp) ? genSymbol(bool.boolOp) : first ? '●' : { union: '+', subtract: '−', intersect: '∩' }[bool.boolOp];
+      tag.title = isGenOp(bool.boolOp) ? 'Dentro de ' + genName(bool.boolOp) : first ? 'Pieza base' : BOOL_LABELS[bool.boolOp] + ' sobre la pieza base';
       tag.style.cssText = `color:${first ? '#4da3ff' : '#ff6b6b'}; font-weight:700; padding:0 3px;`;
       row.appendChild(tag);
     }
@@ -7088,7 +7467,7 @@ function renderLayerList() {
     // Modifier badges: tocarlo activa / desactiva
     const mod = entry.clonerMode != null ? ['Clon', 'badge-cloner', 'Clonador']
       : entry.symmetrySourceId != null ? ['Sim', 'badge-sym', 'Simetría']
-      : entry.boolOp ? ['Bool', 'badge-bool', 'Booleano'] : null;
+      : entry.boolOp ? (isGenOp(entry.boolOp) ? [genBadge(entry.boolOp), 'badge-bool', genName(entry.boolOp)] : ['Bool', 'badge-bool', 'Booleano']) : null;
     if (mod) {
       const badge = document.createElement('button');
       badge.type = 'button';
@@ -7217,7 +7596,7 @@ const multiBoolSubBtn = document.getElementById('multiBoolSubBtn');
 const multiLoftBtn = document.getElementById('multiLoftBtn');
 if (multiBoolSubBtn) {
   multiBoolSubBtn.addEventListener('click', () => {
-    const entries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(isSolidBooleanCandidate);
+    const entries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(isBoolPiece);
     if (entries.length === 2) {
       multiSelectedIds.clear();
       applyBooleanOp(entries[0], entries[1], 'subtract');
@@ -7241,7 +7620,7 @@ function updateMultiSelectToolbar() {
   if (multiSelectCountEl) multiSelectCountEl.textContent = n === 1 ? '1 elegida' : (n + ' elegidas');
   const selEntries = Array.from(multiSelectedIds).map(id => sceneObjects.get(id)).filter(Boolean);
   if (multiBoolSubBtn) {
-    multiBoolSubBtn.style.display = (selEntries.length === 2 && selEntries.every(isSolidBooleanCandidate)) ? 'inline-block' : 'none';
+    multiBoolSubBtn.style.display = (selEntries.length === 2 && selEntries.every(isBoolPiece)) ? 'inline-block' : 'none';
   }
   if (multiLoftBtn) {
     multiLoftBtn.style.display = (selEntries.length >= 2 && selEntries.every(e => e.kind === 'spline')) ? 'inline-block' : 'none';
@@ -7447,8 +7826,14 @@ function snapshotEntry(e) {
     const geometry = e._rig ? e._rig.base : e.mesh.geometry;
     const s = {
       locked: !!e.locked,
+      bevelType: e.bevelType || null,
+      bevelSeg: e.bevelSeg || null,
+      bevelLook: e.bevelLook ? { ...e.bevelLook } : null,
+      sideLook: e.sideLook ? { ...e.sideLook } : null,
       asm: e.asm ? { ...e.asm } : null,
+      sim: e.sim ? JSON.parse(JSON.stringify(e.sim)) : null,
       tour: e.tour ? { ...e.tour } : null,
+      cam: e.cam ? { ...e.cam } : null,
       xray: e.xray != null ? e.xray : null,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
       name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
@@ -7467,9 +7852,11 @@ function snapshotEntry(e) {
       matClearcoat: e.matClearcoat || 0,
       matTransmission: e.matTransmission || 0,
       matIor: e.matIor != null ? e.matIor : null,
+      matThickness: e.matThickness != null ? e.matThickness : null,
       matGlow: e.matGlow || 0,
       matGlowColor: e.matGlowColor || null,
       fx: e.fx ? JSON.parse(JSON.stringify(e.fx)) : null,
+      fur: e.fur ? JSON.parse(JSON.stringify(e.fur)) : null,
       gradEnabled: !!e.gradEnabled,
       gradA: e.gradA || null,
       gradB: e.gradB || null,
@@ -7484,6 +7871,7 @@ function snapshotEntry(e) {
       texBase: e.texBase || null,
       texRatio: e.texRatio || null,
       texRot: e.texRot || null,
+      layer: e.layer ? { ...e.layer } : null,
       textureDataUrl: e.textureDataUrl || null,
       textureAspect: e.textureAspect || null,
       stickers: e.stickers && e.stickers.length ? e.stickers.map(k => ({ ...k })) : null,
@@ -7541,6 +7929,7 @@ function snapshotEntry(e) {
       primParams: e.primParams ? { ...e.primParams } : null,
       corners: e.corners ? { ...e.corners, r: e.corners.r.slice(), box: e.corners.box.slice() } : null,
       boolOp: e.boolOp || null,
+      genP: e.genP ? { ...e.genP } : null,
       genOff: !!e.genOff,
       symmetrySourceId: e.symmetrySourceId != null ? e.symmetrySourceId : null,
       symAxis: e.symAxis || null,
@@ -7594,7 +7983,7 @@ function snapshotEntry(e) {
       // Solo se guardan los vertices de las figuras que de verdad se
       // esculpieron -- las demas se reconstruyen con su geometria de
       // siempre, mas liviano para el historial de deshacer/rehacer.
-      s.sculptPositions = Array.from(geometry.attributes.position.array);
+      s.sculptPositions = Array.from(geometry.attributes.position.array, v => Math.round(v * 1e4) / 1e4); // liviano para deshacer
       // Subdivision Dinamica (ver dyntopoSubdivideNearBrush mas abajo)
       // puede haber cambiado la TOPOLOGIA (mas vertices/triangulos que la
       // version "de fabrica" del kind) -- sin guardar tambien el indice
@@ -7690,9 +8079,11 @@ function buildEntryFromSnapshot(s) {
     matClearcoat: s.matClearcoat || 0,
     matTransmission: s.matTransmission || 0,
     matIor: s.matIor != null ? s.matIor : 1.5,
+    matThickness: s.matThickness != null ? s.matThickness : null,
     matGlow: s.matGlow || 0,
     matGlowColor: s.matGlowColor || null,
     fx: s.fx ? JSON.parse(JSON.stringify(s.fx)) : null,
+    fur: s.fur ? JSON.parse(JSON.stringify(s.fur)) : null,
     gradEnabled: !!s.gradEnabled,
     gradA: s.gradA || '#ff4fd8',
     gradB: s.gradB || '#ffd34f',
@@ -7707,12 +8098,15 @@ function buildEntryFromSnapshot(s) {
     texBase: s.texBase || 0,
     texRatio: s.texRatio || 1,
     texRot: !!s.texRot,
+    layer: s.layer ? { ...s.layer } : null,
     textureAspect: s.textureAspect || null,
     stickers: s.stickers ? s.stickers.map(k => ({ ...k })) : null,
     decalExtrusion: s.decalExtrusion || null,
     rig: s.rig ? copyRig(s.rig) : null,
     asm: s.asm ? { ...s.asm } : null,
+    sim: s.sim ? JSON.parse(JSON.stringify(s.sim)) : null,
     tour: s.tour ? { ...s.tour } : null,
+    cam: s.cam ? { ...s.cam } : null,
     decalSideColor: s.decalSideColor != null ? s.decalSideColor : null,
     clonerMode: s.clonerMode || null,
     clonerCount: s.clonerCount != null ? s.clonerCount : null,
@@ -7753,6 +8147,7 @@ function buildEntryFromSnapshot(s) {
     splineParams: s.splineParams ? { ...s.splineParams } : undefined,
     primParams: s.primParams ? { ...s.primParams } : undefined,
     boolOp: s.boolOp || null,
+    genP: s.genP ? { ...s.genP } : null,
     genOff: !!s.genOff,
     symmetrySourceId: s.symmetrySourceId != null ? s.symmetrySourceId : null,
     symAxis: s.symAxis, symOffset: s.symOffset,
@@ -7794,8 +8189,12 @@ function buildEntryFromSnapshot(s) {
     textReverseDirection: !!s.textReverseDirection,
     textTiltDeg: s.textTiltDeg != null ? s.textTiltDeg : undefined
   };
+  if (s.bevelType) entry.bevelType = s.bevelType;
+  if (s.bevelSeg) entry.bevelSeg = s.bevelSeg;
+  if (s.bevelLook) entry.bevelLook = { ...s.bevelLook };
+  if (s.sideLook) entry.sideLook = { ...s.sideLook };
   if (s.corners && s.kind === 'cube' && !s.sculptPositions) {
-    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice(), box: (s.corners.box || UNIT_BOX).slice(), flat: s.corners.flat || null, miter: s.corners.miter || null };
+    entry.corners = { axis: s.corners.axis, r: s.corners.r.slice(), box: (s.corners.box || UNIT_BOX).slice(), flat: s.corners.flat || null, miter: s.corners.miter || null, bevel: s.corners.bevel || null };
     entry.sculpted = !!entry.corners.flat;
     applyCorners(entry);
   }
@@ -7845,7 +8244,7 @@ function rebuildSceneFrom(snap) {
   });
   objIdCounter = maxId + 1;
   loadRigs(sceneObjects.values());
-  sceneObjects.forEach(e => { if (e.boolOp) e._boolSig = boolSignature(e, boolOperands(e).filter(p => p.visible)); });
+  sceneObjects.forEach(e => { if (e.boolOp) e._boolSig = boolSignature(e, boolGroups(e)); });
   updateBooleanView();
   sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
@@ -7927,7 +8326,17 @@ function loadRigs(entries) {
   });
 }
 
-function deepCloneSubtree(rootId) {
+// Al duplicar, "cuelga de" y "pivote en" pasan a las piezas copiadas
+function remapJoints(oldToNew) {
+  oldToNew.forEach(newId => {
+    const e = sceneObjects.get(newId), spin = e && e.fx && e.fx.spin;
+    if (!spin) return;
+    const to = v => v && oldToNew.has(Number(v)) ? String(oldToNew.get(Number(v))) : v;
+    e.fx = { ...e.fx, spin: { ...spin, hang: to(spin.hang), pivot: to(spin.pivot) } };
+  });
+}
+
+function deepCloneSubtree(rootId, copied) {
   const ids = getSubtreeIds(rootId);
   const oldToNew = new Map();
 
@@ -7986,6 +8395,8 @@ function deepCloneSubtree(rootId) {
     if (dst.rig) dst.rig.attach = dst.rig.attach.map(a => ({ ...a, id: remap(a.id) })).filter(a => a.id != null);
   });
   loadRigs(Array.from(oldToNew.values()).map(id => sceneObjects.get(id)));
+  remapJoints(oldToNew);
+  if (copied) oldToNew.forEach((v, k) => copied.set(k, v));
 
   return oldToNew.get(rootId);
 }
@@ -8072,6 +8483,7 @@ function mirrorEntrySubtreeInPlace(rootId, ax = 0, keepSymmetric = false) {
         if (!isCustomGeomKind(e.kind)) e.sculpted = true;
         const flip = v => v.setComponent(ax, -v.getComponent(ax));
         (e.splinePoints || []).forEach(flip);
+        if (e.sim) mirrorSim(e.sim, ax);
         if (hasHandles(e)) e.splineHandles.forEach(h => { flip(h.i); flip(h.o); });
       }
     }
@@ -8206,6 +8618,7 @@ function pushHistory() {
   stopRigPlay();
   dropStaleRigs();
   openings.sync(); // cada puerta o ventana bien metida en su muro
+  refreshGenerators();
   updateBooleans(true);
   refreshGenerators(); // si cambio la pieza original, sus copias y espejos cambian con ella
   const nextSnap = snapshotScene();
@@ -8241,6 +8654,7 @@ function updateHistoryButtons() {
 }
 
 undoBtn.addEventListener('click', () => {
+  softbody?.finish(); // si algo esta cayendo, primero queda como esta
   if (toolMode === 'spline' && splineEditingId == null && splinePoints.length > 0) {
     undoSplineDraft();
     return;
@@ -8495,6 +8909,16 @@ function renderProjectListModal() {
     });
     row.appendChild(openRowBtn);
 
+    const addRowBtn = document.createElement('button');
+    addRowBtn.className = 'layer-btn';
+    addRowBtn.textContent = '➕';
+    addRowBtn.title = 'Agregar a la escena actual (sin borrar)';
+    addRowBtn.addEventListener('click', () => {
+      openModal.classList.remove('show');
+      addProject(map[name], name);
+    });
+    row.appendChild(addRowBtn);
+
     const delRowBtn = document.createElement('button');
     delRowBtn.className = 'layer-btn';
     delRowBtn.textContent = '🗑';
@@ -8545,35 +8969,6 @@ openBtn.addEventListener('click', () => {
 closeOpenModal.addEventListener('click', () => openModal.classList.remove('show'));
 openModal.addEventListener('click', (e) => { if (e.target === openModal) openModal.classList.remove('show'); });
 
-// --- Exportar imagen PNG (fondo transparente, sin grilla ni gizmo) ---
-exportBtn.addEventListener('click', () => {
-  const wasSelected = selectedId;
-  transform.detach();
-  grid.visible = false;
-  fineGrid.visible = false;
-  // Si estabamos en modo "4 vistas" el renderer quedo con scissor/viewport
-  // de un cuadrante -- para exportar la imagen completa hay que resetearlo.
-  renderer.setScissorTest(false);
-  renderer.setViewport(0, 0, wrap.clientWidth, wrap.clientHeight);
-  const prevAlpha = renderer.getClearAlpha();
-  renderer.setClearColor(0x000000, 0);
-  renderer.render(scene, activeCamera);
-
-  const dataUrl = renderer.domElement.toDataURL('image/png');
-
-  renderer.setClearColor(0x2b2f33, prevAlpha || 1);
-  grid.visible = true;
-  if (wasSelected != null) selectObject(wasSelected);
-  renderer.render(scene, activeCamera);
-
-  const a = document.createElement('a');
-  a.href = dataUrl;
-  a.download = `mi-diseno-3d-${Date.now()}.png`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-});
-
 // --- Ambientes de luz, galeria de texturas y foto (vendor/Looks.js) ---
 // Foto de la vista 3D sin grilla, flechas ni marcas, al doble de resolucion
 function takePhoto() {
@@ -8583,7 +8978,7 @@ function takePhoto() {
   const hide = o => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
   [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts].forEach(hide);
   sceneObjects.forEach(e => {
-    if (e.kind === 'spline') hide(e.mesh);
+    if (e.kind === 'spline' || e.kind === 'camera') hide(e.mesh);
     // Luces y nulos: se esconde su dibujo, no la luz ni las piezas de adentro
     else if (e.kind === 'null' || isLightKind(e.kind)) e.mesh.children.forEach(c => { if (c.isLineSegments || (c.isMesh && c.renderOrder === 999)) hide(c); });
   });
@@ -8596,7 +8991,9 @@ function takePhoto() {
   aimGrid(perspCam, h);
   grid.visible = fineGrid.visible = false;
   assembly.apply();
+  partFX.applySpin(true);
   partFX.draw(perspCam);
+  partFX.restoreSpin();
   assembly.restore();
   const dataUrl = renderer.domElement.toDataURL('image/png');
   renderer.setPixelRatio(ratio);
@@ -8702,7 +9099,7 @@ function formatByteSize(bytes) {
 
 function exportToFBX() { return openings.withHoles(() => hardware.withHoles(exportToFBXDrilled)); }
 function exportToFBXDrilled() {
-  const { bytes, exportedCount } = exportSceneToFBXBinary(new Map([...sceneObjects].filter(([, e]) => !isBoolOperand(e))), {
+  const { bytes, exportedCount } = exportSceneToFBXBinary(new Map([...sceneObjects].filter(([, e]) => !isBoolOperand(e) && e.kind !== 'camera')), {
     getLabel: (e) => getOutlinerDisplayName(e),
     isLightKind
   });
@@ -8728,11 +9125,11 @@ function exportToGLB(...args) { return openings.withHoles(() => hardware.withHol
 function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
   rigExportCache.clear();
-  const shown = [...objects].filter(([, e]) => !isBoolOperand(e));
-  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown)]), {
-    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : getOutlinerDisplayName(e),
+  const shown = [...objects].filter(([, e]) => !isBoolOperand(e) && e.kind !== 'camera');
+  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown), ...fur.exportEntries(shown)]), {
+    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : e.kind === 'fur' ? 'Pelo de ' + getOutlinerDisplayName(e.host) : getOutlinerDisplayName(e),
     isLightKind,
-    getSkin: stickerSkinForExport,
+    getSkin: (e) => e.kind === 'fur' ? fur.exportSkin(e) : stickerSkinForExport(e),
     getMotion: motions && ((e) => motions.get(e.host ? e.host.id : e.id))
   });
   if (!exportedCount) {
@@ -8797,6 +9194,101 @@ importJsonInput.addEventListener('change', (e) => {
   reader.readAsText(file);
   importJsonInput.value = '';
 });
+
+// --- Traer otro proyecto (.3dpro) a esta escena ---
+// Entra como un grupo con su nombre, sin borrar lo que hay. Los numeros de
+// figura se vuelven a repartir y todo lo que apunta a otra figura se traduce.
+function mergeProject(parsed, name) {
+  const data = parsed && (parsed.data || parsed);
+  if (!Array.isArray(data) || !data.length) throw new Error('no es un proyecto de 3DPro o está vacío');
+  const snaps = JSON.parse(JSON.stringify(data));
+  if (toolMode !== 'translate' && toolMode !== 'rotate' && toolMode !== 'scale') setMode(lastObjectTransformMode || 'translate');
+  stopRigPlay();
+  const before = sceneBox();
+
+  const built = buildObject('null');
+  scene.add(built.node);
+  const groupId = objIdCounter++;
+  built.pickMesh.userData.ownerId = groupId;
+  const group = { id: groupId, kind: 'null', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, name, collapsed: true };
+  sceneObjects.set(groupId, group);
+
+  const ids = new Map(snaps.map(s => [s.id, objIdCounter++]));
+  const ref = v => (v != null && ids.has(v) ? ids.get(v) : null);
+  const textRef = v => (/^\d+$/.test(v) ? (ids.has(Number(v)) ? String(ids.get(Number(v))) : '') : v); // los efectos guardan el numero como texto
+  snaps.forEach(s => {
+    s.id = ids.get(s.id);
+    s.parentId = s.parentId != null && ids.has(s.parentId) ? ids.get(s.parentId) : groupId;
+    ['clonerSourceId', 'clonerSplineId', 'clonerObjId', 'symmetrySourceId', 'isMirrorOf', 'textSplineTargetId']
+      .forEach(k => { if (s[k] != null) s[k] = ref(s[k]); });
+    if (s.clonerChildIds) s.clonerChildIds = s.clonerChildIds.map(ref).filter(v => v != null);
+    if (s.cam) s.cam = { ...s.cam, look: ref(s.cam.look), path: ref(s.cam.path) };
+    if (s.rig && s.rig.attach) s.rig.attach = s.rig.attach.map(a => ({ ...a, id: ref(a.id) })).filter(a => a.id != null);
+    Object.values(s.fx || {}).forEach(c => {
+      if (c) ['to', 'hang', 'pivot'].forEach(k => { if (typeof c[k] === 'string') c[k] = textRef(c[k]); });
+    });
+  });
+
+  const added = snaps.map(s => {
+    const entry = buildEntryFromSnapshot(s);
+    sceneObjects.set(s.id, entry);
+    return entry;
+  });
+  added.forEach(e => sceneObjects.get(e.parentId).mesh.add(e.mesh));
+
+  // El grupo se para en el centro de lo que trae, al lado de lo que ya habia.
+  const box = entryWorldBox(group, true);
+  const c = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+  const at = new THREE.Vector3(c.x, 0, c.z);
+  if (!before.isEmpty() && !box.isEmpty()) at.x = before.max.x + (box.max.x - box.min.x) / 2 + 40;
+  added.filter(e => e.parentId === groupId).forEach(e => { e.mesh.position.x -= c.x; e.mesh.position.z -= c.z; });
+  group.mesh.position.copy(at);
+  group.mesh.updateMatrixWorld(true);
+  added.forEach(e => { // el centro de un clonador circular esta medido en la escena
+    if (e.circleCenter) { e.circleCenter.x += at.x - c.x; e.circleCenter.z += at.z - c.z; }
+  });
+
+  loadRigs(added);
+  added.forEach(e => { if (e.boolOp) e._boolSig = boolSignature(e, boolGroups(e)); });
+  updateBooleanView();
+  added.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
+
+  (parsed.edgeBands || []).forEach(([k, v]) => { if (!panelEdgeBands.has(k)) panelEdgeBands.set(k, v); });
+  (parsed.planchaPicks || []).forEach(([k, v]) => { if (!panelPicks.has(k)) panelPicks.set(k, v); });
+  // Los efectos de toda la escena (niebla, luces de show...) solo si aqui no hay ninguno.
+  if (parsed.fxEnv && partFX && !Object.keys(partFX.getEnv()).length) partFX.setEnv(parsed.fxEnv);
+  return groupId;
+}
+
+function addProject(parsed, name) {
+  try {
+    const groupId = mergeProject(parsed, name);
+    multiSelectedIds.clear();
+    assembly.refresh();
+    selectObject(groupId);
+    pushHistory();
+    frameScene();
+    showToast(`"${name}" agregado a la escena como grupo.`, 'success');
+  } catch (err) {
+    console.error('Traer proyecto:', err);
+    if (history[historyIndex]) restoreSnapshot(history[historyIndex]); // nada a medias
+    showToast(`No se pudo traer "${name}": ${err.message || err}`, 'error');
+  }
+}
+
+// Lo que llega del boton Importar o arrastrado: proyectos y modelos, mezclados.
+async function importFiles(files) {
+  const isProject = f => /\.(3dpro|json)$/i.test(f.name), isModel = f => /\.(glb|gltf|fbx)$/i.test(f.name);
+  const projects = files.filter(isProject), models = files.filter(isModel);
+  const extras = files.filter(f => !isProject(f) && !isModel(f)); // imagenes y .bin de los modelos
+  if (!projects.length && !models.length) { showToast('Elige un archivo .3dpro, .glb, .gltf o .fbx.', 'info'); return; }
+  for (const f of projects) {
+    let parsed = null;
+    try { parsed = JSON.parse(await f.text()); } catch (err) { console.error(err); }
+    addProject(parsed, f.name.replace(/\.(3dpro|json)$/i, ''));
+  }
+  for (const f of models) await importModelFiles([f, ...extras]);
+}
 
 // --- Importar modelos (GLB, GLTF, FBX) ---
 // Cada parte del archivo entra como una figura suelta dentro de un grupo, asi
@@ -8876,7 +9368,7 @@ document.getElementById('importModelBtn').addEventListener('click', () => import
 importModelInput.addEventListener('change', () => {
   const files = Array.from(importModelInput.files || []);
   importModelInput.value = '';
-  importModelFiles(files);
+  if (files.length) importFiles(files);
 });
 // Tambien se puede soltar el archivo encima de la app.
 window.addEventListener('dragover', (e) => { if (e.dataTransfer && e.dataTransfer.types.includes('Files')) e.preventDefault(); });
@@ -8884,7 +9376,7 @@ window.addEventListener('drop', (e) => {
   const files = Array.from(e.dataTransfer ? e.dataTransfer.files : []);
   if (!files.length) return;
   e.preventDefault();
-  if (files.some(f => /\.(glb|gltf|fbx)$/i.test(f.name))) importModelFiles(files);
+  if (files.some(f => /\.(3dpro|json|glb|gltf|fbx)$/i.test(f.name))) importFiles(files);
 });
 
 // --- Separar piezas sueltas ---
@@ -8987,6 +9479,14 @@ if (decalFileInput) {
   });
 }
 
+// Voltear una tela o cuerda: sus alfileres y puntas cambian de lado con ella
+function mirrorSim(sim, ax) {
+  const flip = (a, from) => { if (a) a[from + ax] = -a[from + ax]; };
+  flip(sim.a, 0); flip(sim.b, 0); flip(sim.c, 0);
+  (sim.pins || []).forEach(p => flip(p, 2));
+  if (sim.path) for (let i = 0; i < sim.path.length; i += 3) flip(sim.path, i);
+}
+
 // --- Selección por toque/click en el canvas ---
 const raycaster = new THREE.Raycaster();
 raycaster.params.Line.threshold = 6; // las Curvas/Splines ahora se ven como una linea fina -- sin esto serian casi imposibles de tocar con el dedo
@@ -9060,6 +9560,13 @@ function pickAt(clientX, clientY, rect, cam, coarse) {
   return id;
 }
 
+function boolTapTarget(leafId) {
+  const root = boolOperandRoot(sceneObjects.get(leafId));
+  if (!root) return leafId;
+  const inside = selectedId === root.id || (selectedId != null && isDescendantOf(selectedId, root.id));
+  return inside ? originalOf(leafId) : root.id;
+}
+
 function onPick(clientX, clientY, ev, keepOnMiss) {
   const now = ev ? ev.timeStamp : performance.now();
   const coarse = !!ev && ev.pointerType !== 'mouse';
@@ -9076,13 +9583,14 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
   }
   const ownerId = pickAt(clientX, clientY, rect, cam, coarse);
   if (assembly.pick(ownerId)) return; // con Armado abierto, tocar muestra quien es
+  if (softbody.tap(clientX, clientY)) return; // poniendo un alfiler en la tela
   if (miterTap(ownerId)) return; // esperando la segunda tabla de la union a 45°
   if (toolMode !== 'sculpt' && openings.tap(clientX, clientY, rect, cam)) return;
   if (toolMode !== 'sculpt' && hardware.tap(clientX, clientY, rect, cam)) return;
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
-      const target = boolGhostMap.has(ownerId) ? ownerId : pickLevel(ownerId, isDouble); // silueta: esa pieza
+      const target = boolGhostMap.has(ownerId) ? boolTapTarget(ownerId) : pickLevel(ownerId, isDouble);
       if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
       else { multiSelectedIds.clear(); selectObject(target); }
     }
@@ -9198,6 +9706,14 @@ function nextSplineDraftPoint(clientX, clientY) {
   return raycaster.ray.intersectPlane(new THREE.Plane(normal, 0), p) ? p : nextHairPoint(clientX, clientY);
 }
 
+// Cada trazo: un mechon de pelitos finos, o el tubo liso de antes.
+function hairGeometryFor(points) {
+  const lock = document.getElementById('hairLock');
+  return lock && lock.checked
+    ? buildLockGeometry(points, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS)
+    : buildTaperedTubeGeometry(points, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS);
+}
+
 function clearHairPreview() {
   if (!hairPreviewMesh) return;
   scene.remove(hairPreviewMesh);
@@ -9208,7 +9724,7 @@ function clearHairPreview() {
 
 function updateHairPreview() {
   if (hairPoints.length < 2) return;
-  const geo = buildTaperedTubeGeometry(hairPoints, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS);
+  const geo = hairGeometryFor(hairPoints);
   if (!hairPreviewMesh) {
     hairPreviewMesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: HAIR_DEFAULT_COLOR, roughness: 0.6, side: THREE.DoubleSide }));
     scene.add(hairPreviewMesh);
@@ -9254,7 +9770,7 @@ function getOrCreateHairGroup() {
 function createHairObjectFromPoints(pts) {
   const origin = pts[0].clone();
   const localPoints = pts.map(p => p.clone().sub(origin));
-  const geo = buildTaperedTubeGeometry(localPoints, HAIR_ROOT_RADIUS, HAIR_TIP_RADIUS);
+  const geo = hairGeometryFor(localPoints);
   const mat = new THREE.MeshStandardMaterial({ color: HAIR_DEFAULT_COLOR, roughness: 0.6, metalness: 0.05, side: THREE.DoubleSide });
   mat.castShadow = true; mat.receiveShadow = true;
   const mesh = new THREE.Mesh(geo, mat);
@@ -10386,9 +10902,10 @@ function applyExtrude(entry, depth, bevelEnabled, bevelSize) {
 
   const shape = new THREE.Shape();
   profile.points2D.forEach((p, i) => { if (i === 0) shape.moveTo(p.x, p.y); else shape.lineTo(p.x, p.y); });
-  const geo = new THREE.ExtrudeGeometry(shape, {
-    depth: d, bevelEnabled: bevel, bevelThickness: bevel ? bsize : 0, bevelSize: bevel ? bsize : 0, bevelSegments: 3, curveSegments: 12
-  });
+  const beveled = bevel && bsize > 0;
+  const geo = beveled
+    ? buildBevelSolid([{ outer: profile.points2D }], d, { type: entry.bevelType || 'round', size: bsize, seg: entry.bevelSeg || 3 })
+    : new THREE.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false, curveSegments: 12 });
   // La extrusion sale siempre sobre el eje local Z (0..depth) -- se rota
   // para que ese eje coincida con el eje real detectado (x/y/z), y se
   // centra sobre el valor original de ese eje para que quede en el mismo
@@ -10396,7 +10913,7 @@ function applyExtrude(entry, depth, bevelEnabled, bevelSize) {
   if (profile.axis === 'x') { geo.rotateY(Math.PI / 2); geo.translate(profile.flatValue - d / 2, 0, 0); }
   else if (profile.axis === 'y') { geo.rotateX(-Math.PI / 2); geo.translate(0, profile.flatValue - d / 2, 0); }
   else { geo.translate(0, 0, profile.flatValue - d / 2); }
-  geo.computeVertexNormals();
+  if (!beveled) geo.computeVertexNormals();
 
   entry.mesh.geometry.dispose();
   entry.mesh.geometry = geo;
@@ -10548,14 +11065,14 @@ function worldScaleOf(e) {
 }
 
 function cornerKey(e, sc) {
-  return [sc.x.toFixed(4), sc.y.toFixed(4), sc.z.toFixed(4), e.corners.axis, ...e.corners.r, JSON.stringify(e.corners.miter || null)].join('|');
+  return [sc.x.toFixed(4), sc.y.toFixed(4), sc.z.toFixed(4), e.corners.axis, ...e.corners.r, JSON.stringify(e.corners.miter || null), JSON.stringify(e.corners.bevel || null)].join('|');
 }
 
 function applyCorners(e) {
   const sc = worldScaleOf(e);
   const geo = e.corners.miter
     ? buildMiterGeometry(sc, e.corners.miter, e.corners.box)
-    : buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r, e.corners.box);
+    : buildRoundedBoardGeometry(sc, e.corners.axis, e.corners.r, e.corners.box, e.corners.bevel);
   e.mesh.geometry.dispose();
   e.mesh.geometry = geo;
   e._cornerGeo = geo;
@@ -10570,8 +11087,8 @@ function setCorners(e, axis, r) {
     box: boxInfo(e.mesh.geometry),
     flat: e.sculpted ? serializeGeometry(e.mesh.geometry) : null
   };
-  if (r.some(v => v > 0)) {
-    e.corners = { axis, r, box: base.box, flat: base.flat };
+  if (r.some(v => v > 0) || base.bevel) {
+    e.corners = { axis, r, box: base.box, flat: base.flat, bevel: base.bevel || null };
     applyCorners(e);
   } else if (e.corners) {
     e.corners = null;
@@ -10848,6 +11365,11 @@ function tickShapes() {
   const spline = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= (hasHandles(e) ? 2 : 3);
   const extruded = !active && objectMode && !!e && e.kind === 'extrude' && !isLocked(e);
   const show = (el, on, how) => { const d = on ? how : 'none'; if (el.style.display !== d) el.style.display = d; };
+  if (bevelEntryId != null && (!objectMode || selectedId !== bevelEntryId || !sceneObjects.has(bevelEntryId))) exitBevelMode();
+  const beveling = bevelEntryId != null;
+  const bevelable = !active && !beveling && objectMode && offersBevel(e);
+  show(bevelRow, beveling, 'flex');
+  show(bevelStartBtn, bevelable, 'flex');
   show(cornerRow, active, 'flex');
   cornerDots.classList.toggle('on', active);
   const corner4 = !active && objectMode && !!e && sceneObjects.size > 1 && (e.clonerMode != null ? e.clonerMode !== 'corners' : isSolidBooleanCandidate(e));
@@ -10856,7 +11378,7 @@ function tickShapes() {
   const miter = !active && tickMiter(objectMode);
   const wall = !active && objectMode && !!e && e.kind === 'wall' && !isLocked(e);
   const wallable = !active && objectMode && !!e && e.kind === 'spline' && !isLocked(e) && !!e.splinePoints && e.splinePoints.length >= 2;
-  show(shapeRow, round || spline || wallable || extruded || wall || corner4 || curve || flip || miter, 'flex');
+  show(shapeRow, !beveling && (round || spline || wallable || extruded || wall || corner4 || curve || flip || miter || bevelable), 'flex');
   show(document.getElementById('quickWallBtn'), wallable, 'flex');
   show(document.getElementById('quickWallGroup'), wall, 'flex');
   show(document.getElementById('quickOpeningGroup'), wall, 'flex');
@@ -10961,6 +11483,158 @@ document.getElementById('cornerDoneBtn').addEventListener('click', exitCornerMod
 document.querySelectorAll('.tbtn[data-mode]').forEach(b => b.addEventListener('click', exitCornerMode));
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape') exitCornerMode(); });
 
+// =====================================================================
+// BISEL: un solo boton para texto, extrusiones, tablas y figuras redondas.
+// Queda siempre editable (tipo, tamaño y suavidad) y no cambia las medidas.
+// =====================================================================
+let bevelEntryId = null;
+const bevelRow = document.getElementById('bevelRow');
+const bevelStartBtn = document.getElementById('bevelStartBtn');
+const bevelSizeInput = document.getElementById('bevelSizeInput');
+
+const bevelSegInput = document.getElementById('bevelSegInput');
+
+function offersBevel(e) {
+  if (!e || e.rig) return false;
+  return e.kind === 'text' || e.kind === 'extrude' || e.kind === 'cube' || ROUND_KINDS.includes(e.kind)
+    || e.kind === 'boolean' || e.kind === 'subdiv' || e.kind === 'pyramid';
+}
+
+// Por que no se puede (o '' si se puede)
+function bevelBlocked(e) {
+  if (isLocked(e)) return 'La pieza está bloqueada: desbloqueala con el candado.';
+  if (e.kind === 'boolean') return 'El Booleano no se bisela entero: biselá las piezas de adentro y el resultado se rehace solo.';
+  if (e.kind === 'subdiv' || e.kind === 'pyramid') return 'Esta figura todavía no tiene bisel.';
+  if (e.kind === 'cube' && e.corners && e.corners.miter) return 'Esta tabla tiene las puntas cortadas en ángulo: quita el corte primero.';
+  if (e.kind === 'cube' && !canRound(e)) return 'Esta pieza ya no es una caja de caras planas (se editó o esculpió), por eso todavía no tiene bisel.';
+  if (ROUND_KINDS.includes(e.kind) && (e.sculpted || (e.primParams && e.primParams.openEnded))) return 'Solo se biselan las figuras cerradas que no se esculpieron.';
+  return '';
+}
+
+function getBevel(e) {
+  if (e.kind === 'text') return { type: e.bevelType || 'round', size: e.textBevel ? e.textBevelSize : 0, seg: e.bevelSeg || 3 };
+  if (e.kind === 'extrude') return { type: e.bevelType || 'round', size: e.extrudeBevel ? e.extrudeBevelSize : 0, seg: e.bevelSeg || 3 };
+  if (e.kind === 'cube') return (e.corners && e.corners.bevel) || { type: 'round', size: 0, seg: 3 };
+  const p = e.primParams || {};
+  return { type: p.bevelType || 'round', size: p.bevelSize || 0, seg: p.bevelSeg || 3 };
+}
+
+// El bisel mas grande que tiene sentido para el tamaño de la pieza (mm)
+function bevelMax(e) {
+  let max;
+  if (e.kind === 'text') max = Math.min((e.textDepth || 1) / 2, (e.textSize || 60) / 10);
+  else if (e.kind === 'extrude') max = (e.extrudeDepth || 1) / 2;
+  else {
+    const s = worldScaleOf(e);
+    if (!e.mesh.geometry.boundingBox) e.mesh.geometry.computeBoundingBox();
+    const size = e.mesh.geometry.boundingBox.getSize(new THREE.Vector3()).multiply(new THREE.Vector3(Math.abs(s.x), Math.abs(s.y), Math.abs(s.z)));
+    max = Math.min(size.x, size.y, size.z) / 2;
+    if (e.kind === 'pipe') {
+      const p = resolvePrimParams('pipe', e.primParams);
+      max = Math.min(max, ((p.outerRadius - p.innerRadius) / 2) * Math.abs(s.x));
+    }
+  }
+  return Math.max(0.2, Math.floor(max * 0.98 * 10) / 10);
+}
+
+function setBevel(e, bevel) {
+  if (e.kind === 'text') {
+    e.bevelType = bevel.type;
+    e.bevelSeg = bevel.seg;
+    e.textBevel = bevel.size > 0;
+    if (bevel.size > 0) e.textBevelSize = bevel.size;
+    rebuildTextGeometry(e);
+    updateHandles(e.id);
+  } else if (e.kind === 'extrude') {
+    e.bevelType = bevel.type;
+    e.bevelSeg = bevel.seg;
+    applyExtrude(e, e.extrudeDepth, bevel.size > 0, bevel.size > 0 ? bevel.size : e.extrudeBevelSize);
+  } else if (e.kind === 'cube') {
+    const axis = e.corners ? e.corners.axis : thinnestAxis(e);
+    const r = e.corners ? e.corners.r.slice() : [0, 0, 0, 0];
+    const base = e.corners || { box: boxInfo(e.mesh.geometry), flat: e.sculpted ? serializeGeometry(e.mesh.geometry) : null };
+    if (bevel.size > 0 || r.some(v => v > 0)) {
+      e.corners = { ...base, axis, r, bevel: bevel.size > 0 ? bevel : null };
+      applyCorners(e);
+    } else if (e.corners) {
+      e.corners.bevel = null;
+      setCorners(e, axis, r);
+    }
+  } else {
+    e.primParams = { ...resolvePrimParams(e.kind, e.primParams), bevelType: bevel.type, bevelSize: bevel.size, bevelSeg: bevel.seg };
+    rebuildPrimitiveGeometry(e);
+  }
+  refreshDependentCloners(e.id);
+  updateBevelUI();
+}
+
+function changeBevel(change) {
+  const e = sceneObjects.get(bevelEntryId);
+  if (e) setBevel(e, { ...getBevel(e), ...change });
+}
+
+const bevelColors = createBevelColorPanel({
+  button: document.getElementById('bevelColorBtn'),
+  getEntry: () => sceneObjects.get(bevelEntryId),
+  apply: (e, key, look) => {
+    e[key] = look;
+    // Sin bisel, o una pieza guardada antes de esto: se rearma para saber que es cada cara
+    const b = getBevel(e);
+    if (look && !(b.size > 0 && e.mesh.geometry.userData.parts)) {
+      setBevel(e, { ...b, size: b.size > 0 ? b.size : Math.min(2, bevelMax(e)) });
+    }
+    syncBevelLooks(e);
+  },
+  done: () => pushHistory()
+});
+
+function updateBevelUI() {
+  const e = sceneObjects.get(bevelEntryId);
+  if (!e) return;
+  const b = getBevel(e);
+  bevelSizeInput.max = String(bevelMax(e));
+  bevelSizeInput.value = String(b.size);
+  bevelSegInput.value = String(b.seg);
+  document.getElementById('bevelSegLabel').style.display = b.type === 'round' ? 'flex' : 'none';
+  document.querySelectorAll('[data-bevel-type]').forEach(btn => btn.classList.toggle('active', b.size > 0 && btn.dataset.bevelType === b.type));
+}
+
+function startBevelMode() {
+  const e = sceneObjects.get(selectedId);
+  if (!offersBevel(e)) return;
+  const why = bevelBlocked(e);
+  if (why) { showToast(why, 'info'); return; }
+  bevelEntryId = e.id;
+  document.body.classList.add('bevel-mode');
+  // Al entrar ya se ve: un bisel redondo chico
+  if (!(getBevel(e).size > 0)) {
+    setBevel(e, { ...getBevel(e), size: Math.min(e.kind === 'text' ? 1.5 : 3, bevelMax(e)) });
+    pushHistory();
+  } else updateBevelUI();
+}
+
+function exitBevelMode() {
+  if (bevelEntryId == null) return;
+  bevelEntryId = null;
+  bevelColors.close();
+  document.body.classList.remove('bevel-mode');
+}
+
+bevelStartBtn.addEventListener('click', startBevelMode);
+document.querySelectorAll('[data-bevel-type]').forEach(btn => btn.addEventListener('click', () => {
+  const e = sceneObjects.get(bevelEntryId);
+  if (!e) return;
+  changeBevel({ type: btn.dataset.bevelType, size: getBevel(e).size || Math.min(2, bevelMax(e)) });
+  pushHistory();
+}));
+bevelSizeInput.addEventListener('input', () => changeBevel({ size: parseFloat(bevelSizeInput.value) || 0 }));
+bevelSegInput.addEventListener('input', () => changeBevel({ seg: parseInt(bevelSegInput.value, 10) || 3 }));
+[bevelSizeInput, bevelSegInput].forEach(i => i.addEventListener('change', () => pushHistory()));
+document.getElementById('bevelNoneBtn').addEventListener('click', () => { changeBevel({ size: 0 }); pushHistory(); });
+document.getElementById('bevelDoneBtn').addEventListener('click', exitBevelMode);
+document.querySelectorAll('.tbtn[data-mode]').forEach(b => b.addEventListener('click', exitBevelMode));
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') exitBevelMode(); });
+
 // La mano apoyada mientras se usa el lapiz no cuenta como toque.
 let penId = null, penUpAt = -Infinity;
 const palmIds = new Set();
@@ -11012,6 +11686,8 @@ wrap.addEventListener('pointerdown', (e) => {
 
 wrap.addEventListener('pointerdown', (e) => {
   if (toolMode !== 'hair' || e.target !== renderer.domElement) return;
+  // si el trazo parte en el aire, que quede a la altura de lo que se mira (no pegado a la camara)
+  hairRefDistance = activeCamera.position.distanceTo(orbit.target);
   clearHairPreview();
   hairPoints = [nextHairPoint(e.clientX, e.clientY)];
   hairDragging = true;
@@ -11177,265 +11853,6 @@ function syncSymmetryMirrorsFor(srcId) {
 const DYNTOPO_MAX_TRIS = 50000; // limite de seguridad por figura (evita crecer sin fin)
 const DYNTOPO_DETAIL_DIVISOR = 5; // largo de arista objetivo = radio del pincel / esto
 
-function dynEdgeKey(a, b) { return a < b ? (a + '_' + b) : (b + '_' + a); }
-
-// Revisa las aristas de los triangulos cerca de cualquiera de los
-// `centers` (mismo arreglo {pt, signX} que ya arma applySculptStroke para
-// la Simetria X en vivo mientras se esculpe) y divide al medio las que
-// superen el largo objetivo para este `radius` de pincel. Divide por
-// ARISTA (no por triangulo) usando un mapa arista->vertice-nuevo, para que
-// los 1 o 2 triangulos que comparten esa arista usen SIEMPRE el mismo
-// vertice nuevo -- eso es lo que evita que aparezcan grietas/T-junctions
-// en el borde de la zona subdividida.
-function dyntopoSubdivideNearBrush(entry, geo, centers, radius) {
-  const posAttr = geo.attributes.position;
-  const uvAttr = geo.attributes.uv;
-  const index = geo.index;
-  if (!index) return false; // geometria no indexada (no deberia pasar con los kinds esculpibles)
-  const triCount = index.count / 3;
-  if (triCount >= DYNTOPO_MAX_TRIS) {
-    if (!entry._dyntopoCapWarned) {
-      entry._dyntopoCapWarned = true;
-      showToast('Esta figura llegó al límite de detalle del Esculpir', 'info');
-    }
-    return false;
-  }
-
-  const targetEdge = Math.max(radius / DYNTOPO_DETAIL_DIVISOR, 0.6);
-  const targetEdgeSq = targetEdge * targetEdge;
-  // Un poco mas alla del radio del pincel, para que el borde de la zona
-  // tocada tambien quede refinado (si no, se nota una costura entre lo
-  // subdividido y lo que no).
-  const searchRadiusSq = (radius * 1.4) * (radius * 1.4);
-
-  const posArr = posAttr.array;
-  const idxArr = index.array;
-
-  // Canonicalizar por POSICION: en el polo de una esfera (y en cualquier
-  // costura de UV) THREE.SphereGeometry crea VARIOS indices de vertice
-  // distintos en el MISMO lugar (una copia "privada" por triangulo-abanico,
-  // para poder pintar UV distinta a cada lado del polo). dynEdgeKey por
-  // INDICE CRUDO no se da cuenta de que dos aristas son "la misma arista
-  // real" cuando los dos triangulos que la tocan usan cada uno su propia
-  // copia del vertice del polo -- eso generaba un vertice-medio DISTINTO
-  // para cada lado de la misma arista real, dejando una grieta angosta
-  // justo ahi, ya en la primerisima subdivision cerca del polo (el "se
-  // rompe mucho" que reporto Andres, sept. 2026). Se arregla canonicalizando
-  // por posicion antes de armar la clave de arista: dos indices que ocupan
-  // el mismo lugar comparten una sola clave => comparten el mismo vertice
-  // medio, y la grieta no llega a abrirse.
-  const vertCount = posArr.length / 3;
-  const canonOf = new Int32Array(vertCount);
-  {
-    const posToCanon = new Map();
-    for (let v = 0; v < vertCount; v++) {
-      const key = Math.round(posArr[v*3]*1000) + '_' + Math.round(posArr[v*3+1]*1000) + '_' + Math.round(posArr[v*3+2]*1000);
-      let c = posToCanon.get(key);
-      if (c === undefined) { c = v; posToCanon.set(key, c); }
-      canonOf[v] = c;
-    }
-  }
-  function dynEdgeKeyPos(p, q) {
-    const cp = canonOf[p], cq = canonOf[q];
-    return cp < cq ? (cp + '_' + cq) : (cq + '_' + cp);
-  }
-
-  function nearAnyCenter(i) {
-    const x = posArr[i * 3], y = posArr[i * 3 + 1], z = posArr[i * 3 + 2];
-    for (let c = 0; c < centers.length; c++) {
-      const cp = centers[c].pt;
-      const dx = x - cp.x, dy = y - cp.y, dz = z - cp.z;
-      if (dx * dx + dy * dy + dz * dz <= searchRadiusSq) return true;
-    }
-    return false;
-  }
-  function edgeLenSq(p, q) {
-    const dx = posArr[p * 3] - posArr[q * 3], dy = posArr[p * 3 + 1] - posArr[q * 3 + 1], dz = posArr[p * 3 + 2] - posArr[q * 3 + 2];
-    return dx * dx + dy * dy + dz * dz;
-  }
-  function triAreaSq(a, b, c) {
-    const abx = posArr[b*3]-posArr[a*3], aby = posArr[b*3+1]-posArr[a*3+1], abz = posArr[b*3+2]-posArr[a*3+2];
-    const acx = posArr[c*3]-posArr[a*3], acy = posArr[c*3+1]-posArr[a*3+1], acz = posArr[c*3+2]-posArr[a*3+2];
-    const crx = aby*acz-abz*acy, cry = abz*acx-abx*acz, crz = abx*acy-aby*acx;
-    return crx*crx + cry*cry + crz*crz;
-  }
-
-  // Paso rapido, todo sobre los TypedArray originales (sin convertir nada
-  // a arreglos comunes todavia): si ningun triangulo cerca del pincel
-  // tiene una arista mas larga que el objetivo, no hay nada para hacer y
-  // se corta aca -- la inmensa mayoria de los cuadros de un trazo comun
-  // caen en este caso, asi que conviene no pagar el costo de reconstruir
-  // la geometria si no hace falta. De paso, se aprovecha este mismo
-  // recorrido para notar si algun triangulo YA quedo con area
-  // practicamente cero (por ejemplo por el relajado automatico de
-  // Empujar/Hundir/Pellizcar, que mueve vertices por su cuenta) -- si es
-  // asi, igual conviene seguir hasta abajo para que el filtro de limpieza
-  // lo saque, aunque no haya ninguna arista para subdividir.
-  const edgeMidVertex = new Map(); // "a_b" -> indice del vertice nuevo (se completa mas abajo)
-  let remainingBudget = DYNTOPO_MAX_TRIS - triCount;
-  let foundDegenerateNear = false;
-  for (let t = 0; t < triCount && remainingBudget > 0; t++) {
-    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
-    if (!nearAnyCenter(a) && !nearAnyCenter(b) && !nearAnyCenter(c)) continue;
-    if (!foundDegenerateNear && (a === b || b === c || c === a || triAreaSq(a, b, c) < 1e-9)) foundDegenerateNear = true;
-    const pairs = [[a, b], [b, c], [c, a]];
-    for (let k = 0; k < 3; k++) {
-      const p = pairs[k][0], q = pairs[k][1];
-      if (edgeLenSq(p, q) <= targetEdgeSq) continue;
-      const key = dynEdgeKeyPos(p, q);
-      if (edgeMidVertex.has(key)) continue;
-      edgeMidVertex.set(key, -1); // se asigna el indice real recien abajo
-      remainingBudget--;
-    }
-  }
-  if (edgeMidVertex.size === 0 && !foundDegenerateNear) return false;
-
-  // Reci\u00e9n ac\u00e1 conviene pasar a arreglos comunes -- position/uv van a
-  // CRECER (un vertice nuevo por arista dividida).
-  const px = Array.from(posArr);
-  const uv = uvAttr ? Array.from(uvAttr.array) : null;
-  edgeMidVertex.forEach((_, key) => {
-    const sep = key.indexOf('_');
-    const p = +key.slice(0, sep), q = +key.slice(sep + 1);
-    const mIdx = px.length / 3;
-    px.push((posArr[p * 3] + posArr[q * 3]) / 2, (posArr[p * 3 + 1] + posArr[q * 3 + 1]) / 2, (posArr[p * 3 + 2] + posArr[q * 3 + 2]) / 2);
-    if (uv) uv.push((uvAttr.array[p * 2] + uvAttr.array[q * 2]) / 2, (uvAttr.array[p * 2 + 1] + uvAttr.array[q * 2 + 1]) / 2);
-    edgeMidVertex.set(key, mIdx);
-  });
-
-  // Reconstruir la lista de triangulos: cada triangulo original se
-  // reemplaza por 1, 2, 3 o 4 triangulos segun cuantas de sus 3 aristas
-  // tengan un vertice medio asignado (casos estandar de "subdivision
-  // adaptativa por arista" / refinamiento red-green, igual que usan los
-  // editores de terreno y las mallas de elementos finitos para evitar
-  // T-junctions).
-  const newIdx = [];
-  for (let t = 0; t < triCount; t++) {
-    const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
-    const mAB = edgeMidVertex.get(dynEdgeKeyPos(a, b));
-    const mBC = edgeMidVertex.get(dynEdgeKeyPos(b, c));
-    const mCA = edgeMidVertex.get(dynEdgeKeyPos(c, a));
-    const splitCount = (mAB != null ? 1 : 0) + (mBC != null ? 1 : 0) + (mCA != null ? 1 : 0);
-    if (splitCount === 0) {
-      newIdx.push(a, b, c);
-    } else if (splitCount === 3) {
-      // 1 triangulo -> 4 (subdivision completa, el caso clasico)
-      newIdx.push(a, mAB, mCA);
-      newIdx.push(mAB, b, mBC);
-      newIdx.push(mCA, mBC, c);
-      newIdx.push(mAB, mBC, mCA);
-    } else if (splitCount === 1) {
-      // 1 -> 2, cortando por la unica arista dividida (se abanica desde el
-      // vertice opuesto a esa arista, que no se mueve)
-      if (mAB != null) { newIdx.push(a, mAB, c); newIdx.push(mAB, b, c); }
-      else if (mBC != null) { newIdx.push(a, b, mBC); newIdx.push(a, mBC, c); }
-      else { newIdx.push(a, b, mCA); newIdx.push(mCA, b, c); }
-    } else {
-      // 1 -> 3, dos de las tres aristas divididas. IMPORTANTE: el abanico
-      // tiene que salir de uno de los dos PUNTOS MEDIOS nuevos, NUNCA del
-      // vertice que las dos aristas divididas comparten -- abanicar desde
-      // el vertice compartido genera una diagonal que conecta los otros
-      // dos vertices originales, y esos dos vertices son justo los
-      // extremos de una de las aristas que se querian partir (quedaba
-      // reconstruida sin querer, como una arista de mas compartida por 4
-      // triangulos en vez de 2 -- el bug real que aparecia como
-      // "T-junctions" en las pruebas). Abanicando desde un punto medio se
-      // evita el problema: ningun triangulo nuevo vuelve a conectar
-      // directamente los dos extremos de una arista partida.
-      if (mAB != null && mBC != null) {
-        newIdx.push(mAB, b, mBC); newIdx.push(mAB, mBC, c); newIdx.push(mAB, c, a);
-      } else if (mBC != null && mCA != null) {
-        newIdx.push(mBC, c, mCA); newIdx.push(mBC, mCA, a); newIdx.push(mBC, a, b);
-      } else {
-        newIdx.push(mCA, a, mAB); newIdx.push(mCA, mAB, b); newIdx.push(mCA, b, c);
-      }
-    }
-  }
-
-  // Red de seguridad final: insistir MUCHO con Pellizcar/Empujar sobre el
-  // mismo punto (muchas pasadas, fuerza alta, sobre una malla ya densa)
-  // puede juntar 2 o 3 vertices casi en el mismo lugar -- si eso pasa justo
-  // donde se acaba de agregar un vertice nuevo, puede salir un triangulo de
-  // area practicamente cero.
-  //
-  // OJO (bug real, reportado por Andres como "se rompe mucho" / un agujero
-  // visible en la punta de una oreja tirada muy fuerte, sept. 2026): el
-  // razonamiento original de "sacarlos aca no deja agujeros visibles,
-  // porque un triangulo de area cero no ocupaba espacio" es FALSO en
-  // general -- un triangulo casi-degenerado SIGUE compartiendo sus 3
-  // aristas con sus vecinos normales, y sacarlo le resta un usuario a esas
-  // aristas; si alguna de esas aristas solo tenia 2 triangulos en total (el
-  // degenerado + 1 vecino real), sacar el degenerado deja esa arista con UN
-  // solo triangulo -- una grieta real, no solo un defecto cosmetico. Esto
-  // es justo lo que mas facil pasa en la punta de una figura estirada mucho
-  // (el lugar donde la malla ya esta mas retorcida y con mas triangulos
-  // casi-planos). Un chequeo con Playwright confirmo esto de forma directa:
-  // agrupando vertices por POSICION (para no confundir la costura de UV de
-  // una esfera, que duplica vertices a proposito, con una grieta de
-  // verdad), una esfera sin tocar da 0 aristas usadas una sola vez, pero
-  // despues de tirar fuerte de un solo punto aparecian ~400 aristas
-  // colgantes, TODAS concentradas a menos de 15mm de la punta esculpida.
-  //
-  // Arreglo: antes de decidir, se cuenta cuantos triangulos usa cada arista
-  // en TODO `newIdx` (no solo mirando el propio triangulo degenerado). Un
-  // triangulo casi-degenerado solo se saca si NINGUNA de sus 3 aristas
-  // quedaria con un solo usuario al sacarlo -- si sacarlo abriria una
-  // grieta, se prefiere dejarlo puesto (invisible, area ~0, no rompe nada)
-  // antes que abrir un agujero de verdad.
-  function edgeKeyIdx(p, q) { return p < q ? (p + '_' + q) : (q + '_' + p); }
-  const edgeUseCount = new Map();
-  for (let t = 0; t < newIdx.length; t += 3) {
-    const a = newIdx[t], b = newIdx[t + 1], c = newIdx[t + 2];
-    [[a, b], [b, c], [c, a]].forEach(([p, q]) => {
-      if (p === q) return; // arista degenerada en si misma (vertices repetidos): no es una arista real
-      const key = edgeKeyIdx(p, q);
-      edgeUseCount.set(key, (edgeUseCount.get(key) || 0) + 1);
-    });
-  }
-  const cleanIdx = [];
-  for (let t = 0; t < newIdx.length; t += 3) {
-    const a = newIdx[t], b = newIdx[t + 1], c = newIdx[t + 2];
-    if (a === b || b === c || c === a) continue; // sin aristas reales -- sacarlo nunca deja nada colgando
-    const abx = px[b * 3] - px[a * 3], aby = px[b * 3 + 1] - px[a * 3 + 1], abz = px[b * 3 + 2] - px[a * 3 + 2];
-    const acx = px[c * 3] - px[a * 3], acy = px[c * 3 + 1] - px[a * 3 + 1], acz = px[c * 3 + 2] - px[a * 3 + 2];
-    const crx = aby * acz - abz * acy, cry = abz * acx - abx * acz, crz = abx * acy - aby * acx;
-    if (crx * crx + cry * cry + crz * crz < 1e-9) {
-      const wouldCrack = [[a, b], [b, c], [c, a]].some(([p, q]) => (edgeUseCount.get(edgeKeyIdx(p, q)) || 0) <= 1);
-      if (!wouldCrack) continue; // area casi nula Y seguro sacarlo -- afuera
-    }
-    cleanIdx.push(a, b, c);
-  }
-
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(px, 3));
-  if (uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-  geo.setIndex(cleanIdx);
-  adjacencyCache.delete(geo.uuid); // la topologia cambio -- la adyacencia vieja (para el pincel Suavizar) ya no sirve
-  return true;
-}
-
-// Relajado automatico compartido (ver applySculptStroke): se separo a una
-// funcion aparte para que los pinceles que "estiran" la malla -- Empujar/
-// Hundir/Pellizcar/Inflar/Arrastrar/Arcilla -- puedan reusarlo todos, en
-// vez de que solo el bloque de Empujar/Hundir lo tuviera.
-function applySculptAutoRelax(geo, posAttr, touchedFalloff, count, amountMul) {
-  const RELAX_AMOUNT = 0.18 * (amountMul || 1);
-  const adj = getAdjacency(geo);
-  const afterStroke = posAttr.array.slice();
-  for (let i = 0; i < count; i++) {
-    const w = touchedFalloff[i];
-    if (w <= 0) continue;
-    const neighbors = adj[i];
-    if (!neighbors || neighbors.size === 0) continue;
-    let ax = 0, ay = 0, az = 0;
-    neighbors.forEach(n => { ax += afterStroke[n * 3]; ay += afterStroke[n * 3 + 1]; az += afterStroke[n * 3 + 2]; });
-    const cnt = neighbors.size;
-    ax /= cnt; ay /= cnt; az /= cnt;
-    const vx = afterStroke[i * 3], vy = afterStroke[i * 3 + 1], vz = afterStroke[i * 3 + 2];
-    const k = w * RELAX_AMOUNT;
-    posAttr.setXYZ(i, vx + (ax - vx) * k, vy + (ay - vy) * k, vz + (az - vz) * k);
-  }
-}
-
 // Subdivide TODA la malla seleccionada una vez (cada triangulo -> 4), sin
 // importar donde este el pincel -- el boton "+ Densidad Malla" que pidio
 // Andres viendo Nomad Sculpt, sept. 2026. A diferencia de la Subdivision
@@ -11527,282 +11944,107 @@ function subdivideMeshUniform(entry) {
   return true;
 }
 
-function applySculptStroke(entry, localPoint, brush, size, strength) {
-  if (entry.boolOp || isBoolOperand(entry)) return;
-  const centers = [{ pt: localPoint, signX: 1 }];
-  if (symmetryXInput && symmetryXInput.checked) {
-    centers.push({ pt: new THREE.Vector3(-localPoint.x, localPoint.y, localPoint.z), signX: -1 });
-  }
+// El trazo: junta los toques del puntero y los reparte parejo sobre la
+// superficie (por distancia en pantalla, asi dejar el lapiz quieto no infla).
+const sculptMoreBtn = document.getElementById('sculptMoreBtn');
+const sculptMore = document.getElementById('sculptMore');
+const sculptPressure = document.getElementById('sculptPressure');
+const sculptDetail = document.getElementById('sculptDetail');
+let sculptStroke = null;
 
-  const geo = entry.mesh.geometry;
-  const posAttr = geo.attributes.position;
-  const normAttr = geo.attributes.normal;
-  const radius = size;
-  const count = posAttr.count;
+const sculptable = (entry) => !!(entry && entry.kind !== 'null' && entry.mesh.geometry && entry.mesh.geometry.attributes.normal);
 
-  // Empujar/Hundir/Arcilla usan una direccion FIJA para TODO el trazo (ver
-  // sculptStrokeNormal mas arriba) en vez de la normal EN VIVO de cada
-  // vertice -- se calcula una sola vez, en el primer dab del trazo,
-  // promediando las normales bajo el pincel en ESE momento (antes de que
-  // el pincel mismo empiece a deformar la zona). Bug real reportado por
-  // Andres ("se rompe mucho", un agujero oscuro o una bifurcacion en la
-  // punta de una figura estirada mucho, sept. 2026): reusar la normal EN
-  // VIVO de cada vertice en cada dab hace que, apenas la punta empieza a
-  // alargarse, esa normal se vuelva inestable (casi paralela a la
-  // superficie, o de plano invertida si la malla se pliega apenas un poco
-  // sobre si misma) -- el siguiente dab entonces empuja para cualquier
-  // lado en vez de seguir estirando en linea recta, lo que abre la punta
-  // en 2 (bifurcacion) o la dobla sobre si misma (normal invertida = se ve
-  // la cara de ADENTRO de la malla, sin luz directa = una mancha oscura
-  // que parece un agujero, aunque la malla siga cerrada). Fijar la
-  // direccion en el primer dab (cuando la superficie todavia es la
-  // original, sin distorsionar) y reusarla evita esa realimentacion,
-  // igual que el brush "estandar" de Blender/ZBrush. Inflar y Arrastrar NO
-  // entran aca a proposito: Inflar quiere seguir la forma actual en cada
-  // dab (infla TODA la zona pareja, no estira un solo punto, asi que no
-  // sufre el mismo problema) y Arrastrar usa la diferencia entre dabs, no
-  // una normal.
-  if ((brush === 'push' || brush === 'pull' || brush === 'clay') && !sculptStrokeNormal) {
-    let anx = 0, any = 0, anz = 0, acnt = 0;
-    const c0 = centers[0].pt;
-    if (normAttr) {
-      for (let i = 0; i < count; i++) {
-        const dx = posAttr.getX(i) - c0.x, dy = posAttr.getY(i) - c0.y, dz = posAttr.getZ(i) - c0.z;
-        if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
-        anx += normAttr.getX(i); any += normAttr.getY(i); anz += normAttr.getZ(i);
-        acnt++;
-      }
-    }
-    const alen = Math.sqrt(anx * anx + any * any + anz * anz);
-    sculptStrokeNormal = (acnt > 0 && alen > 1e-6)
-      ? new THREE.Vector3(anx / alen, any / alen, anz / alen)
-      : new THREE.Vector3(0, 1, 0); // nada bajo el pincel (caso raro) -- direccion de respaldo
-  }
+// Se puede agregar malla solo si nada depende del orden de los vertices.
+const sculptCanRefine = (entry) => sculptDetail.checked && !Array.isArray(entry.mesh.material) && !(entry.rig && entry.rig.file);
 
-  if (brush === 'smooth') {
-    const adj = getAdjacency(geo);
-    const original = posAttr.array.slice();
-    for (let i = 0; i < count; i++) {
-      const vx = original[i * 3], vy = original[i * 3 + 1], vz = original[i * 3 + 2];
-      let maxFalloff = 0;
-      centers.forEach(c => {
-        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
-        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (dist <= radius) maxFalloff = Math.max(maxFalloff, 1 - dist / radius);
-      });
-      if (maxFalloff <= 0) continue;
-      const neighbors = adj[i];
-      if (!neighbors || neighbors.size === 0) continue;
-      let ax = 0, ay = 0, az = 0;
-      neighbors.forEach(n => { ax += original[n * 3]; ay += original[n * 3 + 1]; az += original[n * 3 + 2]; });
-      const cnt = neighbors.size;
-      ax /= cnt; ay /= cnt; az /= cnt;
-      const k = maxFalloff * strength * 0.15;
-      posAttr.setXYZ(i, vx + (ax - vx) * k, vy + (ay - vy) * k, vz + (az - vz) * k);
-    }
-  } else if (brush === 'flatten') {
-    centers.forEach(c => {
-      let avgX = 0, avgY = 0, avgZ = 0;
-      let avgNx = 0, avgNy = 0, avgNz = 0;
-      let cnt = 0;
-      for (let i = 0; i < count; i++) {
-        const vx = posAttr.getX(i), vy = posAttr.getY(i), vz = posAttr.getZ(i);
-        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
-        if (Math.sqrt(dx * dx + dy * dy + dz * dz) <= radius) {
-          avgX += vx; avgY += vy; avgZ += vz;
-          if (normAttr) { avgNx += normAttr.getX(i); avgNy += normAttr.getY(i); avgNz += normAttr.getZ(i); }
-          cnt++;
-        }
-      }
-      if (cnt > 0) {
-        avgX /= cnt; avgY /= cnt; avgZ /= cnt;
-        let norm = new THREE.Vector3(avgNx, avgNy, avgNz).normalize();
-        if (norm.lengthSq() < 0.001) norm.set(0, 1, 0);
-        for (let i = 0; i < count; i++) {
-          const vx = posAttr.getX(i), vy = posAttr.getY(i), vz = posAttr.getZ(i);
-          const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
-          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-          if (dist > radius) continue;
-          const t = 1 - dist / radius;
-          const falloff = t * t * (3 - 2 * t);
-          const distToPlane = (vx - avgX) * norm.x + (vy - avgY) * norm.y + (vz - avgZ) * norm.z;
-          const k = falloff * strength * 0.2;
-          posAttr.setXYZ(i, vx - norm.x * distToPlane * k, vy - norm.y * distToPlane * k, vz - norm.z * distToPlane * k);
-        }
-      }
-    });
-  } else if (brush === 'clay') {
-    // Arcilla (Clay Buildup, pedido por Andres viendo Nomad Sculpt, sept.
-    // 2026): como Aplanar, pero en vez de emparejar hacia el plano
-    // PROMEDIO actual de la zona, junta material hacia un plano CORRIDO
-    // una distancia fija en la direccion FIJA del trazo (sculptStrokeNormal,
-    // igual que Empujar/Hundir) -- asi "amontona" una capa pareja en vez de
-    // solo estirar un pico, el efecto clasico de esta herramienta en
-    // ZBrush/Nomad. Usa el mismo relajado automatico que Empujar/Hundir
-    // (ver applySculptAutoRelax) porque tambien puede estirar la malla.
-    const origPos = posAttr.array.slice();
-    const touchedFalloff = new Float32Array(count);
-    const OFFSET = radius * 0.35; // cuanto se "amontona" por encima del promedio
-    centers.forEach(c => {
-      let avgX = 0, avgY = 0, avgZ = 0, cnt = 0;
-      for (let i = 0; i < count; i++) {
-        const dx = origPos[i * 3] - c.pt.x, dy = origPos[i * 3 + 1] - c.pt.y, dz = origPos[i * 3 + 2] - c.pt.z;
-        if (dx * dx + dy * dy + dz * dz <= radius * radius) {
-          avgX += origPos[i * 3]; avgY += origPos[i * 3 + 1]; avgZ += origPos[i * 3 + 2]; cnt++;
-        }
-      }
-      if (cnt === 0) return;
-      avgX /= cnt; avgY /= cnt; avgZ /= cnt;
-      const nx = sculptStrokeNormal.x * c.signX, ny = sculptStrokeNormal.y, nz = sculptStrokeNormal.z;
-      const planeX = avgX + nx * OFFSET, planeY = avgY + ny * OFFSET, planeZ = avgZ + nz * OFFSET;
-      for (let i = 0; i < count; i++) {
-        const vx = origPos[i * 3], vy = origPos[i * 3 + 1], vz = origPos[i * 3 + 2];
-        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
-        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (dist > radius) continue;
-        const t = 1 - dist / radius;
-        const falloff = t * t * (3 - 2 * t);
-        const distToPlane = (vx - planeX) * nx + (vy - planeY) * ny + (vz - planeZ) * nz;
-        const k = falloff * strength * 0.35;
-        // A diferencia de Empujar/Hundir (paso FIJO por dab, acotado por
-        // falloff*strength), este paso es proporcional a distToPlane, que
-        // puede ser grande si el vertice quedo lejos del plano (por
-        // ejemplo, la zona tocada quedo dispareja tras varios dabs
-        // seguidos) -- sin un tope, un paso grande de golpe puede estirar
-        // demasiado una arista respecto de sus vecinas y dejar una grieta
-        // en la Subdivision Dinamica. Se limita el paso maximo por dab
-        // (proporcional al tamano del pincel), igual de eficaz para
-        // "amontonar" en varios dabs seguidos pero sin el salto brusco.
-        const maxStep = radius * 0.08;
-        const step = Math.max(-maxStep, Math.min(maxStep, distToPlane * k));
-        posAttr.setXYZ(i, vx - nx * step, vy - ny * step, vz - nz * step);
-        if (falloff > touchedFalloff[i]) touchedFalloff[i] = falloff;
-      }
-    });
-    // Arcilla relaja un poco MAS fuerte que Empujar/Hundir/Arrastrar (2x):
-    // el paso de cada vertice depende de que tan lejos este del plano, asi
-    // que dos vertices vecinos pueden recibir empujones bastante distintos
-    // en el mismo dab (a diferencia del paso PAREJO de Empujar/Hundir) --
-    // el relajado extra ayuda a que esa diferencia no deje la malla
-    // demasiado dispareja para la Subdivision Dinamica de mas abajo.
-    applySculptAutoRelax(geo, posAttr, touchedFalloff, count, 3);
-  } else {
-    const origPos = posAttr.array.slice();
-    const origNorm = normAttr ? normAttr.array.slice() : null;
-    // Guarda, por vertice, cuanto "peso" (falloff) le toco en este trazo --
-    // se reusa abajo para la pasada de relajado, en vez de recalcularlo.
-    const touchedFalloff = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      const vx = origPos[i * 3], vy = origPos[i * 3 + 1], vz = origPos[i * 3 + 2];
-      let totalDx = 0, totalDy = 0, totalDz = 0;
-      let maxFalloff = 0;
-      centers.forEach(c => {
-        const dx = vx - c.pt.x, dy = vy - c.pt.y, dz = vz - c.pt.z;
-        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (dist > radius) return;
-        const t = 1 - dist / radius;
-        const falloff = t * t * (3 - 2 * t);
-        if (falloff > maxFalloff) maxFalloff = falloff;
-        if (brush === 'pinch') {
-          const k = falloff * strength * 0.08;
-          totalDx += (c.pt.x - vx) * k;
-          totalDy += (c.pt.y - vy) * k;
-          totalDz += (c.pt.z - vz) * k;
-        } else if (brush === 'inflate') {
-          // Inflar: cada vertice se infla a lo largo de SU PROPIA normal
-          // actual (recalculada al principio de este dab), no de una
-          // direccion fija de trazo -- a diferencia de Empujar/Hundir,
-          // Inflar mueve TODA la zona tocada pareja hacia afuera de su
-          // propia forma, como un globo, en vez de estirar un solo punto,
-          // asi que no sufre la misma inestabilidad y puede seguir la
-          // normal en vivo sin problema.
-          if (origNorm) {
-            const k = falloff * strength * 0.5;
-            totalDx += origNorm[i * 3] * k;
-            totalDy += origNorm[i * 3 + 1] * k;
-            totalDz += origNorm[i * 3 + 2] * k;
-          }
-        } else if (brush === 'drag') {
-          // Arrastrar: desliza la superficie tocada segun hacia donde se
-          // movio el lapiz desde el dab anterior (sculptLastDragPoint,
-          // ver mas arriba) -- como correr arcilla de costado con el
-          // dedo, no como inflarla/hundirla. El PRIMER dab de cada trazo
-          // no mueve nada (todavia no hay "hacia donde" moverse).
-          if (sculptLastDragPoint) {
-            const ddx = (c.pt.x - sculptLastDragPoint.x) * c.signX;
-            const ddy = c.pt.y - sculptLastDragPoint.y;
-            const ddz = c.pt.z - sculptLastDragPoint.z;
-            const k = falloff * strength * 0.15;
-            totalDx += ddx * k;
-            totalDy += ddy * k;
-            totalDz += ddz * k;
-          }
-        } else {
-          // Direccion FIJA del trazo (ver arriba) -- espejada en X para el
-          // centro de Simetria en vivo (signX === -1), igual que ya se
-          // espeja el propio punto de contacto mas arriba.
-          const nx = sculptStrokeNormal.x * c.signX;
-          const ny = sculptStrokeNormal.y;
-          const nz = sculptStrokeNormal.z;
-          const dir = brush === 'pull' ? -1 : 1;
-          const k = falloff * strength * 0.6 * dir;
-          totalDx += nx * k;
-          totalDy += ny * k;
-          totalDz += nz * k;
-        }
-      });
-      if (totalDx !== 0 || totalDy !== 0 || totalDz !== 0) {
-        posAttr.setXYZ(i, vx + totalDx, vy + totalDy, vz + totalDz);
-      }
-      touchedFalloff[i] = maxFalloff;
-    }
+function sculptSession(entry) {
+  const s = entry.mesh.getWorldScale(new THREE.Vector3());
+  return new SculptMesh(entry.mesh.geometry, [s.x, s.y, s.z]);
+}
 
-    // Relajado automatico (reporte de Andres: "se rompe si modificas
-    // mucho, no tienen que seguir las mallas rellenandose?"): esta app no
-    // tiene subdivision dinamica de verdad para todos los casos -- varios
-    // pinceles solo MUEVEN los vertices que ya existen. Estirar una zona
-    // chica muy lejos de su forma original (una "oreja" arrastrando el
-    // lapiz, o pasando muchas veces por el mismo lugar) hace que esos
-    // pocos vertices formen triangulos cada vez mas finos y estirados
-    // respecto de sus vecinos que quedaron atras sin moverse -- en algun
-    // punto se pliegan sobre si mismos o sobre el resto de la figura, lo
-    // que se ve como una "aleta" rota o un hueco (no es un agujero de
-    // verdad, es la propia malla doblada mostrando su cara de adentro).
-    // Cada trazo relaja un poco la zona tocada hacia el promedio de sus
-    // vecinos -- como un "Suavizar" chiquito mezclado en cada pincel que
-    // estira -- asi la zona estirada se reparte mas parecido a como se
-    // rellenaria con mas malla, en vez de quedar una punta finita y
-    // aislada (ver applySculptAutoRelax, compartido con Arcilla).
-    applySculptAutoRelax(geo, posAttr, touchedFalloff, count);
-  }
+function sculptCenters(sm, local) {
+  const c = [local.x * sm.s[0], local.y * sm.s[1], local.z * sm.s[2]];
+  return symmetryXInput.checked ? [c, [-c[0], c[1], c[2]]] : [c];
+}
 
-  // Volver a pegar los vertices "duplicados a proposito" (polo/costura de
-  // UV, ver weldDuplicatePositions) ANTES de subdividir -- si el trazo los
-  // separo un poco, es aca donde hay que corregirlo, para que la
-  // Subdivision Dinamica de abajo los siga viendo como el mismo punto.
-  weldDuplicatePositions(geo);
-
-  // Subdivision Dinamica (Dyntopo-lite, ver dyntopoSubdivideNearBrush mas
-  // arriba): solo tiene sentido para los pinceles que ESTIRAN la malla
-  // (Empujar/Hundir/Pellizcar) -- Suavizar/Aplanar no alargan ninguna
-  // arista, asi que revisarlos en cada trazo seria trabajo de mas sin
-  // ningun efecto.
-  if (brush !== 'smooth' && brush !== 'flatten') {
-    dyntopoSubdivideNearBrush(entry, geo, centers, radius);
-  }
-
-  geo.attributes.position.needsUpdate = true;
-  geo.computeVertexNormals();
-  geo.computeBoundingSphere();
+function sculptCommit(entry, sm) {
+  if (!sm.changed) return;
+  sm.write(THREE);
+  sm.changed = false;
   entry.sculpted = true;
-
-  // Recordar este punto de contacto para el PROXIMO dab del pincel
-  // Arrastrar (ver sculptLastDragPoint mas arriba) -- se guarda pase lo
-  // que pase el pincel actual, asi cambiar de pincel a mitad de trazo no
-  // deja a Arrastrar con un punto de partida viejo/salteado.
-  sculptLastDragPoint = localPoint.clone();
-
+  entry.corners = null; // una tabla redondeada esculpida ya es una forma libre
   syncSymmetryMirrorsFor(entry.id);
+}
+
+// Un toque suelto (lo usan las pruebas).
+function applySculptStroke(entry, localPoint, brush, size, strength) {
+  if (entry.boolOp || isBoolOperand(entry) || !sculptable(entry)) return;
+  const sm = sculptSession(entry);
+  sm.dab(brush, sculptCenters(sm, localPoint), size, Math.min(1, strength / 10), { detail: sculptCanRefine(entry) });
+  sculptCommit(entry, sm);
+}
+
+const sculptForce = (e) => (e.pointerType === 'pen' && sculptPressure.checked && e.pressure > 0)
+  ? Math.min(1, 0.12 + 0.95 * e.pressure) : 1;
+
+// Cuanto se movio el puntero, llevado a milimetros sobre la figura (a la
+// profundidad donde empezo el trazo).
+function sculptScreenMove(st, dx, dy) {
+  const { rect, cam } = st.view, p = st.anchor.clone().project(cam);
+  p.x += dx / rect.width * 2;
+  p.y -= dy / rect.height * 2;
+  const d = p.unproject(cam).sub(st.anchor);
+  const v = d.applyMatrix3(st.toLocal);
+  return [v.x * st.sm.s[0], v.y * st.sm.s[1], v.z * st.sm.s[2]];
+}
+
+const mirrorMove = (move) => symmetryXInput.checked ? [move, [-move[0], move[1], move[2]]] : [move];
+
+// Se llama una vez por cuadro mientras se esculpe.
+function sculptStep() {
+  const st = sculptStroke, entry = st && sceneObjects.get(st.id), at = pendingSculptPoint;
+  if (!entry || !at || entry.mesh.geometry !== st.sm.geo) return;
+  if (st.brush === 'grab' || st.brush === 'snake') {
+    const moved = Math.hypot(at.clientX - st.x, at.clientY - st.y);
+    if (st.brush === 'grab') {
+      st.sm.grabMove(mirrorMove(sculptScreenMove(st, at.clientX - st.x0, at.clientY - st.y0)));
+      st.x = at.clientX; st.y = at.clientY;
+    } else if (moved >= 1) {
+      const steps = Math.min(12, Math.ceil(moved / Math.max(3, st.radiusPx * 0.15)));
+      const move = sculptScreenMove(st, (at.clientX - st.x) / steps, (at.clientY - st.y) / steps);
+      for (let i = 0; i < steps; i++) {
+        st.sm.dab('snake', st.centers, st.R, 1, { detail: st.detail, moves: mirrorMove(move) });
+        st.centers = st.centers.map((c, ci) => c.map((v, j) => v + mirrorMove(move)[ci][j]));
+      }
+      st.x = at.clientX; st.y = at.clientY;
+    }
+    sculptCommit(entry, st.sm);
+    brushOnFigure = false;
+    return;
+  }
+  const hit = sculptRayHit(entry, at.clientX, at.clientY);
+  brushOnFigure = !!hit;
+  if (!hit) { st.last = null; return; }
+  const spacing = Math.max(3, st.radiusPx * 0.13);
+  const opts = { invert: st.invert, detail: st.detail };
+  const dabAt = (local, force) => st.sm.dab(st.brush, sculptCenters(st.sm, local), st.R, st.strength * force, opts);
+  if (!st.last) {
+    dabAt(hit.point, at.force);
+    st.last = { x: at.clientX, y: at.clientY, point: hit.point, force: at.force };
+  } else {
+    const a = st.last, dist = Math.hypot(at.clientX - a.x, at.clientY - a.y);
+    const steps = Math.min(24, Math.floor(dist / spacing));
+    if (steps) {
+      for (let i = 1; i <= steps; i++) {
+        const t = i * spacing / dist;
+        dabAt(a.point.clone().lerp(hit.point, t), a.force + (at.force - a.force) * t);
+      }
+      const t = steps * spacing / dist;
+      st.last = { x: a.x + (at.clientX - a.x) * t, y: a.y + (at.clientY - a.y) * t, point: a.point.clone().lerp(hit.point, t), force: at.force };
+    }
+  }
+  sculptCommit(entry, st.sm);
+  setBrushSpot(entry, hit);
 }
 
 // Detectar el inicio de un trazo de escultura ANTES de que OrbitControls/
@@ -11810,33 +12052,99 @@ function applySculptStroke(entry, localPoint, brush, size, strength) {
 // para el enrutado de cuadrantes en "4 vistas": un listener en fase de
 // "captura" sobre #canvasWrap, un ancestro del canvas).
 wrap.addEventListener('pointerdown', (e) => {
-  if (toolMode !== 'sculpt' || selectedId == null) return;
+  if (toolMode !== 'sculpt' || selectedId == null || e.target !== renderer.domElement) return;
+  if (sculptStroke) {
+    // un segundo dedo apenas empezado el trazo es un zoom: se deshace
+    if (e.pointerType === 'touch' && e.timeStamp - sculptStroke.time < 300) cancelSculptStroke();
+    return;
+  }
+  const eraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
+  if (e.button !== 0 && !eraser) return; // boton derecho o rueda: mover la vista
   const entry = sceneObjects.get(selectedId);
-  if (!entry || entry.kind === 'null') return; // un Nulo no tiene superficie para esculpir
-  if (!sculptRayHit(entry, e.clientX, e.clientY)) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
+  if (!sculptable(entry)) return; // un Nulo no tiene superficie para esculpir
+  const hit = sculptRayHit(entry, e.clientX, e.clientY);
+  if (!hit) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
+  if (entry.boolOp || isBoolOperand(entry)) { showToast('Las piezas de un Booleano no se esculpen.', 'info'); return; }
+  softbody?.finish();
+  const view = getPointerRayContext(e.clientX, e.clientY);
+  const brush = e.shiftKey || eraser ? 'smooth' : brushType;
+  const R = parseFloat(brushSizeInput.value), strength = parseFloat(brushStrengthInput.value) / 100;
+  const sm = sculptSession(entry);
+  entry.mesh.updateWorldMatrix(true, false);
+  const anchor = hit.point.clone().applyMatrix4(entry.mesh.matrixWorld);
+  const side = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(R).add(anchor);
+  const a = anchor.clone().project(view.cam), b = side.project(view.cam);
+  sculptStroke = {
+    id: entry.id, pointer: e.pointerId, time: e.timeStamp, brush, R, strength, sm, view, anchor,
+    invert: e.ctrlKey || e.metaKey,
+    detail: sculptCanRefine(entry),
+    radiusPx: Math.hypot((b.x - a.x) * view.rect.width / 2, (b.y - a.y) * view.rect.height / 2),
+    toLocal: new THREE.Matrix3().setFromMatrix4(entry.mesh.matrixWorld).invert(),
+    centers: sculptCenters(sm, hit.point),
+    x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, last: null
+  };
+  if (brush === 'grab') { sm.grabStart(sculptStroke.centers, R, sculptStroke.detail); sculptCommit(entry, sm); }
+  setBrushSpot(entry, hit);
   sculptDragging = true;
-  sculptStrokeNormal = null; // trazo nuevo -- se vuelve a fijar en el primer dab
-  sculptLastDragPoint = null; // trazo nuevo -- el pincel Arrastrar recien tiene "de donde partir" en el 2do dab
   orbit.enabled = false;
-  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY };
+  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY, force: sculptForce(e) };
 }, { capture: true });
 
 window.addEventListener('pointermove', (e) => {
-  if (!sculptDragging) return;
-  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY };
+  if (!sculptStroke || e.pointerId !== sculptStroke.pointer) return;
+  pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY, force: sculptForce(e) };
 });
 
-function endSculptStroke() {
-  if (!sculptDragging) return;
+function releaseSculptStroke() {
+  const st = sculptStroke;
+  sculptStroke = null;
   sculptDragging = false;
-  sculptStrokeNormal = null;
-  sculptLastDragPoint = null;
   pendingSculptPoint = null;
   orbit.enabled = true;
+  return st;
+}
+
+function cancelSculptStroke() {
+  releaseSculptStroke();
+  if (historyIndex >= 0) restoreSnapshot(history[historyIndex]);
+}
+
+function endSculptStroke(e) {
+  if (!sculptStroke || (e && e.pointerId !== sculptStroke.pointer)) return;
+  sculptStep(); // lo que falte del ultimo cuadro (o un toque muy corto)
+  releaseSculptStroke();
   pushHistory(); // guarda el estado esculpido para poder deshacerlo
 }
 window.addEventListener('pointerup', endSculptStroke);
 window.addEventListener('pointercancel', endSculptStroke); // la tablet puede cortar el toque sin avisar con pointerup
+
+// Menu "Mas": lo que no hace falta tener siempre a la vista.
+function closeSculptMore() { sculptMore.classList.remove('open'); }
+sculptMoreBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const box = sculptMoreBtn.getBoundingClientRect();
+  sculptMore.style.top = (box.bottom + 4) + 'px';
+  sculptMore.style.left = Math.max(4, Math.min(box.left, window.innerWidth - 244)) + 'px';
+  sculptMore.classList.toggle('open');
+});
+sculptMore.addEventListener('click', (e) => e.stopPropagation());
+window.addEventListener('click', closeSculptMore);
+wrap.addEventListener('pointerdown', closeSculptMore);
+document.getElementById('sculptSmoothAll').addEventListener('click', () => {
+  const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
+  if (!sculptable(entry) || entry.boolOp || isBoolOperand(entry)) return;
+  const sm = sculptSession(entry);
+  sm.smoothAll();
+  sculptCommit(entry, sm);
+  pushHistory();
+});
+
+// [ y ] achican y agrandan la brocha, como en Blender.
+window.addEventListener('keydown', (e) => {
+  if (toolMode !== 'sculpt' || e.ctrlKey || e.metaKey || (e.key !== '[' && e.key !== ']')) return;
+  brushSizeInput.value = parseFloat(brushSizeInput.value) * (e.key === ']' ? 1.15 : 1 / 1.15);
+  brushSizeInput.dispatchEvent(new Event('input'));
+});
 
 // --- Brocha visible del Esculpir ---
 // Un circulo apoyado sobre la figura marca donde esta el lapiz y cuanto
@@ -11846,7 +12154,7 @@ window.addEventListener('pointercancel', endSculptStroke); // la tablet puede co
 // (fondo, u otra figura sin elegir). Muchas tablets no avisan donde esta el
 // lapiz hasta que toca: por eso, sin puntero, queda suave en el ultimo lugar.
 // Se dibuja en un SVG encima de la vista: no sale en las imagenes exportadas.
-const BRUSH_COLORS = { push: '#7dff6a', clay: '#7dff6a', inflate: '#7dff6a', pull: '#4db8ff' };
+const BRUSH_COLORS = { push: '#7dff6a', clay: '#7dff6a', inflate: '#7dff6a', pull: '#4db8ff', crease: '#4db8ff' };
 const BRUSH_SEGMENTS = 56;
 const BRUSH_HOVER_MAX_TRIS = 20000; // en mallas mas pesadas, al pasar por encima no se prueba alrededor del puntero
 const BRUSH_REST_OPACITY = 0.6;
@@ -11890,8 +12198,9 @@ wrap.addEventListener('pointerleave', () => { brushHover = null; });
 function setBrushSpot(entry, hit) {
   const geo = entry.mesh.geometry, P = geo.attributes.position, N = geo.attributes.normal;
   const reach = (parseFloat(brushSizeInput.value) * 0.5) ** 2, n = hit.normal, sum = n.clone();
+  const s = entry.mesh.getWorldScale(new THREE.Vector3());
   for (let i = 0; N && i < P.count; i++) {
-    const dx = P.getX(i) - hit.point.x, dy = P.getY(i) - hit.point.y, dz = P.getZ(i) - hit.point.z;
+    const dx = (P.getX(i) - hit.point.x) * s.x, dy = (P.getY(i) - hit.point.y) * s.y, dz = (P.getZ(i) - hit.point.z) * s.z;
     if (dx * dx + dy * dy + dz * dz > reach) continue;
     const nx = N.getX(i), ny = N.getY(i), nz = N.getZ(i);
     if (nx * n.x + ny * n.y + nz * n.z > 0.2) { sum.x += nx; sum.y += ny; sum.z += nz; }
@@ -11981,18 +12290,20 @@ function updateBrushCursor() {
   brushSvg.style.width = view.rect.width + 'px';
   brushSvg.style.height = view.rect.height + 'px';
   brushSvg.style.opacity = at || performance.now() < brushShowUntil ? 1 : BRUSH_REST_OPACITY;
-  brushSvg.style.setProperty('--brush-color', onFigure ? (BRUSH_COLORS[brushType] || '#ffffff') : '#c8c8c8');
+  brushSvg.style.setProperty('--brush-color', onFigure ? (BRUSH_COLORS[sculptStroke ? (sculptStroke.invert && sculptStroke.brush === 'push' ? 'pull' : sculptStroke.brush) : brushType] || '#ffffff') : '#c8c8c8');
 
   if (onFigure) {
     // El radio se mide en el espacio propio de la figura, igual que en
     // applySculptStroke: si esta estirada, el circulo se estira con ella.
     entry.mesh.updateWorldMatrix(true, false);
     const M = entry.mesh.matrixWorld;
-    const draw = (mark, point, normal) => {
+    const s = entry.mesh.getWorldScale(new THREE.Vector3()), inv = new THREE.Vector3(1 / (s.x || 1), 1 / (s.y || 1), 1 / (s.z || 1));
+    const draw = (mark, point, localNormal) => {
+      const normal = localNormal.clone().multiply(inv).normalize();
       const side = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
       const u = side.cross(normal).normalize(), v = normal.clone().cross(u);
       const center = point.clone().applyMatrix4(M);
-      const axis = (d) => point.clone().addScaledVector(d, size).applyMatrix4(M).sub(center);
+      const axis = (d) => d.clone().multiply(inv).multiplyScalar(size).add(point).applyMatrix4(M).sub(center);
       drawBrushMark(mark, center, axis(u), axis(v), view, false);
     };
     draw(brushMark, brushSpot.point, brushSpot.normal);
@@ -12009,18 +12320,23 @@ function updateBrushCursor() {
   brushMirrorMark.g.style.display = 'none';
   const depth = (entry ? entryWorldBox(entry).getCenter(new THREE.Vector3()) : orbit.target.clone()).project(view.cam).z;
   const center = new THREE.Vector3(((at.clientX - view.rect.left) / view.rect.width) * 2 - 1, -((at.clientY - view.rect.top) / view.rect.height) * 2 + 1, Math.min(depth, 0.9999)).unproject(view.cam);
-  const s = entry ? entry.mesh.getWorldScale(new THREE.Vector3()) : new THREE.Vector3(1, 1, 1);
-  const r = size * (Math.abs(s.x) + Math.abs(s.y) + Math.abs(s.z)) / 3;
+  const r = size;
   const u = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(r);
   const v = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 1).setLength(r);
   drawBrushMark(brushMark, center, u, v, view, true);
 }
 
 
-brushRow.querySelectorAll('[data-brush]').forEach(b => {
+const brushButtons = document.querySelectorAll('#brushRow [data-brush], #sculptMore [data-brush]');
+brushButtons.forEach(b => {
   b.addEventListener('click', () => {
     brushType = b.dataset.brush;
-    brushRow.querySelectorAll('[data-brush]').forEach(bb => bb.classList.toggle('active', bb === b));
+    brushButtons.forEach(bb => bb.classList.toggle('active', bb === b));
+    // si la brocha elegida esta guardada en "Mas", el boton lo muestra
+    const hidden = !!b.closest('#sculptMore');
+    sculptMoreBtn.classList.toggle('active', hidden);
+    sculptMoreBtn.textContent = (hidden ? b.textContent : 'Más') + ' ▾';
+    closeSculptMore();
   });
 });
 
@@ -12127,7 +12443,7 @@ window.addEventListener('pointerup', (e) => {
   const t = tap;
   tap = null;
   if (!isTap(t, e) || (t.onGizmo && altKeyHeld)) return;
-  onPick(t.x, t.y, e, t.onGizmo);
+  if (!fur?.painting()) onPick(t.x, t.y, e, t.onGizmo);
 });
 window.addEventListener('pointercancel', () => { tap = null; snapPaused = false; });
 
@@ -13161,6 +13477,7 @@ function syncCanvasTop() {
 
 function setMode(mode) {
   const prevMode = toolMode;
+  if (mode !== 'translate') fur?.stopPainting();
   if (prevMode === 'edit' && mode !== 'edit') {
     exitEditMode();
   }
@@ -13395,6 +13712,7 @@ function updateAxisGizmo() {
 }
 
 function switchCameraPreset(viewKey) {
+  cameras?.leave();
   if (fourViewMode) {
     fourViewMode = false;
     wrap.classList.remove('four-view');
@@ -13970,19 +14288,26 @@ stickerInput.addEventListener('change', async () => {
   } else {
     spot = { p: [(box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z], n: [0, 0, 1], u: [0, 1, 0] };
   }
-  // Tamaño inicial: algo más de la mitad de la cara.
-  const scale = stickerScale(entry.mesh), size = box.getSize(new THREE.Vector3());
+  addSticker(entry, loaded, spot);
+});
+
+// widthMm: tamaño real del diseño, si se conoce; se respeta cuando cabe.
+function addSticker(entry, loaded, spot, widthMm) {
+  if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+  const scale = stickerScale(entry.mesh), size = entry.mesh.geometry.boundingBox.getSize(new THREE.Vector3());
   const face = ['x', 'y', 'z']
     .filter((a, i) => i !== spot.n.map(Math.abs).indexOf(Math.max(...spot.n.map(Math.abs))))
     .map(a => size[a] * Math.abs(scale[a]));
   const aspect = loaded.width / loaded.height;
-  const width = Math.max(1, Math.round(Math.min(face[0], face[1]) * 0.6 * Math.min(1, aspect)));
+  const small = Math.min(face[0], face[1]), big = Math.max(face[0], face[1]);
+  const fits = widthMm && Math.max(widthMm, widthMm / aspect) <= big * 0.95 && Math.min(widthMm, widthMm / aspect) <= small * 0.95;
+  const width = Math.max(1, Math.round(fits ? widthMm : small * 0.6 * Math.min(aspect, big / small)));
   const sticker = { id: Date.now(), src: loaded.dataUrl, aspect, size: width, rot: 0, ...spot };
   entry.stickers = [...(entry.stickers || []), sticker];
   stickerActive = sticker.id;
   startStickerMove(entry);
   pushHistory();
-});
+}
 
 function selectedStickerEntry() {
   const entry = selectedId != null ? sceneObjects.get(selectedId) : null;
@@ -14039,6 +14364,124 @@ window.addEventListener('pointermove', (e) => {
   pushHistory();
 }));
 
+// ===================== Diseño a PNG sin fondo (vendor/DesignPng.js) =====================
+function designChosenIds() {
+  return new Set(selectionIds().flatMap(id => getSubtreeIds(id)));
+}
+
+// Lo que se dibuja: las piezas visibles con sus calcomanías, y las curvas.
+function designItems(onlyChosen) {
+  updateStickers();
+  const chosen = onlyChosen ? designChosenIds() : null;
+  const out = [];
+  sceneObjects.forEach(entry => {
+    if (chosen && !chosen.has(entry.id)) return;
+    if (!entry.visible || isAncestorHidden(entry) || isBoolOperand(entry) || entry.kind === 'null' || isLightKind(entry.kind)) return;
+    const mesh = entry.mesh;
+    mesh.updateWorldMatrix(true, false);
+    if (entry.kind === 'spline') {
+      if (!entry.splinePoints || entry.splinePoints.length < 2) return;
+      let points;
+      if (hasHandles(entry)) points = SplinePath.sample(entry.splinePoints, entry.splineHandles, !!entry.closed);
+      else {
+        const p = mesh.geometry.attributes.position;
+        points = Array.from({ length: p.count }, (_, i) => new THREE.Vector3().fromBufferAttribute(p, i));
+      }
+      out.push({ points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), closed: !!entry.closed, color: mesh.material.color.clone() });
+      return;
+    }
+    if (!mesh.isMesh || !mesh.geometry || !mesh.geometry.attributes.position) return;
+    out.push({ geometry: mesh.geometry, material: mesh.material, matrix: mesh.matrixWorld.clone() });
+    const state = mesh.userData.stickerState;
+    if (state) state.meshes.forEach(s => {
+      if (!s.material.map) return;
+      s.updateWorldMatrix(true, false);
+      out.push({ geometry: s.geometry, material: s.material, matrix: s.matrixWorld.clone(), order: 1 });
+    });
+  });
+  return out;
+}
+
+// Acostado en el piso se mira desde arriba; parado, de frente.
+function designGuessView(items) {
+  const box = new THREE.Box3(), v = new THREE.Vector3();
+  items.forEach(it => {
+    if (it.points) it.points.forEach(p => box.expandByPoint(p));
+    else {
+      const p = it.geometry.attributes.position;
+      for (let i = 0; i < p.count; i++) box.expandByPoint(v.fromBufferAttribute(p, i).applyMatrix4(it.matrix));
+    }
+  });
+  const s = box.getSize(new THREE.Vector3());
+  return s.y < s.z * 0.5 ? 'top' : 'front';
+}
+
+let pendingDesign = null; // calcomanía hecha, esperando que se toque una pieza
+let designTap = null;
+const designRow = document.getElementById('designRow');
+
+function cancelDesign() {
+  if (!pendingDesign) return;
+  pendingDesign = designTap = null;
+  designRow.style.display = 'none';
+  document.getElementById('defaultToolOptions').style.display = '';
+}
+
+const designPng = createDesignPng({
+  items: designItems,
+  hasChosen: () => designItems(true).length > 0,
+  guessView: designGuessView,
+  render: (items, options) => renderDesign(renderer, items, { ...options, camera: activeCamera, environment: scene.environment }),
+  name() {
+    const e = selectedId != null ? sceneObjects.get(selectedId) : null;
+    return (e ? getOutlinerDisplayName(e) : 'diseno').replace(/[<>:"/\\|?*]+/g, '-').trim() || 'diseno';
+  },
+  async use({ canvas, widthMm }) {
+    const src = canvas.toDataURL('image/png');
+    await loadTextureFromDataUrl(src);
+    stopStickerMove();
+    selectObject(null);
+    if (!['translate', 'rotate', 'scale'].includes(toolMode)) setMode('translate');
+    pendingDesign = { loaded: { dataUrl: src, width: canvas.width, height: canvas.height }, widthMm };
+    designRow.style.display = '';
+    document.getElementById('defaultToolOptions').style.display = 'none';
+  }
+});
+function openDesignPng() {
+  cancelDesign();
+  stopStickerMove();
+  designPng.open();
+}
+exportBtn.addEventListener('click', openDesignPng);
+document.getElementById('vpPngBtn').addEventListener('click', openDesignPng);
+document.getElementById('designCancelBtn').addEventListener('click', cancelDesign);
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancelDesign(); });
+
+// Un toque sobre una pieza pega ahí el diseño; arrastrar sigue girando la vista.
+wrap.addEventListener('pointerdown', (e) => {
+  if (!pendingDesign || e.target !== renderer.domElement || e.button !== 0 || !e.isPrimary) return;
+  designTap = { id: e.pointerId, x: e.clientX, y: e.clientY };
+}, { capture: true });
+window.addEventListener('pointerup', (e) => {
+  const t = designTap;
+  if (!pendingDesign || !t || e.pointerId !== t.id) return;
+  designTap = null;
+  if (Math.hypot(e.clientX - t.x, e.clientY - t.y) > (e.pointerType === 'mouse' ? 4 : 10)) return;
+  tap = null; // este toque no elige: pega
+  let best = null;
+  sceneObjects.forEach(entry => {
+    if (!takesStickers(entry) || !entry.visible || isAncestorHidden(entry) || isBoolOperand(entry) || isLocked(entry)) return;
+    const found = stickerHit(entry, t.x, t.y);
+    if (found && (!best || found.hit.distance < best.found.hit.distance)) best = { entry, found };
+  });
+  if (!best) return;
+  const { loaded, widthMm } = pendingDesign;
+  cancelDesign();
+  selectObject(best.entry.id);
+  addSticker(best.entry, loaded, stickerSpot(best.entry, best.found), widthMm);
+  centerLines.clear();
+}, { capture: true });
+
 // Para "Para el video" y Exportar GLB: cada calcomanía sale como una malla más.
 function stickerExportEntries(objects) {
   updateStickers();
@@ -14082,19 +14525,7 @@ function animate() {
   nav.step();
   orbit.update();
   tickRig();
-  if (sculptDragging && pendingSculptPoint && selectedId != null) {
-    const entry = sceneObjects.get(selectedId);
-    if (entry && entry.kind !== 'null') {
-      const hit = sculptRayHit(entry, pendingSculptPoint.clientX, pendingSculptPoint.clientY);
-      if (hit) setBrushSpot(entry, hit);
-      brushOnFigure = !!hit;
-      // brushStrengthInput ahora es 1-100% en el HTML (mas suave al
-      // arrastrar) -- se reescala /10 aca para que quede en el mismo rango
-      // 1-10 que ya esperan las formulas de cada pincel en
-      // applySculptStroke (ver updateBrushStrengthLabel mas abajo).
-      if (hit) applySculptStroke(entry, hit.point, brushType, parseFloat(brushSizeInput.value), parseFloat(brushStrengthInput.value) / 10);
-    }
-  }
+  if (sculptDragging) sculptStep();
   if (hairDragging && pendingHairPoint) {
     const p = nextHairPoint(pendingHairPoint.clientX, pendingHairPoint.clientY);
     const last = hairPoints[hairPoints.length - 1];
@@ -14110,6 +14541,8 @@ function animate() {
     if (!srcEntry) return;
     syncMirrorTransform(entry);
     entry.stickers = srcEntry.stickers;
+    entry.bevelLook = srcEntry.bevelLook;
+    entry.sideLook = srcEntry.sideLook;
     if (srcEntry.mesh.material && entry.mesh.material) {
       // Una Calcomania extruida tiene DOS materiales (frente y lados, ver
       // applyDecalExtrusion) -- se emparejan por indice para que cada uno
@@ -14140,6 +14573,9 @@ function animate() {
     syncClonerChildrenLive(entry);
   });
 
+  // Color propio del bisel y del costado (no hace nada si no se eligio)
+  sceneObjects.forEach(syncBevelLooks);
+
   // Live "adaptar a curva": si el objetivo se mueve/rota/escala con el
   // gizmo (no que cambie de FORMA, eso ya lo cubre regenerateEntryFromPoints
   // -> relayoutTextsAttachedTo), el Texto 3D pegado a el lo sigue al
@@ -14159,14 +14595,18 @@ function animate() {
   updateStickers();
   applyXray();
   openings.drill(); // huecos de puertas y ventanas
+  softbody.tick(); // tela y cuerda cayendo
   looks.tick();
   sceneObjects.forEach(e => { if (e.texMM) updateBoxSize(e, getFrontMaterial(e)); });
   hardware.drill(); // agujeros bajo tornillos y pernos (antes de que Armado mueva las piezas)
   assembly.apply();
   const walkCam = walk.frame();
   const tourCam = tour.frame();
+  cameras.tick(!!(tourCam || walkCam));
+  fur.update();
   partFX.tick();
-  partFX.applySpin();
+  partFX.applySpin(!!(tourCam || walkCam));
+  fur.sync();
   // Las sombras no dependen de la camara: mientras solo se mueve, se reusan.
   // Quieta, se calculan una vez por cuadro (no una por cada vista).
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
@@ -14199,7 +14639,7 @@ function hideEditorMarks() {
   const hide = o => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
   [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts].forEach(hide);
   sceneObjects.forEach(e => {
-    if (e.kind === 'spline') hide(e.mesh);
+    if (e.kind === 'spline' || e.kind === 'camera') hide(e.mesh);
     else if (e.kind === 'null' || isLightKind(e.kind)) e.mesh.children.forEach(c => { if (c.isLineSegments || (c.isMesh && c.renderOrder === 999)) hide(c); });
   });
   return hidden;
@@ -14212,11 +14652,8 @@ function renderTour(cam) {
   partFX.draw(cam);
   hidden.forEach(o => { o.visible = true; });
 }
-const tour = createCameraTour({
-  wrap,
-  renderer,
-  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
-  curves: () => Array.from(sceneObjects.values())
+function tourCurves() {
+  return Array.from(sceneObjects.values())
     .filter(e => e.kind === 'spline' && e.splinePoints && e.splinePoints.length > 1 && generatorOfCopy(e.id) == null)
     .map((e, i) => ({
       id: e.id, entry: e, name: e.name || `Curva ${i + 1}`,
@@ -14225,9 +14662,16 @@ const tour = createCameraTour({
         return SplinePath.sample(e.splinePoints, handlesOf(e), isClosedCurve(e), 24)
           .map(p => p.clone().applyMatrix4(e.mesh.matrixWorld));
       }
-    })),
+    }));
+}
+const tour = createCameraTour({
+  wrap,
+  renderer,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  curves: () => tourCurves(),
   selectedCurveId: () => (sceneObjects.get(selectedId) && sceneObjects.get(selectedId).kind === 'spline' ? selectedId : null),
   begin: () => {
+    cameras.close();
     if (fourViewMode && fourViewBtn) fourViewBtn.click();
     setMode('translate');
     selectMany([]);
@@ -14243,6 +14687,59 @@ const tour = createCameraTour({
   showToast
 });
 
+// Camaras como figuras (vendor/Cameras.js)
+const cameras = createCameras({
+  wrap,
+  orbit,
+  perspCam,
+  sceneObjects,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  curves: () => tourCurves(),
+  targets: () => Array.from(sceneObjects.values())
+    .filter(e => !isLightKind(e.kind) && e.kind !== 'spline' && generatorOfCopy(e.id) == null)
+    .map(e => ({ id: e.id, name: getOutlinerDisplayName(e) })),
+  center: entry => {
+    const box = entryWorldBox(entry);
+    return box.isEmpty() ? entry.mesh.getWorldPosition(new THREE.Vector3()) : box.getCenter(new THREE.Vector3());
+  },
+  create: (pos, quat, cam) => {
+    const built = buildObject('camera');
+    built.node.position.copy(pos);
+    built.node.quaternion.copy(quat);
+    scene.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    let n = 1;
+    const names = new Set(Array.from(sceneObjects.values(), e => e.name));
+    while (names.has(`Cámara ${n}`)) n++;
+    sceneObjects.set(id, { id, kind: 'camera', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name: `Cámara ${n}`, collapsed: false, cam });
+    renderLayerList();
+    return id;
+  },
+  selected: () => selectedId,
+  select: id => selectMany([id]),
+  deselect: () => selectMany([]),
+  beforeView: () => {
+    tour.close();
+    if (fourViewMode && fourViewBtn) fourViewBtn.click();
+    if (activeCamera !== perspCam) setView('perspective');
+    setMode('translate');
+  },
+  isFree: () => !fourViewMode && activeCamera === perspCam,
+  closeOthers: () => tour.close(),
+  calm: () => { orbit._sphericalDelta.set(0, 0, 0); orbit._panOffset.set(0, 0, 0); orbit._scale = 1; },
+  mmPerPx: point => mmPerPixelAt(point),
+  drawPath: () => {
+    selectMany([]);
+    switchCameraPreset('top');
+    setMode('spline');
+  },
+  save: () => pushHistory(),
+  realVideo: info => { selectMany([]); realRender.openVideo(info); },
+  saveVideo: info => { selectMany([]); saveVideo(info); },
+  toast: showToast
+});
+
 // Modo Caminar (vendor/Walk.js)
 const walk = createWalk({
   THREE,
@@ -14251,6 +14748,7 @@ const walk = createWalk({
   camera: perspCam,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   begin: () => {
+    cameras.close();
     if (fourViewMode && fourViewBtn) fourViewBtn.click();
     if (activeCamera !== perspCam) switchCameraPreset('perspective');
     setMode('translate');
@@ -14450,6 +14948,41 @@ const looks = initLooks({
   pushHistory, takePhoto, toast: showToast
 });
 
+// Tela y cuerda (vendor/Softbody.js)
+softbody = createSoftbody({
+  THREE, wrap, sceneObjects,
+  panel: propsPanel,
+  toast: showToast,
+  view: () => activeView(),
+  isHidden: e => !e.visible || isAncestorHidden(e),
+  locked: isLocked,
+  dragging: () => transform.dragging,
+  objectMode: () => ['translate', 'rotate', 'scale'].includes(toolMode),
+  nextPlace: nextPlacement,
+  selectedIds: selectionIds,
+  subtreeIds: getSubtreeIds,
+  add(kind, name, geometry, at, color, extra) {
+    const built = buildObject(kind, color, { roughness: extra.roughness });
+    built.node.geometry.dispose();
+    built.node.geometry = geometry;
+    built.node.position.copy(at);
+    scene.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    const entry = { id, kind, mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: false, name, collapsed: false, sim: extra.sim };
+    sceneObjects.set(id, entry);
+    renderLayerList();
+    multiSelectedIds.clear();
+    selectObject(id);
+    return entry;
+  },
+  changed(entry) {
+    if (entry.id === selectedId) { updateTransformInputs(); updateHandles(entry.id); }
+    refreshDependentCloners(entry.id);
+    pushHistory();
+  }
+});
+
 // Efectos por pieza y de ambiente (vendor/PartFX.js)
 const selectedEntries = () => (multiSelectedIds.size ? Array.from(multiSelectedIds) : selectedId != null ? [selectedId] : [])
   .map(id => sceneObjects.get(id)).filter(e => e && !isLightKind(e.kind) && e.kind !== 'spline');
@@ -14458,21 +14991,58 @@ const fxSourceOf = e => {
   const p = e.parentId != null ? sceneObjects.get(e.parentId) : null;
   return p && p.clonerChildIds && p.clonerChildIds.includes(e.id) ? sceneObjects.get(p.clonerSourceId) || null : null;
 };
+// camara y rectangulo (en pixeles de la vista, desde arriba) donde se esta trabajando
+function activeView() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  if (!fourViewMode) return { cam: activeCamera, rect: { x: 0, y: 0, w, h } };
+  const r = quadrantGLRect(activeQuadrant, w, h);
+  return { cam: GRID_CAMS[activeQuadrant], rect: { x: r.x, y: h - r.y - r.h, w: r.w, h: r.h } };
+}
+const lightBounce = createLightBounce(renderer); // rebote de luz en vivo
+lightBounce.mount(looks.photoButton);
 partFX = initPartFX({
-  THREE, wrap, scene, renderer, sceneObjects, isLightKind,
+  bounce: lightBounce,
+  THREE, scene, renderer, sceneObjects, isLightKind: isLampKind,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   after: document.getElementById('matSection'),
   toast: showToast,
   camera: () => activeCamera,
   focusDistance: cam => cam.position.distanceTo(orbit.target),
   marks: () => [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts, ground],
-  busy: () => transform.dragging || ['edit', 'sculpt', 'rig', 'spline'].includes(toolMode),
+  backdrop: () => [grid, fineGrid, ground],
+  busy: () => ['edit', 'sculpt', 'rig', 'spline'].includes(toolMode),
+  held: () => new Set(transform.dragging ? selectionIds().map(id => sceneObjects.get(id)) : []),
   sourceOf: fxSourceOf,
   selected: selectedEntries,
   // las figuras de lo elegido (un grupo cuenta por lo que tiene adentro)
   targets: () => Array.from(new Set(selectedEntries().flatMap(e => getSubtreeIds(e.id))), id => sceneObjects.get(id))
     .filter(e => e && !fxSourceOf(e) && e.mesh.isMesh && e.mesh.material && !['spline', 'decal', 'null'].includes(e.kind) && !isLightKind(e.kind)),
   nameOf: e => e.name || `${KIND_LABEL[e.kind] || e.kind} ${e.id}`,
+  wrap,
+  // las piezas sueltas de lo elegido (para armar sus pivotes solos)
+  // (con una sola pieza elegida que esta en un grupo, vale el grupo entero)
+  parts() {
+    let ids = selectionIds();
+    const one = ids.length === 1 && sceneObjects.get(ids[0]);
+    if (one && one.kind !== 'null' && one.parentId != null) ids = [one.parentId];
+    return Array.from(new Set(ids.flatMap(id => getSubtreeIds(id))), id => sceneObjects.get(id))
+      .filter(e => e && !fxSourceOf(e) && e.mesh.isMesh && e.mesh.material && !['spline', 'decal', 'null'].includes(e.kind) && !isLightKind(e.kind));
+  },
+  worldBox: e => entryWorldBox(e, true),
+  // punto del mundo -> lugar en la pantalla (en 4 vistas, en el cuadro activo)
+  screenOf(point) {
+    const { cam, rect } = activeView();
+    const v = point.clone().project(cam);
+    if (v.z < -1 || v.z > 1 || Math.abs(v.x) > 1 || Math.abs(v.y) > 1) return null;
+    return { x: rect.x + (v.x + 1) / 2 * rect.w, y: rect.y + (1 - v.y) / 2 * rect.h };
+  },
+  // lugar en la pantalla -> punto del mundo, a la misma profundidad que `near`
+  pointAt(clientX, clientY, near) {
+    const { cam, rect } = activeView();
+    const box = wrap.getBoundingClientRect();
+    const z = near.clone().project(cam).z;
+    return new THREE.Vector3((clientX - box.left - rect.x) / rect.w * 2 - 1, 1 - (clientY - box.top - rect.y) / rect.h * 2, z).unproject(cam);
+  },
   // recorrido por dentro de una pieza, en sus propias coordenadas
   pathOf(e) {
     if (e.splinePoints && e.splinePoints.length > 1 && (e.kind === 'tube' || e.kind === 'spline'))
@@ -14511,6 +15081,116 @@ partFX = initPartFX({
   pushHistory
 });
 
+// Pelaje de peluche (vendor/Fur.js)
+fur = createFur({
+  scene, sceneObjects, wrap,
+  canvas: renderer.domElement,
+  panelAfter: document.getElementById('matSection'),
+  toast: showToast,
+  targets: () => Array.from(new Set(selectedEntries().flatMap(e => getSubtreeIds(e.id))), id => sceneObjects.get(id))
+    .filter(e => e && !fxSourceOf(e) && e.mesh.isMesh && e.mesh.material && !['spline', 'decal', 'null', 'hair'].includes(e.kind) && !isLightKind(e.kind)),
+  sourceOf: fxSourceOf,
+  isHidden: e => !e.visible || isAncestorHidden(e) || isBoolOperand(e),
+  editing: () => ['edit', 'sculpt', 'spline'].includes(toolMode),
+  dragging: () => transform.dragging,
+  colorOf: e => getFrontMaterial(e).color,
+  view: () => activeView(),
+  beginBrush() { setMode('translate'); transform.detach(); handleGroup.visible = false; },
+  endBrush() { if (selectedId != null) selectObject(selectedId); },
+  holdView(on) { orbit.enabled = !on; },
+  skinForExport: host => rigSkinForExport(host),
+  pushHistory
+});
+
+// Desde el modo Pelo: lleva a los dibujos de Pelaje
+document.getElementById('hairPlushBtn')?.addEventListener('click', () => {
+  setMode('translate');
+  const section = document.getElementById('furSection');
+  if (!section || section.style.display === 'none') { showToast('Primero elige en la lista la pieza que quieres peluda.', 'info'); return; }
+  if (rightPanel.classList.contains('collapsed')) toggleSidePanelBtn?.click();
+  document.querySelector('.tab-btn[data-tab="tabAttributes"]')?.click();
+  section.classList.remove('collapsed');
+  section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+
+// Unir en una sola (vendor/Remesh.js). Entran las piezas elegidas y lo que
+// tengan adentro (grupos, Simetrias, Clonadores); no entran las escondidas.
+function remeshPieces() {
+  const all = new Set(wholeUnits(selectionIds()).flatMap(id => getSubtreeIds(id)));
+  return Array.from(all, id => sceneObjects.get(id)).filter(e => e && e.mesh.isMesh && e.mesh.geometry && e.mesh.material &&
+    !['null', 'hair', 'spline', 'decal'].includes(e.kind) && !isLightKind(e.kind) && e.visible && !isAncestorHidden(e) && !isBoolOperand(e));
+}
+
+function remeshSelection(options) {
+  const entries = remeshPieces();
+  if (!entries.length) return;
+  if (entries.some(isLocked)) { showToast('Hay piezas bloqueadas: desbloquéalas con el candado.', 'info'); return; }
+  setMode('translate');
+  const v = new THREE.Vector3();
+  const pieces = entries.map(e => {
+    e.mesh.updateWorldMatrix(true, false);
+    const geo = e.mesh.geometry, P = e._rig ? e._rig.rest.position : geo.attributes.position.array;
+    const M = e.mesh.matrixWorld, positions = new Float64Array(P.length);
+    for (let i = 0; i < P.length; i += 3) v.set(P[i], P[i + 1], P[i + 2]).applyMatrix4(M).toArray(positions, i);
+    const index = geo.index ? Array.from(geo.index.array) : Array.from({ length: P.length / 3 }, (_, i) => i);
+    if (M.determinant() < 0) for (let i = 0; i < index.length; i += 3) [index[i + 1], index[i + 2]] = [index[i + 2], index[i + 1]];
+    return { positions, index };
+  });
+  const out = remesh(pieces, options);
+  if (!out || !out.index.length) { showToast('Esas piezas no tienen volumen para unir.', 'info'); return; }
+
+  const sizes = pieces.map(surfaceOf), main = entries[sizes.indexOf(Math.max(...sizes))];
+  const mat = getFrontMaterial(main);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(out.positions, 3));
+  geo.setIndex(out.index);
+  geo.computeBoundingBox();
+  const center = geo.boundingBox.getCenter(new THREE.Vector3());
+  geo.translate(-center.x, -center.y, -center.z);
+  geo.computeVertexNormals();
+
+  const units = wholeUnits(entries.map(e => e.id));
+  const parents = new Set(units.map(id => sceneObjects.get(id).parentId));
+  const parentId = parents.size === 1 ? [...parents][0] : null;
+  const built = buildObject('cube', mat.color.getHex(), { roughness: mat.roughness, metalness: mat.metalness, opacity: mat.opacity });
+  built.node.geometry.dispose();
+  built.node.geometry = geo;
+  built.node.position.copy(center);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  const name = entries.length === 1 ? getOutlinerDisplayName(main) : 'Pieza unida';
+  const entry = { id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null, sculpted: true, name, collapsed: false };
+  if (main.fur) entry.fur = JSON.parse(JSON.stringify(main.fur));
+  sceneObjects.set(id, entry);
+  reparentEntry(entry, parentId);
+
+  // Se van solo las piezas que entraron (y lo que quede vacio); lo que
+  // estaba escondido o no se puede unir se conserva.
+  const merged = new Set(entries.map(e => e.id));
+  const keep = (rootId) => getSubtreeIds(rootId).some(i => { const e = sceneObjects.get(i); return !merged.has(i) && e.kind !== 'null'; });
+  const drop = (rootId) => {
+    const e = sceneObjects.get(rootId);
+    if (!e) return;
+    if (!keep(rootId)) { removeSubtree(rootId); return; }
+    getSubtreeIds(rootId).filter(i => i !== rootId && sceneObjects.get(i)?.parentId === rootId).forEach(drop);
+    if (!merged.has(rootId)) return;
+    Array.from(sceneObjects.values()).filter(c => c.parentId === rootId).forEach(c => reparentEntry(c, e.parentId));
+    removeSubtree(rootId);
+  };
+  units.forEach(drop);
+
+  multiSelectedIds.clear();
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+  if (out.parts > 1) showToast('Unidas. Ojo: algunas partes no se tocan; júntalas y vuelve a unir.', 'info');
+  else if (out.empty) showToast('Unidas. Las piezas planas o abiertas no tienen volumen y no entraron bien.', 'info');
+  else showToast(`Unidas en una sola pieza (${out.index.length / 3} triángulos).`, 'success');
+}
+
+initRemesh({ count: () => remeshPieces().length, run: remeshSelection, toast: showToast });
+
 // Video cuadro a cuadro con los efectos (vendor/VideoOut.js)
 let videoHidden = [];
 const videoOut = initVideoOut({
@@ -14541,8 +15221,10 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
       cameraAt(t, camera);
       looks.tick();
       assembly.apply();
+      fur.update();
       partFX.tick({ t, dt });
-      partFX.applySpin();
+      partFX.applySpin(true);
+      fur.sync();
       partFX.draw(camera);
       partFX.restoreSpin();
       assembly.restore();
@@ -14554,7 +15236,7 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
 const realRender = initRealRender({
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   scene, sceneObjects, boxTile, boxUV,
-  viewCamera: () => perspCam.clone(),
+  viewCamera: () => cameras.fix(perspCam.clone()),
   // La escena tal como se ve en una foto: sin marcas, con huecos y agujeros
   withSceneReady(fn) {
     selectMany([]);
@@ -14564,6 +15246,8 @@ const realRender = initRealRender({
     openings.showHoles();
     hardware.showHoles();
     assembly.apply();
+    fur.update(true);
+    fur.sync();
     try {
       fn();
     } finally {
@@ -15092,6 +15776,7 @@ function buildPartsList() {
     if (entry.kind === 'model') return; // un mono o un camion importado no son tablas
     if (entry.kind === 'hardware') return; // pernos, tornillos y tapones no se cortan
     if (entry.kind === 'opening') return; // puertas y ventanas no salen de la plancha
+    if (entry.kind === 'cloth' || entry.kind === 'rope') return; // telas y cuerdas no son tablas
     if (!entry.mesh.geometry) return;
     // Se mide en los ejes de la propia tabla: con la caja del mundo, una
     // repisa girada salia mas grande de lo que es.
@@ -15481,6 +16166,7 @@ window.__dbg = {
   exportSceneToFBXBinary,
   get multiSelectedIds() { return multiSelectedIds; },
   sculptRayHit,
+  sculptStep,
   renderer,
   perspCam,
   scene,

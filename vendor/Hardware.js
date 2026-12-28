@@ -162,7 +162,7 @@ export function createHardware(ctx) {
 
   const all = () => Array.from(sceneObjects.values());
   const solid = (e) => e.visible && e.mesh.isMesh && e.mesh.geometry.attributes.position &&
-    !['null', 'spline', 'hair', 'decal', 'light-point', 'light-spot'].includes(e.kind) && !ctx.isAncestorHidden(e);
+    !['null', 'spline', 'hair', 'decal', 'light-point', 'light-spot', 'camera'].includes(e.kind) && !ctx.isAncestorHidden(e);
 
   // Grupo donde queda el herraje: el primero hacia arriba que sea un Nulo
   // normal (no un Clonador/Simetria ni una copia, que se rehacen solos)

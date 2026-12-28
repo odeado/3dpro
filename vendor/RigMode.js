@@ -89,7 +89,8 @@ export function fitHumanoid(tris) {
   let shoulder = null, hand = null;
   let apart = [], run = [];
   rows.forEach((r, i) => {
-    run = i >= c && r.mid && rightOf(r).length ? [...run, i] : [];
+    // por encima de los hombros no se buscan brazos: ahi estan las orejas
+    run = i >= c && r.y < Y(0.7) && r.mid && rightOf(r).length ? [...run, i] : [];
     if (run.length > apart.length) apart = run; // el tramo mas largo: el brazo, no una punta del hombro
   });
   if (apart.length > N * 0.08) {
@@ -107,7 +108,7 @@ export function fitHumanoid(tris) {
     hand = [handX - cx, rows[lowI].y, handZ];
   } else if (reach > torso * 1.22) {
     // Brazos abiertos: se mira la figura de costado, cortando a lo ancho.
-    const cut = f => { const s = sliceIntervals(tris, 0, cx + f); return s.length ? s.reduce((p, q) => (q.b - q.a < p.b - p.a ? q : p)) : null; };
+    const cut = f => { const s = sliceIntervals(tris, 0, cx + f).filter(q => (q.a + q.b) / 2 < Y(0.72)); return s.length ? s.reduce((p, q) => (q.b - q.a < p.b - p.a ? q : p)) : null; };
     const tip = cut(torso + (reach - torso) * 0.93), near = cut(torso + (reach - torso) * 0.12);
     if (tip && near && near.b - near.a < h * 0.45) {
       shoulder = [torso * 0.92, (near.a + near.b) / 2, near.z];

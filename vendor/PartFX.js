@@ -5,6 +5,12 @@
 // Los ayudantes (haces, rayos, luces...) viven en un grupo propio: no se eligen,
 // no se exportan ni entran al despiece.
 import { Reflector } from './three-addons/Reflector.js';
+// Destellos de lente: los mismos archivos que usa ExploradorR
+import './flares-presets.js';
+import './flares.js';
+import { createVolumeLight } from './VolumeLight.js';
+import { createHologram } from './Hologram.js';
+import { createParticles, thumbnail, PRESETS } from './Particles.js';
 
 const BANDS = [['all', 'Toda la música'], ['bass', 'Graves (bombo, bajo)'], ['mid', 'Medios (voz, guitarra)'], ['high', 'Agudos (platillos)']];
 const MODES = [['', 'No'], ['vol', 'Más fuerte cuando suena más'], ['beat', 'Salta en cada golpe'], ['even', 'Solo golpes pares'], ['odd', 'Solo golpes impares']];
@@ -12,37 +18,93 @@ const range = (k, label, min, max, def, step = 1) => ({ t: 'range', k, label, mi
 const color = (k, label, def) => ({ t: 'color', k, label, def });
 const select = (k, label, options, def) => ({ t: 'select', k, label, options, def: def ?? options[0][0] });
 const check = (k, label, def = false) => ({ t: 'check', k, label, def });
+// el "calor": centro casi blanco que pasa al color en el borde
+const heat = (def, temp = 0, k = 'heat') => [range(k, 'Calor del centro (%)', 0, 100, def), range('temp', 'Temperatura del núcleo (frío − / cálido +)', -100, 100, temp)];
+const FLARES = () => [['', 'Ninguno'], ...(globalThis.Flares ? globalThis.Flares.names().map(n => [n, n]) : [])];
 const music = () => [select('mm', 'Con música', MODES), select('mb', 'Qué parte de la música', BANDS)];
 
 // Lo que se le puede poner a una pieza
 export const PIECE_FX = {
+  // 'more': lo que queda escondido en "Más opciones"
+  parts: { title: '🎉 Partículas', fields: [
+    select('type', 'Cuáles', Object.entries(PRESETS).map(([k, v]) => [k, v.name])),
+    range('amount', 'Cantidad (%)', 5, 300, 100), range('size', 'Tamaño (%)', 10, 400, 100), range('speed', 'Velocidad (%)', 0, 300, 100),
+    color('color', 'Color', PRESETS.fire.color),
+    ...[range('gravity', 'Gravedad (+ cae, − sube)', -100, 100, 0), range('wind', 'Viento (%)', 0, 100, 0), range('windDir', 'Hacia dónde sopla (°)', 0, 345, 0, 15),
+      select('from', 'Salen de', [['auto', 'Automático'], ['top', 'La parte de arriba'], ['all', 'Toda la pieza'], ['bottom', 'La parte de abajo']]),
+      check('follow', 'El chorro sigue el giro de la pieza'), check('bounce', 'Rebotan en las piezas'),
+      select('piece', 'Usar una pieza como partícula', [['', 'No']]), check('lit', 'Que alumbren', true), ...music()].map(f => ({ ...f, more: true }))] },
+  holo: { title: '👻 Holograma', fields: [
+    color('color', 'Color', '#35d6ff'), range('clear', 'Transparencia (%)', 0, 100, 45), range('lines', 'Líneas que suben (%)', 0, 100, 60),
+    range('glitch', 'Interferencia (%)', 0, 100, 30), check('edges', 'Aristas encendidas', true), check('proj', 'Proyector abajo', false)] },
   neon: { title: '💡 Glow de neón', fields: [
-    color('color', 'Color', '#22e6ff'), range('int', 'Intensidad', 0, 300, 100), range('core', 'Centro blanco', 0, 100, 25), range('shine', 'Alumbra lo que tiene cerca', 0, 300, 100),
-    range('reach', 'Hasta dónde alumbra', 20, 400, 100), ...music()] },
+    color('color', 'Color del glow', '#22e6ff'), range('int', 'Luz propia (%)', 0, 300, 100), ...heat(55, 0, 'core'),
+    range('low', 'Glow concentrado abajo (%)', 0, 100, 0), range('halo', 'Intensidad del halo (%)', 0, 800, 100),
+    range('shine', 'Alumbra lo que tiene cerca', 0, 300, 100), range('reach', 'Hasta dónde alumbra', 20, 400, 100), ...music()] },
   light: { title: '✨ Resplandor (alumbra lo cercano)', fields: [
-    color('color', 'Color de la luz', '#ffd9a0'), range('int', 'Fuerza', 0, 400, 100), range('reach', 'Alcance', 20, 800, 200),
-    range('flare', 'Destello de lente', 0, 100, 40), ...music()] },
-  beam: { title: '🔦 Haz de luz', fields: [
-    select('style', 'Estilo', [['soft', 'Foco suave'], ['laser', 'Láser (rayo fino)']]),
+    color('color', 'Color de la luz', '#ffd9a0'), range('int', 'Fuerza de la luz (%)', 0, 400, 100), range('reach', 'Alcance de la luz (%)', 20, 800, 200),
+    ...heat(60, 30), range('glz', 'Foco visible: tamaño (%, 0 = no)', 0, 60, 0), range('glh', 'Halo de luz (%)', 0, 200, 45),
+    range('flare', 'Destello simple (%)', 0, 100, 40),
+    select('glry', 'Rayos y estrellas de lente', FLARES()), range('glri', 'Intensidad de los rayos (%)', 0, 300, 100), range('glp', 'Parpadeo / pulso (%)', 0, 100, 0), ...music()] },
+  beam: { title: '🔦 Haz de luz y láser', fields: [
+    select('style', 'Estilo del haz', [['soft', 'Suave (luz de foco)'], ['laser', 'Láser / neón (rayo fino con resplandor)']]),
     select('dir', 'Hacia dónde sale', [['-y', 'Abajo'], ['+y', 'Arriba'], ['+x', 'Derecha (X)'], ['-x', 'Izquierda (−X)'], ['+z', 'Adelante (Z)'], ['-z', 'Atrás (−Z)']]),
-    color('color', 'Color', '#8fd0ff'), range('len', 'Largo (%)', 20, 1500, 400), range('angle', 'Apertura (°)', 1, 60, 16),
-    range('int', 'Intensidad', 0, 250, 100), range('fan', 'Abanico: cuántos rayos', 1, 9, 1), range('spread', 'Abanico: apertura (°)', 5, 160, 60),
-    range('smoke', 'Humo dentro del haz', 0, 100, 35), check('lit', 'Que alumbre las piezas', true), ...music()] },
-  spin: { title: '🔄 Giro', fields: [
+    color('color', 'Color del haz', '#8fd0ff'), ...heat(50, 30),
+    range('len', 'Largo del haz (%)', 10, 1500, 400), range('angle', 'Apertura (°)', 1, 70, 16),
+    range('int', 'Intensidad (%)', 0, 250, 100), range('bo', 'Punto de salida (%)', -100, 150, 100),
+    range('bw0', 'Ancho en la boca del foco (%)', 0, 200, 30), range('bgl', 'Resplandor del láser (%)', 0, 300, 100),
+    select('bsp', 'Si son varios bloques', [['one', 'Un solo haz al centro'], ['each', 'Un haz en cada bloque']]),
+    range('smoke', 'Humo dentro del haz', 0, 100, 35),
+    range('bfn', 'Abanico: cantidad de rayos (0 = no)', 0, 60, 0), range('bfa', 'Apertura del abanico (°)', 4, 170, 60),
+    select('bfm', 'Forma del abanico', [['plane', 'Plano (abanico)'], ['cone', 'Cono (rayos en círculo)']]),
+    range('bfw', 'Grosor de los rayos (%)', 10, 400, 100), range('bfv', 'Variedad de grosor entre rayos (%)', 0, 100, 0),
+    range('bfk', 'Brillo de los rayos (%)', 0, 300, 100), range('bfb', 'Parpadeo de los rayos (%)', 0, 100, 0),
+    range('bfr', 'Girar el plano del abanico (°)', -180, 180, 0), range('bfsp', 'Giro continuo (vueltas/seg ×100)', -100, 100, 0),
+    check('bfo', 'Solo los rayos finos (ocultar el haz grueso)'), check('lit', 'Que alumbre las piezas', true), ...music()] },
+  spin: { title: '🔄 Girar y articular', fields: [
+    select('hang', 'Cuelga de (se mueve junto con)', [['', 'Nada']]),
+    select('pivot', 'Pivote (gira alrededor de)', [['auto', 'Automático (donde se une)'], ['center', 'Su propio centro'],
+      ['-y', 'Su punta de abajo'], ['+y', 'Su punta de arriba'], ['-x', 'Su punta izquierda'], ['+x', 'Su punta derecha'],
+      ['-z', 'Su punta de atrás'], ['+z', 'Su punta de adelante'], ['hand', 'Donde lo puse a mano']]),
     select('axis', 'Eje', [['y', 'Vertical (como un plato)'], ['x', 'X (como una rueda de lado)'], ['z', 'Z (hacia la cámara)']]),
-    range('speed', 'Giro continuo (°/s)', -360, 360, 45), range('swing', 'Vaivén hasta (±°)', 0, 180, 0),
-    range('period', 'Vaivén: duración (s)', 1, 20, 4), select('pivot', 'Gira alrededor de', [['', 'Su propio centro']]), ...music()] },
+    range('ang', 'Posición (°)', -180, 180, 0), range('speed', 'Giro continuo (°/s)', -360, 360, 45), range('swing', 'Vaivén hasta (±°)', 0, 180, 0),
+    range('period', 'Vaivén: duración (s)', 1, 20, 4), range('sph', 'Desfase (°)', 0, 360, 0),
+    range('pvx', 'Pivote X (%)', -100, 100, 0), range('pvy', 'Pivote Y (%)', -100, 100, 0), range('pvz', 'Pivote Z (%)', -100, 100, 0),
+    range('mk', 'Fuerza de la música en el giro (%)', 0, 100, 100),
+    select('mm2', '2.º giro con música', [['', 'No (vaivén normal)'], ['vol', 'Más fuerte cuando suena más'], ['jump', 'Salta a una posición nueva en cada golpe']]), select('mb2', '2.º giro: instrumento', BANDS, 'mid'),
+    select('axis2', 'Segundo eje', [['x', 'X'], ['y', 'Vertical'], ['z', 'Z']]),
+    range('ang2', 'Segundo eje: posición (°)', -180, 180, 0), range('swing2', 'Segundo eje: vaivén (±°)', 0, 180, 0),
+    range('period2', 'Segundo eje: duración (s)', 1, 20, 3),
+    select('mm', 'Vaivén con música', [...MODES, ['jump', 'Salta a una posición nueva en cada golpe']]), select('mb', 'Instrumento', BANDS)] },
   bolt: { title: '⚡ Rayo eléctrico', fields: [
-    select('to', 'Va hasta', [['', 'Sus dos puntas']]), color('color', 'Color', '#4aa8ff'), range('width', 'Grosor (%)', 20, 400, 100),
-    range('jag', 'Qué tan torcido (%)', 0, 300, 100), range('threads', 'Hilos', 1, 4, 2), ...music()] },
+    select('to', 'Va hasta', [['', 'Sus dos puntas']]), color('color', 'Color', '#4aa8ff'), ...heat(70), range('width', 'Grosor (%)', 20, 400, 100),
+    range('jag', 'Qué tan torcido (%)', 0, 300, 100), range('threads', 'Hilos', 1, 4, 2), range('branch', 'Ramas (%)', 0, 300, 100),
+    range('sparks', 'Chispas en cada punta', 0, 80, 24), range('around', 'Luz que deja alrededor (%)', 0, 200, 100), ...music()] },
   flow: { title: '🫧 Por dentro (tubos)', fields: [
     select('kind', 'Qué corre por dentro', [['particles', 'Partículas'], ['lava', 'Lava'], ['liquid', 'Líquido'], ['bolt', 'Rayos']]),
-    color('color', 'Color 1', '#0090ff'), color('color2', 'Color 2', '#ff1fb4'), range('speed', 'Velocidad', -300, 300, 100),
-    range('count', 'Cantidad de partículas', 10, 600, 150), range('size', 'Grosor / tamaño (%)', 10, 200, 100), ...music()] }
+    color('color', 'Color 1', '#0090ff'), color('color2', 'Color 2', '#ff1fb4'), ...heat(40), range('speed', 'Velocidad (negativo = al revés)', -300, 300, 100),
+    range('count', 'Cantidad de partículas', 1, 1500, 150), range('size', 'Ancho de la corriente (%)', 10, 200, 100),
+    range('dot', 'Tamaño de las partículas (%)', 10, 400, 100), range('bright', 'Brillo (%)', 5, 400, 100), range('wob', 'Ondulación (%)', 0, 200, 0),
+    range('lvb', 'Lava: corriente continua (%)', 0, 100, 100), range('lvn', 'Lava: blobs (cantidad)', 0, 24, 8),
+    range('lvsz', 'Lava: tamaño de los blobs (%)', 2, 400, 70), range('lvsp', 'Lava: velocidad de los blobs (%)', -300, 300, 30),
+    range('lvst', 'Lava: estirado (%)', 0, 400, 150), range('lvwv', 'Lava: ondas de grosor', 1, 12, 3),
+    range('lvmix', 'Lava: mantener partículas de luz (%)', 0, 100, 0),
+    range('bolts', 'Rayos: cantidad', 1, 8, 2), range('jag', 'Rayos: qué tan torcidos (%)', 0, 400, 140), ...music()] }
 };
 
 export const ENV_FX = {
+  vol: { title: '🌫️ Humo en las luces', fields: [
+    range('density', 'Densidad del humo (%)', 5, 300, 100), range('size', 'Tamaño de las volutas (%)', 10, 300, 100),
+    range('move', 'Movimiento (%)', 0, 300, 100), color('color', 'Color del humo (blanco = el de cada luz)', '#ffffff'),
+    range('dark', 'Oscurecer la sala (%)', 0, 100, 60), check('shadow', 'Las piezas cortan la luz (sombras)', true)] },
+  show: { title: '🎆 Vista de show (en vivo)', fields: [
+    range('dark', 'Sala a oscuras (%)', 0, 100, 85), range('boost', 'Fuerza del glow (%)', 30, 300, 100), check('floor', 'Piso que refleja', true),
+    range('smoke', 'Humo en el piso', 0, 100, 45), color('smokeColor', 'Color del humo', '#0b5cff'),
+    range('hall', 'Pasillo: cuántas veces se repite', 1, 8, 1), range('gap', 'Pasillo: separación (%)', 50, 300, 100)] },
   halo: { title: 'Halo del neón', always: true, fields: [range('size', 'Tamaño del halo', 0, 100, 50), range('power', 'Fuerza del halo', 0, 300, 100)] },
+  amb: { title: '🌍 Entorno y luz', fields: [
+    range('light', 'Luz principal (%)', 0, 300, 100), range('head', 'Luz de la cámara (%)', 0, 400, 0), range('envI', 'Reflejos del entorno (%)', 0, 400, 100),
+    range('envRot', 'Giro del entorno (°)', 0, 345, 0, 15), range('shadow', 'Sombra de suelo (%)', 0, 100, 25), range('floorY', 'Altura del suelo de efectos', -100, 100, 0)] },
   wet: { title: 'Piso mojado (refleja)', fields: [range('str', 'Cuánto refleja', 5, 100, 55)] },
   disco: { title: 'Piso de luces', fields: [
     select('pal', 'Colores', [['rainbow', 'Arcoíris'], ['neon', 'Neón rosa y celeste'], ['warm', 'Cálidos'], ['one', 'Un solo color']]),
@@ -64,6 +126,13 @@ export function initPartFX(app) {
   scene.add(fxGroup);
   const parts = new Map(); // id -> ayudantes de esa pieza
   const glowPass = { value: 0 };
+  const volume = createVolumeLight(THREE, renderer, scene);
+  const hologram = createHologram(THREE, fxGroup);
+  let holoVolumes = [], fireVolumes = [];
+  const particles = createParticles(THREE);
+  const emitters = new Map(); // id -> chorro de particulas de esa pieza
+  const fireLights = [];
+  let volumes = [], filming = false, uid = 0;
   let env = {};
   let playing = true;
   let clock = 0, last = performance.now();
@@ -163,6 +232,55 @@ export function initPartFX(app) {
     return 0.15 + (audio.pulse[b] || 0) * 1.4;
   }
 
+  // ---------------- calor del centro ----------------
+  // color del nucleo: blanco, azulado (frio) o anaranjado (calido)
+  function coreColor(temp, out = new THREE.Color()) {
+    const t = (temp || 0) / 100;
+    return out.setRGB(t >= 0 ? 1 : 1 + 0.55 * t, t >= 0 ? 1 - 0.18 * t : 1 + 0.2 * t, t >= 0 ? 1 - 0.45 * t : 1);
+  }
+  // la pieza con glow: centro casi blanco que pasa al color en el borde
+  const HOT_VS = `varying vec3 vN, vV, vO;
+    void main(){
+      vec4 p = vec4(position, 1.0); vec3 n = normal;
+      #ifdef USE_INSTANCING
+      p = instanceMatrix * p; n = mat3(instanceMatrix) * n;
+      #endif
+      vO = position; vec4 mv = modelViewMatrix * p; vN = normalize(normalMatrix * n); vV = -mv.xyz; gl_Position = projectionMatrix * mv; }`;
+  const HOT_FS = `uniform vec3 col, core, lo, size; uniform float heat, k, low, pass; varying vec3 vN, vV, vO;
+    void main(){
+      vec3 n = normalize(vN);
+      float face = abs(dot(n, normalize(vV)));
+      // en una cara plana el calor va al medio de la cara; en lo redondo, donde mira de frente
+      float flatness = 1.0 - smoothstep(0.0005, 0.006, length(fwidth(n)));
+      vec3 q = abs((vO - lo) / max(size, vec3(1e-5)) * 2.0 - 1.0);
+      float second = q.x + q.y + q.z - max(q.x, max(q.y, q.z)) - min(q.x, min(q.y, q.z));
+      float center = mix(pow(face, 7.0), pow(1.0 - smoothstep(0.0, 0.85, second), 1.5), flatness);
+      float h = clamp((vO.y - lo.y) / max(size.y, 1e-5), 0.0, 1.0);
+      float down = mix(1.0, 1.5 * (1.0 - smoothstep(0.0, 1.0, h)) + 0.25, low);
+      float hot = clamp(heat * center * 1.2 * down, 0.0, 1.0);
+      vec3 c = mix(col * mix(0.4 + 0.6 * face, 0.85, flatness), core, hot) * min(k, 1.15) * down;
+      if (pass > 0.5) gl_FragColor = vec4(c, clamp(hot * heat * k, 0.0, 1.0));
+      else { gl_FragColor = vec4(c, 1.0);
+      #include <colorspace_fragment>
+      }
+    }`;
+  const hotMats = new WeakMap();
+  function hotMat(o, g, inGlow) {
+    let pair = hotMats.get(o);
+    if (!pair) hotMats.set(o, pair = [0, 1].map(pass => new THREE.ShaderMaterial({
+      side: THREE.DoubleSide, vertexShader: HOT_VS, fragmentShader: HOT_FS, blending: pass ? THREE.NoBlending : THREE.NormalBlending,
+      uniforms: { col: { value: new THREE.Color() }, core: { value: new THREE.Color() }, lo: { value: new THREE.Vector3() }, size: { value: new THREE.Vector3() }, heat: { value: 0 }, k: { value: 1 }, low: { value: 0 }, pass: { value: pass } } })));
+    const m = pair[inGlow ? 1 : 0], u = m.uniforms, b = boxOf(o);
+    u.col.value.set(g.color);
+    coreColor(g.temp, u.core.value);
+    u.lo.value.copy(b.min);
+    b.getSize(u.size.value);
+    u.heat.value = g.core;
+    u.k.value = inGlow ? g.k * g.halo : g.k;
+    u.low.value = g.low;
+    return m;
+  }
+
   // ---------------- piezas ----------------
   const fxOf = e => {
     const src = app.sourceOf(e); // una copia o un espejo usa los efectos del original
@@ -193,15 +311,16 @@ export function initPartFX(app) {
       return mix(mix(h21(i), h21(i+vec2(1,0)), f.x), mix(h21(i+vec2(0,1)), h21(i+vec2(1,1)), f.x), f.y); }`;
   const beamMat = () => new THREE.ShaderMaterial(additive({
     side: THREE.DoubleSide,
-    uniforms: { col: { value: new THREE.Color() }, k: { value: 1 }, t: { value: 0 }, smoke: { value: 0 }, hot: { value: 0 }, uPass: glowPass },
+    uniforms: { col: { value: new THREE.Color() }, core: { value: new THREE.Color(1, 1, 1) }, k: { value: 1 }, t: { value: 0 }, smoke: { value: 0 }, hot: { value: 0 }, sharp: { value: 2 }, uPass: glowPass },
     vertexShader: 'varying vec2 vUv; varying vec3 vN, vV, vW; void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position,1.0); vW = w.xyz; vec4 mv = viewMatrix * w; vN = normalize(normalMatrix * normal); vV = -mv.xyz; gl_Position = projectionMatrix * mv; }',
-    fragmentShader: `uniform vec3 col; uniform float k, t, smoke, hot, uPass; varying vec2 vUv; varying vec3 vN, vV, vW; ${NOISE}
+    fragmentShader: `uniform vec3 col, core; uniform float k, t, smoke, hot, sharp, uPass; varying vec2 vUv; varying vec3 vN, vV, vW; ${NOISE}
       void main(){
         float edge = pow(abs(dot(normalize(vN), normalize(vV))), 1.6);
         float fade = pow(clamp(vUv.y, 0.0, 1.0), 1.5);
         float n = noise(vec2(vUv.x * 14.0 + t * 0.35, vUv.y * 7.0 + t * 0.9)) * 0.65 + noise(vec2(vUv.x * 31.0 - t * 0.5, vUv.y * 17.0 + t)) * 0.35;
         float a = edge * fade * mix(1.0, n * 1.9, smoke) * k * mix(1.0, 0.35, uPass);
-        gl_FragColor = vec4(mix(col, vec3(1.0), hot * edge), a);
+        float h = clamp(hot * pow(abs(dot(normalize(vN), normalize(vV))), sharp) * (0.4 + 0.6 * fade) * 1.3, 0.0, 1.0);
+        gl_FragColor = vec4(mix(col, core, h), a * (1.0 + 1.2 * h));
         #include <colorspace_fragment>
       }`
   }));
@@ -227,6 +346,33 @@ export function initPartFX(app) {
     return flareTex;
   }
 
+  const flareMaps = new Map();
+  function flareMap(name, tint) {
+    const key = name + tint;
+    if (!flareMaps.has(key)) {
+      const canvas = globalThis.Flares && globalThis.Flares.sprite(name, tint, 256);
+      const tex = canvas ? new THREE.CanvasTexture(canvas) : null;
+      if (tex) tex.colorSpace = THREE.SRGBColorSpace;
+      flareMaps.set(key, tex);
+    }
+    return flareMaps.get(key);
+  }
+  function updLens(p, c, f, at, k) {
+    const map = c.glry ? flareMap(c.glry, c.color) : null;
+    if (!map) { if (p.lens) { drop(p.lens); p.lens = null; } return; }
+    if (!p.lens) {
+      p.lens = new THREE.Sprite(new THREE.SpriteMaterial(additive({ depthTest: false })));
+      p.lens.userData.fxSprite = true;
+      p.lens.raycast = () => {};
+      fxGroup.add(p.lens);
+    }
+    p.lens.material.map = map;
+    p.lens.position.copy(at);
+    p.lens.scale.setScalar(f.max * 6 * (0.6 + c.glri / 250));
+    p.lens.material.opacity = Math.min(1, c.glri / 100 * k);
+    p.lens.visible = p.lens.material.opacity > 0.01;
+  }
+
   const drop = o => {
     if (!o) return;
     fxGroup.remove(o);
@@ -249,33 +395,186 @@ export function initPartFX(app) {
       p.sprite.userData.fxSprite = true;
       p.sprite.raycast = () => {};
       fxGroup.add(p.sprite);
+      p.hotSprite = new THREE.Sprite(new THREE.SpriteMaterial(additive({ map: flare() })));
+      p.hotSprite.userData.fxSprite = true;
+      p.hotSprite.raycast = () => {};
+      fxGroup.add(p.hotSprite);
+      p.ball = add(new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), solidMat()));
     }
-    const k = beatOf(c);
+    const k = beatOf(c) * (1 - c.glp / 100 * hash(e.id + Math.floor(clock * 11)));
     p.light.color.set(c.color);
     p.light.position.copy(f.c);
     p.light.distance = f.mid * c.reach / 100 * 3;
     p.light.intensity = c.int / 100 * 2.5 * k;
-    p.sprite.visible = c.flare > 0;
+    p.sprite.visible = c.flare > 0 || c.glh > 0;
     const toCam = app.camera().position.clone().sub(f.c).normalize();
     p.sprite.position.copy(f.c).addScaledVector(toCam, f.max * 0.65);
-    p.sprite.scale.setScalar(f.max * (0.6 + c.flare / 100 * 2.4));
+    p.sprite.scale.setScalar(f.max * (0.6 + c.flare / 100 * 2.4 + c.glh / 100));
     p.sprite.material.color.set(c.color);
-    p.sprite.material.opacity = Math.min(1, c.flare / 100 * k);
+    p.sprite.material.opacity = Math.min(1, Math.max(c.flare, c.glh * 0.6) / 100 * k);
+    // el centro caliente: chico y casi blanco encima del destello de color
+    p.hotSprite.visible = c.heat > 0 && p.sprite.visible;
+    p.hotSprite.position.copy(p.sprite.position);
+    p.hotSprite.scale.setScalar(f.max * (0.25 + c.heat / 100 * 0.9));
+    coreColor(c.temp, p.hotSprite.material.color);
+    p.hotSprite.material.opacity = Math.min(1, c.heat / 100 * k * 1.3);
+    updLens(p, c, f, p.sprite.position, k);
+    p.ball.visible = c.glz > 0;
+    p.ball.position.copy(f.c);
+    p.ball.scale.setScalar(f.max * c.glz / 100);
+    coreColor(c.temp, p.ball.material.color).lerp(new THREE.Color(c.color), 1 - c.heat / 100).multiplyScalar(Math.min(1.5, k));
+    if (volOf()) p.vol = { id: volId(p), pos: f.c.clone(), color: c.color, k: c.int / 100 * k, len: Math.max(f.mid * c.reach / 100 * 2.2, floorFrame().max * 0.14), skip: [e.mesh] };
   }
 
   // --- haz de luz
   const DIRS = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
-  function updBeam(p, e, c) {
-    const mesh = e.mesh, f = frameOf(mesh), b = boxOf(mesh);
+  // abanico de rayos finos: cada uno con su centro caliente y la punta que se desvanece
+  const rayMat = halo => new THREE.ShaderMaterial(additive({
+    side: THREE.DoubleSide,
+    uniforms: { col: { value: new THREE.Color() }, core: { value: new THREE.Color() }, k: { value: 1 }, hot: { value: 0 }, halo: { value: halo }, uPass: glowPass },
+    vertexShader: 'attribute float aK; varying vec3 vN, vV; varying float vT, vK; void main(){ vec4 p = instanceMatrix * vec4(position,1.0); vec4 mv = modelViewMatrix * p; vN = normalize(normalMatrix * (mat3(instanceMatrix) * normal)); vV = -mv.xyz; vT = position.y; vK = aK; gl_Position = projectionMatrix * mv; }',
+    fragmentShader: `uniform vec3 col, core; uniform float k, hot, halo, uPass; varying vec3 vN, vV; varying float vT, vK;
+      void main(){
+        float face = abs(dot(normalize(vN), normalize(vV)));
+        float fade = smoothstep(0.0, 0.015, vT) * (1.0 - smoothstep(0.55, 1.0, vT));
+        float h = halo > 0.5 ? 0.0 : clamp(hot * pow(face, 5.0) * 1.3, 0.0, 1.0);
+        float a = pow(face, halo > 0.5 ? 2.5 : 0.7) * fade * k * vK * (halo > 0.5 ? 0.42 : 1.0) * mix(1.0, 0.6, uPass);
+        gl_FragColor = vec4(mix(col, core, h), a * (1.0 + h));
+        #include <colorspace_fragment>
+      }`
+  }));
+  function updFan(p, e, c, at, dir, len, base) {
+    const n = Math.round(c.bfn);
+    if (!n) { if (p.fan) { drop(p.fan); p.fan = null; } return; }
+    if (!p.fan || p.fan.userData.n !== n) {
+      drop(p.fan);
+      const geo = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
+      geo.translate(0, 0.5, 0);
+      geo.setAttribute('aK', new THREE.InstancedBufferAttribute(new Float32Array(n), 1));
+      const group = new THREE.Group();
+      [0, 1].forEach(halo => {
+        const m = new THREE.InstancedMesh(halo ? geo.clone() : geo, rayMat(halo), n);
+        m.frustumCulled = false;
+        group.add(m);
+      });
+      group.userData.n = n;
+      p.fan = add(group);
+    }
+    p.fan.position.copy(at);
+    p.fan.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    const turn = (c.bfr * Math.PI / 180) + clock * c.bfsp / 100 * Math.PI * 2;
+    const spread = c.bfa * Math.PI / 180, up = new THREE.Vector3(0, 1, 0);
+    const [core, halo] = p.fan.children;
+    const M4 = new THREE.Matrix4(), rot = new THREE.Quaternion(), ray = new THREE.Vector3(), size = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      if (c.bfm === 'cone') {
+        const a = i / n * Math.PI * 2 + turn;
+        ray.set(Math.sin(spread / 2) * Math.cos(a), Math.cos(spread / 2), Math.sin(spread / 2) * Math.sin(a));
+      } else {
+        const a = n > 1 ? (i / (n - 1) - 0.5) * spread : 0;
+        ray.set(Math.sin(a) * Math.cos(turn), Math.cos(a), Math.sin(a) * Math.sin(turn));
+      }
+      rot.setFromUnitVectors(up, ray.normalize());
+      const r = base * c.bfw / 100 * Math.max(0.15, 1 + (hash(i + 5) - 0.5) * 1.8 * c.bfv / 100);
+      const blink = 1 - c.bfb / 100 * (hash(i * 13 + Math.floor(clock * 9 + hash(i) * 7)) > 0.5 ? 1 : 0);
+      [core, halo].forEach((m, j) => {
+        M4.compose(V(), rot, size.set(r * (j ? 5 * c.bgl / 100 : 1), len * (0.85 + 0.15 * hash(i + 11)), r * (j ? 5 * c.bgl / 100 : 1)));
+        m.setMatrixAt(i, M4);
+        m.geometry.attributes.aK.setX(i, blink);
+      });
+    }
+    [core, halo].forEach(m => {
+      m.instanceMatrix.needsUpdate = true;
+      m.geometry.attributes.aK.needsUpdate = true;
+      const u = m.material.uniforms;
+      u.col.value.set(c.color);
+      coreColor(c.temp, u.core.value);
+      u.hot.value = c.heat / 100;
+      u.k.value = c.int / 100 * c.bfk / 100 * beatOf(c);
+    });
+  }
+
+  // bloques separados de una misma malla (dos soportes, varias lamparas)
+  const islandCache = new WeakMap();
+  function islandsOf(geometry) {
+    if (islandCache.has(geometry)) return islandCache.get(geometry);
+    const pos = geometry.attributes.position, index = geometry.index;
+    let result = null;
+    const count = index ? index.count : pos.count;
+    if (count <= 300000) {
+      if (!geometry.boundingBox) geometry.computeBoundingBox();
+      const diag = geometry.boundingBox.getSize(V()).length() || 1, q = diag * 1e-4;
+      const ids = new Map(), parent = [];
+      const find = x => { while (parent[x] !== x) x = parent[x] = parent[parent[x]]; return x; };
+      const vid = i => {
+        const key = Math.round(pos.getX(i) / q) + ',' + Math.round(pos.getY(i) / q) + ',' + Math.round(pos.getZ(i) / q);
+        let n = ids.get(key);
+        if (n === undefined) { n = parent.length; parent.push(n); ids.set(key, n); }
+        return n;
+      };
+      const tris = [];
+      for (let i = 0; i + 2 < count; i += 3) {
+        const v = [0, 1, 2].map(k => index ? index.getX(i + k) : i + k), n = v.map(vid);
+        parent[find(n[1])] = find(n[0]);
+        parent[find(n[2])] = find(n[0]);
+        tris.push([n[0], v]);
+      }
+      const boxes = new Map(), point = V();
+      tris.forEach(([n, v]) => {
+        const r = find(n);
+        if (!boxes.has(r)) boxes.set(r, new THREE.Box3());
+        v.forEach(i => boxes.get(r).expandByPoint(point.fromBufferAttribute(pos, i)));
+      });
+      // los pedazos que estan pegados cuentan como un solo bloque
+      let list = [...boxes.values()];
+      if (list.length <= 400) {
+        for (let again = true; again;) {
+          again = false;
+          for (let i = 0; i < list.length; i++) for (let j = list.length - 1; j > i; j--) {
+            if (!list[i].clone().expandByScalar(diag * 0.03).intersectsBox(list[j])) continue;
+            list[i].union(list[j]); list.splice(j, 1); again = true;
+          }
+        }
+        if (list.length > 1 && list.length <= 8) result = list;
+      }
+    }
+    islandCache.set(geometry, result);
+    return result;
+  }
+  function dropBeam(p) {
+    drop(p.beam); drop(p.fan);
+    if (p.spot) { fxGroup.remove(p.spot.target); drop(p.spot); }
+    (p.blocks || []).forEach(dropBeam);
+    p.beam = p.spot = p.fan = p.beamKey = p.blocks = null;
+  }
+  function beams(p, e, c) {
+    const list = c.bsp === 'each' ? islandsOf(e.mesh.geometry) : null;
+    if (!list) {
+      if (p.blocks) dropBeam(p);
+      updBeam(p, e, c);
+      return;
+    }
+    if (!p.blocks || p.blocks.length !== list.length) { dropBeam(p); p.blocks = list.map(() => ({})); }
+    list.forEach((box, i) => updBeam(p.blocks[i], e, i ? { ...c, lit: false } : c, box));
+  }
+
+  function updBeam(p, e, c, box) {
+    const mesh = e.mesh, f = frameOf(mesh), b = box || boxOf(mesh);
+    if (box) {
+      const size = box.getSize(V()).multiply(mesh.getWorldScale(V()));
+      size.set(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z));
+      Object.assign(f, { c: box.getCenter(V()).applyMatrix4(mesh.matrixWorld), s: size, max: Math.max(size.x, size.y, size.z) || 1, mid: (size.x + size.y + size.z) / 3 || 1 });
+    }
     const local = new THREE.Vector3(...DIRS[c.dir]);
-    const at = b.getCenter(V()).add(b.getSize(V()).multiplyScalar(0.5).multiply(local)).applyMatrix4(mesh.matrixWorld);
+    const at = b.getCenter(V()).add(b.getSize(V()).multiplyScalar(0.5 * c.bo / 100).multiply(local)).applyMatrix4(mesh.matrixWorld);
     const dir = local.clone().applyQuaternion(f.q).normalize();
     const laser = c.style === 'laser';
-    const n = Math.max(1, Math.round(c.fan));
+    const n = 1;
     const len = f.mid * c.len / 100;
-    const mouth = Math.max(f.mid * 0.08, Math.min(f.s.x, f.s.z, f.s.y) * (laser ? 0.04 : 0.3));
+    const thin = Math.min(f.s.x, f.s.z, f.s.y);
+    const mouth = Math.max(f.mid * 0.008, thin * (laser ? 0.04 : 0.3) * c.bw0 / 30);
     const far = laser ? mouth * 0.6 : mouth + Math.tan(c.angle * Math.PI / 180) * len;
-    const key = [laser, n, len.toFixed(1), mouth.toFixed(2), far.toFixed(1), c.lit].join();
+    const key = [laser, len.toFixed(1), mouth.toFixed(3), far.toFixed(1), c.lit].join();
     if (p.beamKey !== key) {
       drop(p.beam); drop(p.spot);
       p.beamKey = key;
@@ -308,20 +607,30 @@ export function initPartFX(app) {
     p.beam.children.forEach((ray, i) => {
       const a = n > 1 ? (i / (n - 1) - 0.5) * c.spread * Math.PI / 180 : 0;
       ray.quaternion.setFromAxisAngle(side, a);
+      ray.visible = !c.bfo;
       ray.children.forEach((m, j) => {
         const u = m.material.uniforms;
         u.col.value.set(c.color);
-        u.k.value = laser ? k * (j ? 0.22 : 1.1) : k * 0.75;
-        u.hot.value = laser && !j ? 0.7 : 0;
+        coreColor(c.temp, u.core.value);
+        u.sharp.value = laser ? 1.5 : 3;
+        u.k.value = (laser ? k * (j ? 0.22 * c.bgl / 100 : 1.1) : k * 0.75) * (laser && showOf() ? 0.6 : 1);
+        u.hot.value = laser && j ? 0 : c.heat / 100;
         u.smoke.value = c.smoke / 100;
         u.t.value = clock;
       });
     });
+    // con humo, el haz suave se dibuja como luz de verdad en el aire
+    if (volOf() && !laser) {
+      const angle = Math.max(0.02, c.angle * Math.PI / 180), start = mouth / Math.tan(angle);
+      p.vol = { id: volId(p), cone: true, pos: at.clone().addScaledVector(dir, -start), dir: dir.clone(), start, len: len + start, angle, soft: 0.45, color: c.color, k, skip: [mesh] };
+      p.beam.visible = false;
+    } else p.beam.visible = true;
+    updFan(p, e, c, at, dir, len, Math.max(f.mid * 0.008, thin * 0.02));
     if (p.spot) {
       p.spot.color.set(c.color);
       p.spot.position.copy(at);
       p.spot.target.position.copy(at).add(dir);
-      p.spot.angle = Math.min(1.4, Math.max(0.03, (laser ? 2 : c.angle) * Math.PI / 180 + (n > 1 ? c.spread * Math.PI / 360 : 0)));
+      p.spot.angle = Math.min(1.4, Math.max(0.03, (laser ? 2 : c.angle) * Math.PI / 180 + (c.bfn ? c.bfa * Math.PI / 360 : 0)));
       p.spot.distance = len * 1.4;
       p.spot.intensity = 2.5 * k;
     }
@@ -358,7 +667,8 @@ export function initPartFX(app) {
     const SEG = 22;
     const length = at(0).distanceTo(at(0.5)) + at(0.5).distanceTo(at(1));
     const amp = Math.min(length * 0.07, o.amp) * o.jag;
-    const col = tmpColor.set(o.color).clone(), soft = col.clone().multiplyScalar(0.35), white = col.clone().lerp(new THREE.Color(1, 1, 1), 0.6);
+    const col = tmpColor.set(o.color).clone(), soft = col.clone().multiplyScalar(0.35);
+    const heatK = o.heat == null ? 0.6 : o.heat, white = col.clone().lerp(coreColor(o.temp), heatK), branch = o.branch == null ? 1 : o.branch;
     for (let t = 0; t < o.threads; t++) {
       let prev = null;
       for (let i = 0; i <= SEG; i++) {
@@ -367,10 +677,12 @@ export function initPartFX(app) {
         const p = at(u).add(new THREE.Vector3(hash(k) - 0.5, hash(k + 17.1) - 0.5, hash(k + 41.7) - 0.5).multiplyScalar(2 * amp * envelope));
         if (prev) {
           segment(m, prev, p, o.r * (t ? 0.45 : 1), t ? col : white);
-          if (!t) segment(m, prev, p, o.r * 3, soft);
-          if (i % 7 === 3) {
-            const tip = p.clone().add(new THREE.Vector3(hash(k + 3) - 0.5, hash(k + 5) - 0.5, hash(k + 9) - 0.5).multiplyScalar(amp * 3));
-            segment(m, p, tip, o.r * 0.35, col);
+          if (!t) { segment(m, prev, p, o.r * 3, soft); if (heatK > 0.3) segment(m, prev, p, o.r * 0.5, white); }
+          if (branch > 0 && i % 7 === 3) {
+            const tip = p.clone().add(new THREE.Vector3(hash(k + 3) - 0.5, hash(k + 5) - 0.5, hash(k + 9) - 0.5).multiplyScalar(amp * 3 * branch));
+            const half = p.clone().lerp(tip, 0.5).add(new THREE.Vector3(hash(k + 13) - 0.5, hash(k + 15) - 0.5, hash(k + 19) - 0.5).multiplyScalar(amp * branch));
+            segment(m, p, half, o.r * 0.4, col);
+            segment(m, half, tip, o.r * 0.22, col);
           }
         }
         prev = p;
@@ -430,16 +742,52 @@ export function initPartFX(app) {
     p.bolt.visible = k > 0.12;
     const m = p.boltMesh;
     m.count = 0;
-    zigzag(m, at, { seed: e.id, color: c.color, threads: Math.round(c.threads), jag: c.jag / 100, amp, r: frameOf(e.mesh).mid * 0.012 * c.width / 100 * Math.min(1.6, k) });
+    zigzag(m, at, { seed: e.id, color: c.color, threads: Math.round(c.threads), jag: c.jag / 100, amp, heat: c.heat / 100, temp: c.temp, branch: c.branch / 100, r: frameOf(e.mesh).mid * 0.012 * c.width / 100 * Math.min(1.6, k) });
     m.instanceMatrix.needsUpdate = true;
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
+    // chispas en las puntas y luz que deja alrededor
+    const n = Math.round(c.sparks) * 2;
+    if (p.sparks && p.sparks.userData.n !== n) { drop(p.sparks); p.sparks = null; }
+    if (n && !p.sparks) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+      g.setAttribute('col', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+      g.setAttribute('s', new THREE.BufferAttribute(Float32Array.from({ length: n }, (_, i) => 0.4 + hash(i + 3)), 1));
+      const pts = new THREE.Points(g, dotMat());
+      pts.frustumCulled = false;
+      pts.userData.n = n;
+      p.sparks = add(pts);
+    }
+    if (p.sparks) {
+      p.sparks.visible = p.bolt.visible;
+      const pos = p.sparks.geometry.attributes.position, colors = p.sparks.geometry.attributes.col, tint = new THREE.Color(c.color);
+      const size = frameOf(e.mesh).mid, ends = [at(0), at(1)];
+      for (let i = 0; i < n; i++) {
+        const life = (clock * (1.5 + hash(i)) + hash(i + 7)) % 1, turn = Math.floor(clock * (1.5 + hash(i)) + hash(i + 7));
+        const d = new THREE.Vector3(hash(i + turn) - 0.5, hash(i + turn * 3 + 1) - 0.5, hash(i + turn * 5 + 2) - 0.5).normalize().multiplyScalar(size * 0.45 * life);
+        const q = ends[i % 2].clone().add(d);
+        pos.setXYZ(i, q.x, q.y - size * 0.2 * life * life, q.z);
+        colors.setXYZ(i, tint.r, tint.g, tint.b);
+      }
+      pos.needsUpdate = colors.needsUpdate = true;
+      const u = p.sparks.material.uniforms;
+      u.k.value = 0.9; u.size.value = size * 0.05; u.scale.value = renderer.domElement.height / 2;
+      u.hot.value = c.heat / 100; coreColor(c.temp, u.core.value);
+    }
+    if (c.around > 0) {
+      if (!p.boltLight) { p.boltLight = new THREE.PointLight(0xffffff, 0, 0, 0); fxGroup.add(p.boltLight); }
+      p.boltLight.position.copy(at(0.5));
+      p.boltLight.color.set(c.color);
+      p.boltLight.distance = at(0).distanceTo(at(1)) * 1.5 + frameOf(e.mesh).mid;
+      p.boltLight.intensity = p.bolt.visible ? c.around / 100 * 1.2 * k * (0.7 + 0.3 * hash(Math.floor(clock * 14))) : 0;
+    } else if (p.boltLight) { fxGroup.remove(p.boltLight); p.boltLight = null; }
   }
 
   // --- por dentro de un tubo
   const flowMat = () => new THREE.ShaderMaterial(additive({
-    uniforms: { c1: { value: new THREE.Color() }, c2: { value: new THREE.Color() }, t: { value: 0 }, k: { value: 1 }, lava: { value: 1 }, len: { value: 1 }, uPass: glowPass },
-    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-    fragmentShader: `uniform vec3 c1, c2; uniform float t, k, lava, len, uPass; varying vec2 vUv; ${NOISE}
+    uniforms: { c1: { value: new THREE.Color() }, c2: { value: new THREE.Color() }, core: { value: new THREE.Color() }, hot: { value: 0 }, rad: { value: 0 }, waves: { value: 3 }, base: { value: 1 }, t: { value: 0 }, k: { value: 1 }, lava: { value: 1 }, len: { value: 1 }, uPass: glowPass },
+    vertexShader: 'uniform float rad, waves, t; varying vec2 vUv; varying vec3 vN, vV; void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(position + normal * rad * 0.22 * sin(uv.x * waves * 6.2831853 - t * 2.0),1.0); vN = normalize(normalMatrix * normal); vV = -mv.xyz; gl_Position = projectionMatrix * mv; }',
+    fragmentShader: `uniform vec3 c1, c2, core; uniform float t, k, lava, len, hot, base, uPass; varying vec2 vUv; varying vec3 vN, vV; ${NOISE}
       void main(){
         float x = vUv.x * len - t, y = vUv.y * 6.2831853;
         vec2 q = vec2(x, sin(y) * 1.6 + cos(y) * 1.1);
@@ -447,14 +795,15 @@ export function initPartFX(app) {
         vec3 col; float a;
         if (lava > 0.5) { float crack = smoothstep(0.38, 0.72, n); col = mix(c1, c2, crack); a = 0.55 + 0.45 * crack; }
         else { float wave = 0.5 + 0.5 * sin(x * 4.0 + n * 5.0); col = mix(c1, c2, wave * wave); a = 0.5 + 0.35 * n; }
-        gl_FragColor = vec4(col, a * k * mix(1.0, 0.55, uPass));
+        float h = clamp(hot * pow(abs(dot(normalize(vN), normalize(vV))), 3.0) * (0.55 + 0.7 * n), 0.0, 1.0);
+        gl_FragColor = vec4(mix(col, core, h), a * k * base * mix(1.0, 0.55, uPass) * (1.0 + 0.8 * h));
         #include <colorspace_fragment>
       }`
   }));
   const dotMat = () => new THREE.ShaderMaterial(additive({
-    uniforms: { k: { value: 1 }, size: { value: 1 }, scale: { value: 500 }, uPass: glowPass },
+    uniforms: { k: { value: 1 }, size: { value: 1 }, scale: { value: 500 }, hot: { value: 0.6 }, core: { value: new THREE.Color(1, 1, 1) }, uPass: glowPass },
     vertexShader: 'attribute vec3 col; attribute float s; varying vec3 vC; uniform float size, scale; void main(){ vC = col; vec4 mv = modelViewMatrix * vec4(position,1.0); gl_Position = projectionMatrix * mv; float persp = projectionMatrix[3][3] > 0.5 ? 1.0 : 1.0 / max(1.0, -mv.z); gl_PointSize = clamp(size * s * scale * persp * projectionMatrix[1][1], 1.0, 256.0); }',
-    fragmentShader: 'uniform float k, uPass; varying vec3 vC; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard; gl_FragColor = vec4(mix(vC, vec3(1.0), pow(1.0 - d, 3.0) * 0.6), (1.0 - d * d) * k);\n#include <colorspace_fragment>\n }'
+    fragmentShader: 'uniform float k, hot, uPass; uniform vec3 core; varying vec3 vC; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard; gl_FragColor = vec4(mix(vC, core, clamp(pow(1.0 - d, 1.6) * hot * 1.6, 0.0, 1.0)), (1.0 - d * d) * k);\n#include <colorspace_fragment>\n }'
   }));
   function updFlow(p, e, c, dt) {
     const path = pathInside(e), at = sampler(path.points);
@@ -463,7 +812,7 @@ export function initPartFX(app) {
     const length = path.points.reduce((s, pt, i) => i ? s + pt.distanceTo(path.points[i - 1]) : 0, 0);
     p.flowT = (p.flowT || 0) + dt * c.speed / 100 * (c.mm ? 0.3 + k : 1);
     const ends = [path.points[0], path.points[path.points.length - 1]].map(v => v.toArray().map(n => n.toFixed(1)).join());
-    const key = [c.kind, radius.toFixed(2), length.toFixed(1), Math.round(c.count), ends, path.points.length].join();
+    const key = [c.kind, radius.toFixed(2), length.toFixed(1), Math.round(c.count), ends, path.points.length, Math.round(c.bolts)].join();
     if (p.flowKey !== key) {
       drop(p.flow);
       p.flowKey = key;
@@ -476,7 +825,7 @@ export function initPartFX(app) {
         pts.frustumCulled = false;
         p.flow = add(pts);
       } else if (c.kind === 'bolt') {
-        const s = sticks(600);
+        const s = sticks(2000);
         p.flow = add(s.group);
         p.flowMesh = s.m;
       } else {
@@ -496,30 +845,78 @@ export function initPartFX(app) {
       for (let i = 0; i < pos.count; i++) {
         const u = ((hash(i) + p.flowT * 0.25 * (0.7 + hash(i + 9) * 0.6)) % 1 + 1) % 1;
         const ang = hash(i + 1) * 6.283 + clock * (hash(i + 2) - 0.5), r = Math.sqrt(hash(i + 4)) * radius * 0.85;
-        const q = at(u).addScaledVector(s1, Math.cos(ang) * r).addScaledVector(s2, Math.sin(ang) * r);
+        const wave = Math.sin(u * 14 - clock * 3 + i) * c.wob / 100 * radius * 0.6;
+        const q = at(u).addScaledVector(s1, Math.cos(ang) * r + wave).addScaledVector(s2, Math.sin(ang) * r);
         pos.setXYZ(i, q.x, q.y, q.z);
         mix.copy(a).lerp(b, u);
         col.setXYZ(i, mix.r, mix.g, mix.b);
       }
       pos.needsUpdate = col.needsUpdate = true;
-      p.flow.material.uniforms.k.value = Math.min(1, k) * 0.85;
-      p.flow.material.uniforms.size.value = radius * 0.22;
+      p.flow.material.uniforms.k.value = Math.min(1, k * 0.85 * c.bright / 100);
+      p.flow.material.uniforms.size.value = radius * 0.22 * c.dot / 100;
+      p.flow.material.uniforms.hot.value = c.heat / 100;
+      coreColor(c.temp, p.flow.material.uniforms.core.value);
       p.flow.material.uniforms.scale.value = renderer.domElement.height / 2;
     } else if (c.kind === 'bolt') {
       const m = p.flowMesh;
       m.count = 0;
-      for (let j = 0; j < 2; j++) zigzag(m, at, { seed: e.id + j * 7, color: j ? c.color2 : c.color, threads: 2, jag: 1.4, amp: radius * 0.8, r: radius * 0.06 * Math.min(1.6, k) });
+      for (let j = 0; j < Math.round(c.bolts); j++) zigzag(m, at, { seed: e.id + j * 7, color: j % 2 ? c.color2 : c.color, threads: 2, jag: c.jag / 100, heat: c.heat / 100, temp: c.temp, amp: radius * 0.8, r: radius * 0.06 * Math.min(1.6, k * c.bright / 100) });
       m.instanceMatrix.needsUpdate = true;
       if (m.instanceColor) m.instanceColor.needsUpdate = true;
     } else {
       const u = p.flow.children[0].material.uniforms;
       u.c1.value.set(c.color); u.c2.value.set(c.color2);
+      u.hot.value = c.heat / 100; coreColor(c.temp, u.core.value);
+      const lava = c.kind === 'lava';
+      u.rad.value = lava ? radius : 0;
+      u.waves.value = c.lvwv;
+      u.base.value = lava ? c.lvb / 100 : 1;
       u.lava.value = c.kind === 'lava' ? 1 : 0;
       u.len.value = Math.max(1, length / Math.max(0.1, radius * 4));
       u.t.value = p.flowT * (c.kind === 'lava' ? 0.5 : 1.6);
-      u.k.value = Math.min(1.5, k);
+      u.k.value = Math.min(1.8, k * c.bright / 100);
     }
   }
+
+  // gotas de lava (y las particulas que se quieran mantener)
+  const blobGeo = new THREE.SphereGeometry(1, 20, 14);
+  function updLava(p, e, c, dt) {
+    const lava = c.kind === 'lava';
+    const n = lava ? Math.round(c.lvn) : 0, keep = lava ? Math.round(c.count * c.lvmix / 100) : 0;
+    if (p.blobs && p.blobs.userData.n !== n) { drop(p.blobs); p.blobs = null; }
+    if (n && !p.blobs) {
+      const group = new THREE.Group(), mat = () => hotBlob();
+      for (let i = 0; i < n; i++) group.add(new THREE.Mesh(blobGeo.clone(), mat()));
+      group.userData.n = n;
+      p.blobs = add(group);
+    }
+    if (p.blobs) {
+      const path = pathInside(e), at = sampler(path.points), radius = path.radius * c.size / 100;
+      const k = beatOf(c);
+      p.lavaT = (p.lavaT || 0) + dt * c.lvsp / 100 * (c.mm ? 0.3 + k : 1);
+      p.blobs.children.forEach((m, i) => {
+        const u = ((hash(i + 2) + p.lavaT * 0.2 * (0.6 + hash(i + 8) * 0.8)) % 1 + 1) % 1;
+        const tangent = at(Math.min(1, u + 0.01)).sub(at(Math.max(0, u - 0.01))).normalize();
+        const r = radius * c.lvsz / 100 * (0.6 + 0.8 * hash(i + 4)) * Math.sin(Math.PI * Math.min(0.95, Math.max(0.05, u)));
+        m.position.copy(at(u));
+        m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
+        m.scale.set(r, r * (1 + c.lvst / 100 * (0.7 + 0.3 * Math.sin(clock * 2 + i))), r);
+        const uni = m.material.uniforms;
+        uni.col.value.set(c.color);
+        uni.core.value.set(c.color2).lerp(coreColor(c.temp), c.heat / 100 * 0.6);
+        uni.k.value = Math.min(1.8, k * c.bright / 100);
+      });
+    }
+    if (!keep) { if (p.keep) { drop(p.keep); if (p.keepState) p.keepState = null; p.keep = null; } return; }
+    p.keepState = p.keepState || {};
+    updFlow(p.keepState, e, { ...c, kind: 'particles', count: keep }, dt);
+    p.keep = p.keepState.flow;
+  }
+  const hotBlob = () => new THREE.ShaderMaterial(additive({
+    uniforms: { col: { value: new THREE.Color() }, core: { value: new THREE.Color() }, k: { value: 1 }, uPass: glowPass },
+    vertexShader: 'varying vec3 vN, vV; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = -mv.xyz; gl_Position = projectionMatrix * mv; }',
+    fragmentShader: 'uniform vec3 col, core; uniform float k, uPass; varying vec3 vN, vV; void main(){ float f = abs(dot(normalize(vN), normalize(vV))); gl_FragColor = vec4(mix(col, core, pow(f, 3.0)), pow(f, 1.3) * k * mix(1.0, 0.6, uPass));\n#include <colorspace_fragment>\n }'
+  }));
 
   // ---------------- piso, neblina ----------------
   let floor = { box: null, at: 0 };
@@ -538,11 +935,63 @@ export function initPartFX(app) {
   }
   function floorFrame() {
     const b = extent(), c = b.getCenter(V()), s = b.getSize(V());
-    return { x: c.x, y: b.min.y, z: c.z, size: Math.max(s.x, s.z, s.y, 100) * 2.2, max: Math.max(s.x, s.y, s.z, 100) };
+    const lift = ambOf()?.floorY || 0;
+    return { x: c.x, y: b.min.y + lift / 100 * Math.max(s.y, 100) * 0.5, z: c.z, size: Math.max(s.x, s.z, s.y, 100) * 2.2, max: Math.max(s.x, s.y, s.z, 100) };
+  }
+  const ambOf = () => env.amb && env.amb.on ? merged(ENV_FX.amb, env.amb) : null;
+  let headLight = null;
+  // Entorno y luz mientras se dibuja. Devuelve como deshacerlo
+  function ambient(camera) {
+    const a = ambOf();
+    if (headLight) headLight.intensity = 0;
+    if (!a || camera.isOrthographicCamera) return () => {};
+    const undo = [];
+    scene.children.forEach(o => {
+      if (!o.isLight) return;
+      const power = o.intensity;
+      o.intensity = power * a.light / 100;
+      undo.push(() => { o.intensity = power; });
+    });
+    if (a.head && !headLight) {
+      headLight = new THREE.DirectionalLight(0xffffff, 0);
+      fxGroup.add(headLight, headLight.target);
+    }
+    if (headLight) {
+      headLight.intensity = a.head / 100 * 1.5;
+      headLight.position.copy(camera.position);
+      camera.getWorldDirection(headLight.target.position).multiplyScalar(100).add(camera.position);
+      headLight.updateMatrixWorld();
+      headLight.target.updateMatrixWorld();
+    }
+    const envI = scene.environmentIntensity;
+    scene.environmentIntensity = envI * a.envI / 100;
+    undo.push(() => { scene.environmentIntensity = envI; });
+    if (scene.environmentRotation) {
+      const y = scene.environmentRotation.y;
+      scene.environmentRotation.y = a.envRot * Math.PI / 180;
+      undo.push(() => { scene.environmentRotation.y = y; });
+    }
+    app.backdrop().forEach(o => {
+      if (!o.material || !o.material.isShadowMaterial) return;
+      const op = o.material.opacity;
+      o.material.opacity = a.shadow / 100;
+      undo.push(() => { o.material.opacity = op; });
+    });
+    return () => undo.reverse().forEach(f => f());
+  }
+  // ---------------- vista de show ----------------
+  const showOf = () => env.show && env.show.on ? merged(ENV_FX.show, env.show) : null;
+  // largo del pasillo: cuanto se corre cada copia y cuantas hay
+  function hallOf() {
+    const sw = showOf(), n = sw ? Math.round(sw.hall) : 1;
+    if (n < 2) return { n: 1, step: 0 };
+    const s = extent().getSize(V());
+    return { n, step: Math.max(s.z, s.x * 0.5, 50) * sw.gap / 100 * 1.05 };
   }
   let wet = null, disco = null;
   function updFloor() {
-    const w = env.wet && env.wet.on ? merged(ENV_FX.wet, env.wet) : null;
+    const sw = showOf();
+    const w = env.wet && env.wet.on ? merged(ENV_FX.wet, env.wet) : sw && sw.floor ? { str: 85 } : null;
     const d = env.disco && env.disco.on ? merged(ENV_FX.disco, env.disco) : null;
     if (w) {
       if (!wet) {
@@ -559,13 +1008,19 @@ export function initPartFX(app) {
         wet.renderOrder = 2;
         wet.raycast = () => {};
         const reflect = wet.onBeforeRender;
-        wet.onBeforeRender = function (r, sc, cam) { if (!glowPass.value && !cam.isOrthographicCamera) reflect.apply(this, arguments); };
+        wet.onBeforeRender = function (r, sc, cam) {
+          if (glowPass.value || cam.isOrthographicCamera) return;
+          const marks = app.marks().filter(o => o && o.visible);
+          marks.forEach(o => { o.visible = false; });
+          try { reflect.apply(this, arguments); } finally { marks.forEach(o => { o.visible = true; }); }
+        };
         fxGroup.add(wet);
       }
       const f = floorFrame();
       wet.visible = !app.camera().isOrthographicCamera;
-      wet.position.set(f.x, f.y + f.max * 0.0012, f.z);
-      wet.scale.set(f.size, f.size, 1);
+      const h = hallOf(), long = h.step * (h.n - 1);
+      wet.position.set(f.x, f.y + f.max * 0.0012, f.z - long / 2);
+      wet.scale.set(f.size, f.size + long, 1);
       wet.material.uniforms.str.value = w.str / 100;
     } else if (wet) {
       fxGroup.remove(wet); wet.geometry.dispose(); wet.dispose(); wet = null;
@@ -610,6 +1065,120 @@ export function initPartFX(app) {
       fxGroup.remove(disco); disco.geometry.dispose(); disco.material.dispose(); disco = null;
     }
   }
+  // humo de color a ras de piso
+  let smoke = null, puff = null;
+  function puffTexture() {
+    if (puff) return puff;
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const g = c.getContext('2d');
+    for (let i = 0; i < 60; i++) {
+      const a = hash(i) * Math.PI * 2, r = Math.sqrt(hash(i + 7)) * 34, x = 64 + Math.cos(a) * r, y = 64 + Math.sin(a) * r, size = 10 + hash(i + 19) * 20;
+      const fill = g.createRadialGradient(x, y, 0, x, y, size);
+      fill.addColorStop(0, 'rgba(255,255,255,0.16)');
+      fill.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = fill;
+      g.fillRect(0, 0, 128, 128);
+    }
+    return (puff = new THREE.CanvasTexture(c));
+  }
+  function updSmoke() {
+    const sw = showOf();
+    if (!sw || !sw.smoke) { if (smoke) smoke.visible = false; return; }
+    if (!smoke) {
+      smoke = new THREE.Group();
+      for (let i = 0; i < 90; i++) {
+        const s = new THREE.Sprite(new THREE.SpriteMaterial(additive({ map: puffTexture() })));
+        s.raycast = () => {};
+        smoke.add(s);
+      }
+      fxGroup.add(smoke);
+    }
+    smoke.visible = true;
+    const b = extent(), c = b.getCenter(V()), size = b.getSize(V()), h = hallOf();
+    const long = size.z + h.step * (h.n - 1), unit = Math.max(size.x, size.y, 100);
+    smoke.children.forEach((s, i) => {
+      // en dos orillas, derivando despacio
+      const side = i % 2 ? 1 : -1;
+      const along = (hash(i + 3) + clock * 0.012 * (0.5 + hash(i + 5))) % 1;
+      s.position.set(c.x + side * (size.x * 0.5 + unit * 0.2 * hash(i + 11) - unit * 0.08) + Math.sin(clock * 0.3 + i) * unit * 0.04,
+        b.min.y + unit * (0.04 + 0.1 * hash(i + 13)), b.max.z - along * long);
+      const k = unit * (0.3 + 0.3 * hash(i + 17));
+      s.scale.set(k, k * 0.6, 1);
+      s.material.color.set(sw.smokeColor);
+      s.material.opacity = sw.smoke / 100 * 0.2;
+      s.material.rotation = Math.sin(clock * 0.1 + i * 2.1) * 0.4;
+    });
+  }
+
+  // pasillo: la escena repetida hacia el fondo, solo en la vista (mallas que comparten forma y material)
+  const hall = new THREE.Group();
+  fxGroup.add(hall);
+  const copies = new Map(); // uuid + numero de copia -> malla
+  function updHall() {
+    const h = hallOf(), used = new Set();
+    if (h.n > 1) {
+      scene.updateMatrixWorld();
+      const sources = [];
+      app.sceneObjects.forEach(e => {
+        const m = e.mesh;
+        if (m && m.isMesh && m.material && !['spline', 'null'].includes(e.kind) && !app.isLightKind(e.kind) && e.visible !== false && shown(m)) sources.push(m);
+      });
+      const helpers = o => {
+        if (!o.visible || o === hall || o === wet || o === disco || o === smoke || o === axisLine) return;
+        if (o.isMesh) sources.push(o);
+        o.children.forEach(helpers);
+      };
+      fxGroup.children.forEach(helpers);
+      sources.forEach(src => {
+        for (let i = 1; i < h.n; i++) {
+          const key = src.uuid + ':' + i;
+          let c = copies.get(key);
+          if (!c) {
+            c = src.isInstancedMesh ? new THREE.InstancedMesh(src.geometry, src.material, 1) : new THREE.Mesh(src.geometry, src.material);
+            c.matrixAutoUpdate = false;
+            c.raycast = () => {};
+            if (src.isInstancedMesh) c.frustumCulled = false;
+            hall.add(c);
+            copies.set(key, c);
+          }
+          c.geometry = src.geometry;
+          c.material = src.material;
+          if (src.isInstancedMesh) { c.instanceMatrix = src.instanceMatrix; c.instanceColor = src.instanceColor; c.count = src.count; }
+          c.userData.fxGlow = !!src.userData.fxGlow;
+          c.renderOrder = src.renderOrder;
+          c.receiveShadow = src.receiveShadow;
+          c.matrix.copy(src.matrixWorld);
+          c.matrix.elements[14] -= h.step * i;
+          c.matrixWorldNeedsUpdate = true;
+          const g = glowing.get(src);
+          if (g) glowing.set(c, { ...g, shine: 0 });
+          used.add(key);
+        }
+      });
+    }
+    copies.forEach((c, key) => { if (!used.has(key)) { hall.remove(c); copies.delete(key); } });
+  }
+
+  // Sala a oscuras mientras se dibuja: baja las luces generales y deja lo que brilla. Devuelve como deshacerlo
+  const night = new THREE.Color(0x010207);
+  function darken(camera) {
+    const sw = showOf() || volOf();
+    if (!sw || !sw.dark || camera.isOrthographicCamera) return () => {};
+    const undo = [], k = 1 - sw.dark / 100;
+    scene.children.forEach(o => {
+      if (!o.isLight) return;
+      const power = o.intensity;
+      o.intensity = power * k;
+      undo.push(() => { o.intensity = power; });
+    });
+    const bg = scene.background, envI = scene.environmentIntensity;
+    if (sw.dark > 30) scene.background = night;
+    scene.environmentIntensity = envI * Math.max(0.06, k);
+    undo.push(() => { scene.background = bg; scene.environmentIntensity = envI; });
+    app.backdrop().forEach(o => { if (o.visible) { o.visible = false; undo.push(() => { o.visible = true; }); } });
+    return () => undo.reverse().forEach(f => f());
+  }
   let fog = null;
   function updFog(cam) {
     const c = env.fog && env.fog.on && !cam.isOrthographicCamera ? merged(ENV_FX.fog, env.fog) : null;
@@ -621,16 +1190,25 @@ export function initPartFX(app) {
   }
 
   // ---------------- cada cuadro ----------------
-  function alive(c, key) { return c && c[key] && c[key].on ? merged(PIECE_FX[key], c[key]) : null; }
+  function alive(c, key) {
+    if (!(c && c[key] && c[key].on)) return null;
+    const v = merged(PIECE_FX[key], c[key]);
+    if (key === 'beam' && c[key].bfn === undefined && c[key].fan > 1) Object.assign(v, { bfn: c[key].fan, bfa: c[key].spread || 60, bfo: true });
+    return v;
+  }
   const glowing = new Map(); // mesh -> { color, core, k }
   // fixed = { t, dt }: el cuadro exacto de un video; sin eso, el reloj de la pantalla
   let step = 0;
   function tick(fixed) {
     const now = performance.now();
+    filming = !!fixed;
     step = fixed ? fixed.dt : playing ? Math.min(0.1, (now - last) / 1000) : 0;
     last = now;
     if (fixed) clock = fixed.t; else clock += step;
     listen(fixed ? fixed.t : audio.el && !audio.el.paused ? audio.el.currentTime : null);
+  }
+  // Haces, luces, rayos... salen de donde esta la pieza YA movida
+  function place() {
     glowing.clear();
     const seen = new Set();
     let updated = false;
@@ -638,27 +1216,165 @@ export function initPartFX(app) {
       const fx = fxOf(e);
       if (!fx || !usable(e) || !shown(e.mesh)) return;
       const neon = alive(fx, 'neon'), light = alive(fx, 'light'), beam = alive(fx, 'beam'), bolt = alive(fx, 'bolt'), flow = alive(fx, 'flow');
-      if (neon) glowing.set(e.mesh, { color: neon.color, core: neon.core / 100, k: neon.int / 100 * beatOf(neon), shine: neon.shine / 100, reach: neon.reach / 100, mesh: e.mesh });
+      if (neon) glowing.set(e.mesh, { color: neon.color, core: neon.core / 100, temp: neon.temp, low: neon.low / 100, halo: neon.halo / 100, k: neon.int / 100 * beatOf(neon), shine: neon.shine / 100, reach: neon.reach / 100, mesh: e.mesh });
       if (!(light || beam || bolt || flow)) return;
       if (!updated) { scene.updateMatrixWorld(); updated = true; }
       seen.add(e.id);
       let p = parts.get(e.id);
       if (!p) parts.set(e.id, p = {});
-      if (light) updLight(p, e, light); else if (p.light) { fxGroup.remove(p.light); drop(p.sprite); p.light = p.sprite = null; }
-      if (beam) updBeam(p, e, beam); else if (p.beam) { drop(p.beam); if (p.spot) { fxGroup.remove(p.spot.target); drop(p.spot); } p.beam = p.spot = p.beamKey = null; }
-      if (bolt) updBolt(p, e, bolt); else if (p.bolt) { drop(p.bolt); p.bolt = null; }
-      if (flow) updFlow(p, e, flow, step); else if (p.flow) { drop(p.flow); p.flow = p.flowKey = null; }
+      p.vol = null;
+      p.blocks?.forEach(b => { b.vol = null; });
+      if (light) updLight(p, e, light); else if (p.light) { fxGroup.remove(p.light); drop(p.sprite); drop(p.hotSprite); drop(p.ball); drop(p.lens); p.light = p.sprite = p.hotSprite = p.ball = p.lens = null; }
+      if (beam) beams(p, e, beam); else if (p.beam || p.blocks) dropBeam(p);
+      if (bolt) updBolt(p, e, bolt); else if (p.bolt) { drop(p.bolt); drop(p.sparks); if (p.boltLight) fxGroup.remove(p.boltLight); p.bolt = p.sparks = p.boltLight = null; }
+      if (flow) { updFlow(p, e, flow, step); updLava(p, e, flow, step); } else if (p.flow) { drop(p.flow); drop(p.blobs); drop(p.keep); p.flow = p.flowKey = p.blobs = p.keep = p.keepState = null; }
     });
     parts.forEach((p, id) => {
       if (seen.has(id)) return;
       if (p.light) fxGroup.remove(p.light);
-      drop(p.sprite); drop(p.beam); drop(p.bolt); drop(p.flow);
+      drop(p.sprite); drop(p.hotSprite); drop(p.ball); drop(p.lens); dropBeam(p); drop(p.bolt); drop(p.flow); drop(p.blobs); drop(p.keep); drop(p.sparks);
+      if (p.boltLight) fxGroup.remove(p.boltLight);
       if (p.spot) { fxGroup.remove(p.spot.target); drop(p.spot); }
       parts.delete(id);
     });
     updShine(updated);
     updFloor();
+    updSmoke();
+    updHall();
+    updHologram(updated);
+    updParticles(updated);
+    collectVolumes(updated);
   }
+
+  // ---------------- holograma ----------------
+  function updHologram(updated) {
+    const list = [];
+    if (!app.busy()) app.sceneObjects.forEach(e => {
+      const fx = fxOf(e);
+      if (!fx || !usable(e) || !shown(e.mesh)) return;
+      const c = alive(fx, 'holo');
+      if (!c) return;
+      // un proyector por grupo de arriba (un mono o un mueble entero)
+      let top = e;
+      while (top.parentId != null && app.sceneObjects.get(top.parentId)) top = app.sceneObjects.get(top.parentId);
+      list.push({ id: e.id, mesh: e.mesh, root: top.id, c });
+    });
+    if (list.length && !updated) scene.updateMatrixWorld();
+    holoVolumes = hologram.update(list, clock);
+  }
+
+  // ---------------- particulas ----------------
+  function updParticles(updated) {
+    const list = [];
+    app.sceneObjects.forEach(e => {
+      const fx = fxOf(e);
+      if (!fx || !usable(e) || !shown(e.mesh)) return;
+      const c = alive(fx, 'parts');
+      if (c) list.push({ e, c });
+    });
+    const seen = new Set(), lights = [];
+    fireVolumes = [];
+    if (list.length) {
+      if (!updated) scene.updateMatrixWorld();
+      const floor = floorFrame();
+      // tope para que la tablet no se trabe
+      const total = list.reduce((a, { c }) => a + (PRESETS[c.type] || PRESETS.fire).n * c.amount / 100, 0);
+      const factor = Math.min(1, particles.BUDGET / total);
+      let boxes = null;
+      list.forEach(({ e, c }) => {
+        const f = frameOf(e.mesh);
+        const unit = Math.min(Math.max(f.mid, floor.max * 0.05), floor.max * 0.22);
+        const t = c.piece ? app.sceneObjects.get(Number(c.piece)) : null;
+        const neon = t && alive(fxOf(t), 'neon');
+        if (c.bounce && !boxes) {
+          boxes = [];
+          app.sceneObjects.forEach(o => { if (usable(o) && shown(o.mesh)) boxes.push({ id: o.id, box: new THREE.Box3().setFromObject(o.mesh) }); });
+        }
+        const centre = f.c;
+        const near = c.bounce ? boxes.filter(b => b.id !== e.id && !b.box.containsPoint(centre)).map(b => b.box).slice(0, 200) : [];
+        const em = particles.update(emitters.get(e.id), {
+          mesh: e.mesh, c, unit, beat: beatOf(c), template: t && t !== e && t.mesh?.isMesh ? t.mesh : null, glowColor: neon ? neon.color : ''
+        }, { group: fxGroup, glowPass, t: clock, dt: step, factor, boxes: near, floor: floor.y });
+        emitters.set(e.id, em);
+        seen.add(e.id);
+        const preset = PRESETS[c.type] || PRESETS.fire;
+        if (c.lit && preset.light && !em.template) lights.push({ id: e.id, pos: em.center, color: c.color, k: preset.light * Math.min(1.5, c.amount / 100), reach: unit * 5 });
+      });
+    }
+    emitters.forEach((em, id) => { if (!seen.has(id)) { particles.drop(em, fxGroup); emitters.delete(id); } });
+    // hasta 4 luces que tiemblan con el fuego (mas rearman los materiales a cada rato)
+    const want = Math.min(4, lights.length);
+    while (fireLights.length < want) { const l = new THREE.PointLight(0xffffff, 0, 1, 0); l.userData.shine = true; fxGroup.add(l); fireLights.push(l); }
+    while (fireLights.length > want) { const l = fireLights.pop(); fxGroup.remove(l); l.dispose(); }
+    fireLights.forEach((l, i) => {
+      const s = lights[i], flick = 0.82 + 0.12 * Math.sin(clock * 17 + i) + 0.09 * Math.sin(clock * 29.3 + i * 4);
+      l.position.copy(s.pos);
+      l.color.set(s.color);
+      l.distance = s.reach;
+      l.intensity = 0.9 * s.k * flick;
+      fireVolumes.push({ id: 'fuego' + s.id, pos: s.pos.clone(), color: s.color, k: 0.35 * s.k * flick, len: s.reach * 0.6, skip: [] });
+    });
+  }
+
+  // miniaturas para elegir, y lo demas guardado en "Más opciones"
+  const thumbs = {};
+  function particleControls(box, current, write, redraw) {
+    const rows = [...box.querySelectorAll(':scope > .fx-row')];
+    const def = PIECE_FX.parts.fields;
+    rows.find(r => r.dataset.k === 'type').style.display = 'none';
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:6px;margin:0 0 10px';
+    Object.entries(PRESETS).forEach(([id, preset]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.preset = id;
+      const chosen = current && current.on && (current.type || 'fire') === id;
+      b.style.cssText = `display:flex;flex-direction:column;align-items:center;gap:2px;padding:3px;border-radius:8px;cursor:pointer;color:inherit;font-size:10px;background:#1b1d22;border:2px solid ${chosen ? '#4a8df8' : '#3a3d44'}`;
+      const img = document.createElement('img');
+      img.src = thumbs[id] || (thumbs[id] = thumbnail(id));
+      img.alt = '';
+      img.style.cssText = 'width:100%;border-radius:5px;display:block';
+      b.append(img, preset.name);
+      b.addEventListener('click', () => { write({ on: true, type: id, color: preset.color }); redraw(); });
+      grid.appendChild(b);
+    });
+    box.insertBefore(grid, rows[0]);
+    const more = document.createElement('details');
+    more.innerHTML = '<summary>Más opciones</summary>';
+    more.style.marginBottom = '8px';
+    rows.filter(r => def.find(f => f.k === r.dataset.k)?.more).forEach(r => more.appendChild(r));
+    box.appendChild(more);
+    return more;
+  }
+
+  // ---------------- humo en las luces ----------------
+  const volOf = () => env.vol && env.vol.on ? merged(ENV_FX.vol, env.vol) : null;
+  // todas las luces que se pueden ver en el humo: haces, resplandores y las luces de la escena
+  function collectVolumes(updated) {
+    volumes = [];
+    if (!volOf()) return;
+    parts.forEach(p => [p, ...(p.blocks || [])].forEach(q => { if (q.vol) volumes.push(q.vol); }));
+    volumes.push(...holoVolumes, ...fireVolumes);
+    let floor = null;
+    app.sceneObjects.forEach(e => {
+      if (!app.isLightKind(e.kind) || e.visible === false || !shown(e.mesh)) return;
+      const l = e.mesh.userData.light;
+      if (!l || !(l.intensity > 0)) return;
+      if (!updated) { scene.updateMatrixWorld(); updated = true; }
+      floor = floor || floorFrame();
+      const pos = l.getWorldPosition(V()), k = Math.min(3, l.intensity / 3500);
+      const base = { id: 'luz' + e.id, pos, color: l.color.getHex(), k, skip: [e.mesh.userData.icon].filter(Boolean) };
+      if (l.isSpotLight) {
+        const dir = l.target.getWorldPosition(V()).sub(pos).normalize();
+        const toFloor = dir.y < -0.05 ? (pos.y - floor.y) / -dir.y : 0;
+        const len = l.distance || (toFloor > 0 ? Math.min(toFloor * 1.15, floor.max * 2) : floor.max * 0.9);
+        volumes.push({ ...base, cone: true, dir, len, start: 0, angle: Math.min(1.4, l.angle), soft: 0.12 + (l.penumbra || 0) * 0.8 });
+      } else volumes.push({ ...base, len: l.distance || floor.max * 0.3 });
+    });
+    volumes.sort((a, b) => b.k * b.len - a.k * a.len);
+  }
+  // el pedazo de humo que le toca a un haz o resplandor de una pieza
+  const volId = q => q.uid || (q.uid = 'fx' + (++uid));
 
   // ---------------- lo que brilla alumbra ----------------
   // Luces de verdad repartidas entre las piezas con glow (las mas cercanas a
@@ -705,52 +1421,293 @@ export function initPartFX(app) {
     });
   }
 
-  // ---------------- giro (se pone antes de dibujar y se saca despues) ----------------
+  // ---------------- giro y articulaciones (se ponen antes de dibujar y se sacan despues) ----------------
+  // Cada pieza puede colgar de otra (brazo -> pala, base -> cabeza, foco -> brazo):
+  // su movimiento = el de la pieza de la que cuelga + el giro propio sobre su pivote.
+  // No se toca el arbol de Objetos: solo se posa mientras se dibuja.
   const moved = [];
-  function applySpin() {
-    if (app.busy()) return;
+  let showRest = false; // para editar: ver todo en su sitio original
+  const spinOf = e => {
+    const fx = e && fxOf(e);
+    return fx && fx.spin && fx.spin.on ? merged(PIECE_FX.spin, fx.spin) : null;
+  };
+  const entry = id => id ? app.sceneObjects.get(Number(id)) : null;
+  const parentEntry = e => e.parentId != null ? app.sceneObjects.get(e.parentId) : null;
+  // El pivote por defecto de las configuraciones viejas: '' = su centro, numero = otra pieza
+  const pivotMode = c => c.pivot === '' ? 'center' : c.pivot || 'auto';
+  function centerOf(e) {
+    const b = app.worldBox(e);
+    return b.isEmpty() ? e.mesh.getWorldPosition(V()) : b.getCenter(V());
+  }
+  // Punto del pivote, con las piezas en su sitio
+  function pivotOf(e, c) {
+    const mode = pivotMode(c), mesh = e.mesh, hang = entry(c.hang);
+    mesh.updateWorldMatrix(true, true);
+    if (mode === 'hand' && c.pv) return new THREE.Vector3(...c.pv).applyMatrix4(mesh.matrixWorld);
+    if (/^[+-][xyz]$/.test(mode)) {
+      const a = mode[1], side = mode[0] === '+' ? 'max' : 'min';
+      if (mesh.isMesh) {
+        const b = boxOf(mesh), at = b.getCenter(V());
+        at[a] = b[side][a];
+        return at.applyMatrix4(mesh.matrixWorld);
+      }
+      const b = app.worldBox(e), at = b.isEmpty() ? mesh.getWorldPosition(V()) : b.getCenter(V());
+      if (!b.isEmpty()) at[a] = b[side][a];
+      return at;
+    }
+    if (/^\d+$/.test(mode) && entry(mode)) { const o = entry(mode); o.mesh.updateWorldMatrix(true, true); return centerOf(o); }
+    if (mode === 'auto' && hang && hang !== e) {
+      // donde las dos se tocan: el codo, el hombro, la bisagra de la pala
+      hang.mesh.updateWorldMatrix(true, true);
+      const a = app.worldBox(e), b = app.worldBox(hang);
+      if (!a.isEmpty() && !b.isEmpty()) {
+        const lo = a.min.clone().max(b.min), hi = a.max.clone().min(b.max);
+        return lo.add(hi).multiplyScalar(0.5);
+      }
+    }
+    return centerOf(e);
+  }
+  function axisOf(e, name) {
+    const v = new THREE.Vector3(name === 'x' ? 1 : 0, name === 'y' ? 1 : 0, name === 'z' ? 1 : 0);
+    return v.applyQuaternion(e.mesh.parent.getWorldQuaternion(new THREE.Quaternion()));
+  }
+  // Giro propio de la pieza como matriz del mundo
+  function ownTurn(e, c) {
+    const k = c.mm ? beatOf(c) : 1;
+    const t = e._spinT || 0, gain = c.mm ? Math.min(1.3, k) : 1;
+    const phase = c.sph * Math.PI / 180, strength = c.mm ? 1 - c.mk / 100 + c.mk / 100 * gain : 1;
+    const a1 = c.ang + (e._spinA || 0) + (c.mm === 'jump' && songOn() ? (hash((audio.beats[c.mb || 'all'] || 0) * 17 + e.id) * 2 - 1) * (c.swing || 30)
+      : c.swing ? Math.sin(t / c.period * Math.PI * 2 + phase) * c.swing * strength : 0);
+    const k2 = c.mm2 ? beatOf({ mm: c.mm2, mb: c.mb2 }) : 1;
+    // salto: una posicion nueva en cada golpe
+    const jump = (band, size, seed) => (hash((audio.beats[band || 'all'] || 0) * 17 + seed) * 2 - 1) * size;
+    const a2 = c.ang2 + (c.mm2 === 'jump' && songOn() ? jump(c.mb2, c.swing2 || 30, e.id + 5)
+      : c.swing2 ? Math.sin(t / c.period2 * Math.PI * 2) * c.swing2 * (c.mm2 ? Math.min(1.3, k2) : 1) : 0);
+    if (!a1 && !a2) return null;
+    const q = new THREE.Quaternion().setFromAxisAngle(axisOf(e, c.axis), a1 * Math.PI / 180);
+    if (a2) q.multiply(new THREE.Quaternion().setFromAxisAngle(axisOf(e, c.axis2), a2 * Math.PI / 180));
+    const pivot = pivotOf(e, c);
+    // corrimiento fino del pivote: 100 % = media caja
+    if (c.pvx || c.pvy || c.pvz) {
+      const half = app.worldBox(e).getSize(V()).multiplyScalar(0.5);
+      pivot.x += c.pvx / 100 * half.x; pivot.y += c.pvy / 100 * half.y; pivot.z += c.pvz / 100 * half.z;
+    }
+    return new THREE.Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z)
+      .multiply(new THREE.Matrix4().makeRotationFromQuaternion(q))
+      .multiply(new THREE.Matrix4().makeTranslation(-pivot.x, -pivot.y, -pivot.z));
+  }
+  // Cuanto se movio cada pieza respecto de su sitio (matriz del mundo)
+  function motions(held) {
+    const done = new Map(), busy = new Set();
+    const still = new THREE.Matrix4();
+    const of = e => {
+      if (!e) return still;
+      if (done.has(e)) return done.get(e);
+      if (held && held.has(e)) return still; // la que se esta arrastrando
+      if (busy.has(e)) return still; // dos piezas colgando una de la otra
+      busy.add(e);
+      let m;
+      const c = spinOf(e), src = app.sourceOf(e);
+      if (c && src && src !== e) {
+        // copia o espejo: el mismo movimiento del original, llevado a su sitio
+        src.mesh.updateWorldMatrix(true, false);
+        e.mesh.updateWorldMatrix(true, false);
+        const to = e.mesh.matrixWorld.clone().multiply(src.mesh.matrixWorld.clone().invert());
+        const conj = x => to.clone().multiply(x).multiply(to.clone().invert());
+        if (entry(c.hang)) m = conj(of(src));
+        else { const r = ownTurn(src, c); m = of(parentEntry(e)).clone(); if (r) m.multiply(conj(r)); }
+      } else {
+        const hang = c && entry(c.hang);
+        m = of(hang && hang !== e ? hang : parentEntry(e)).clone();
+        const r = c && ownTurn(e, c);
+        if (r) m.multiply(r);
+      }
+      busy.delete(e);
+      done.set(e, m);
+      return m;
+    };
+    return of;
+  }
+  function advance(e, c) {
+    const k = c.mm ? beatOf(c) : 1;
+    e._spinT = (e._spinT || 0) + step;
+    e._spinA = ((e._spinA || 0) + step * c.speed * k) % 360;
+  }
+  function move() {
+    if (app.busy() || showRest) return;
+    // lo que se arrastra con las flechas queda quieto en su sitio; el resto sigue moviendose
+    const held = app.held();
     const list = [];
     app.sceneObjects.forEach(e => {
-      const fx = fxOf(e);
-      if (!fx || !fx.spin || !fx.spin.on || !e.mesh) return;
+      const c = spinOf(e);
+      if ((!c && !held.has(e)) || !e.mesh) return;
       let depth = 0;
       for (let p = e.mesh.parent; p; p = p.parent) depth++;
-      list.push({ e, c: merged(PIECE_FX.spin, fx.spin), depth });
+      list.push({ e, c, depth });
     });
-    list.sort((a, b) => a.depth - b.depth);
-    list.forEach(({ e, c }) => {
-      const mesh = e.mesh;
-      const k = c.mm ? beatOf(c) : 1;
-      e._spinT = (e._spinT || 0) + step;
-      e._spinA = ((e._spinA || 0) + step * c.speed * (c.mm ? k : 1)) % 360;
-      let angle = e._spinA || 0;
-      if (c.swing) angle += Math.sin((e._spinT || 0) / c.period * Math.PI * 2) * c.swing * (c.mm ? Math.min(1.3, k) : 1);
-      if (!angle) return;
+    if (!list.length) return;
+    scene.updateMatrixWorld();
+    list.forEach(({ e, c }) => { if (c && !held.has(e)) advance(e, c); });
+    const of = motions(held);
+    // primero se calculan todas (en su sitio) y despues se mueven, de arriba hacia abajo
+    const goals = list.map(({ e, depth }) => ({ mesh: e.mesh, depth, world: of(e).clone().multiply(e.mesh.matrixWorld) }));
+    goals.sort((a, b) => a.depth - b.depth);
+    goals.forEach(({ mesh, world }) => {
       mesh.parent.updateWorldMatrix(true, false);
-      mesh.updateWorldMatrix(false, false);
-      const other = c.pivot && app.sceneObjects.get(Number(c.pivot));
-      const target = other && other.mesh.isMesh ? other.mesh : mesh;
-      if (target !== mesh) target.updateWorldMatrix(true, false);
-      const pivot = target.geometry
-        ? boxOf(target).getCenter(V()).applyMatrix4(target.matrixWorld)
-        : target.getWorldPosition(V());
-      mesh.parent.worldToLocal(pivot);
-      const axis = new THREE.Vector3(c.axis === 'x' ? 1 : 0, c.axis === 'y' ? 1 : 0, c.axis === 'z' ? 1 : 0);
-      const turn = new THREE.Quaternion().setFromAxisAngle(axis, angle * Math.PI / 180);
-      moved.push({ mesh, p: mesh.position.clone(), q: mesh.quaternion.clone() });
-      mesh.position.sub(pivot).applyQuaternion(turn).add(pivot);
-      mesh.quaternion.premultiply(turn);
+      const local = mesh.parent.matrixWorld.clone().invert().multiply(world);
+      moved.push({ mesh, p: mesh.position.clone(), q: mesh.quaternion.clone(), s: mesh.scale.clone() });
+      local.decompose(mesh.position, mesh.quaternion, mesh.scale);
       mesh.updateMatrixWorld(true);
     });
+  }
+  // clean = para foto o video: sin la marca del pivote
+  function applySpin(clean) {
+    restoreSpin();
+    move();
+    place();
+    if (clean) { axisLine.visible = false; dot.style.display = 'none'; } else updPivot();
+    step = 0; // si se vuelve a dibujar este mismo cuadro, no avanza de nuevo
   }
   function restoreSpin() {
     while (moved.length) {
       const m = moved.pop();
       m.mesh.position.copy(m.p);
       m.mesh.quaternion.copy(m.q);
+      m.mesh.scale.copy(m.s);
       m.mesh.updateMatrixWorld(true);
     }
   }
+
+  // ---------------- armado automatico de los pivotes ----------------
+  // Mira que piezas se tocan y cuelga cada una de la anterior, empezando por la de abajo
+  function autoJoints(list) {
+    if (list.length < 2) { app.toast('Elige el grupo o las piezas que forman el aparato (mínimo 2)', 'info'); return; }
+    scene.updateMatrixWorld();
+    const items = list.map(e => ({ e, box: app.worldBox(e) })).filter(i => !i.box.isEmpty());
+    if (items.length < 2) return;
+    const all = items.reduce((b, i) => b.union(i.box), new THREE.Box3());
+    const diag = all.getSize(V()).length();
+    const gap = (a, b) => Math.hypot(...['x', 'y', 'z'].map(k => Math.max(0, a.min[k] - b.max[k], b.min[k] - a.max[k])));
+    const contact = (a, b) => { // cuanto se solapan (para elegir de quien colgar)
+      const s = ['x', 'y', 'z'].map(k => Math.max(0, Math.min(a.max[k], b.max[k]) - Math.max(a.min[k], b.min[k])) + diag * 0.001);
+      return s[0] * s[1] * s[2];
+    };
+    const volume = b => { const s = b.getSize(V()); return s.x * s.y * s.z; };
+    // la base: la que llega mas abajo; si empatan, la mas grande
+    const low = Math.min(...items.map(i => i.box.min.y));
+    const root = items.filter(i => i.box.min.y <= low + diag * 0.02).sort((a, b) => volume(b.box) - volume(a.box))[0];
+    const tied = [root], left = items.filter(i => i !== root), links = [];
+    while (left.length) {
+      // primero las que tocan lo ya armado, en el orden en que se llega desde la base
+      let pick = null;
+      for (let at = 0; at < tied.length && !pick; at++) {
+        const near = left.filter(i => gap(i.box, tied[at].box) <= diag * 0.02);
+        if (near.length) pick = { child: near.sort((a, b) => contact(b.box, tied[at].box) - contact(a.box, tied[at].box))[0], parent: tied[at] };
+      }
+      if (!pick) left.forEach(c => tied.forEach(t => { const d = gap(c.box, t.box); if (!pick || d < pick.d) pick = { child: c, parent: t, d }; }));
+      tied.push(pick.child);
+      left.splice(left.indexOf(pick.child), 1);
+      links.push(pick);
+    }
+    const set = (e, patch) => { e.fx = { ...e.fx, spin: { ...(e.fx && e.fx.spin), on: true, ...patch } }; e._spinA = 0; e._spinT = 0; };
+    links.forEach(({ child, parent }) => {
+      const lo = child.box.min.clone().max(parent.box.min), hi = child.box.max.clone().min(parent.box.max);
+      const d = child.box.getCenter(V()).sub(lo.add(hi).multiplyScalar(0.5));
+      const size = child.box.getSize(V());
+      let axis;
+      // ancha y apoyada encima: gira como plato; si no, bisagra
+      if (Math.abs(d.y) >= Math.max(Math.abs(d.x), Math.abs(d.z)) && Math.min(size.x, size.z) > size.y) axis = 'y';
+      else if (Math.abs(Math.abs(d.x) - Math.abs(d.z)) > diag * 0.01) axis = Math.abs(d.x) > Math.abs(d.z) ? 'z' : 'x';
+      else axis = size.x < size.z ? 'x' : 'z';
+      const old = child.e.fx && child.e.fx.spin;
+      set(child.e, { hang: String(parent.e.id), pivot: 'auto', axis, speed: old?.speed ?? 0 });
+    });
+    set(root.e, { hang: '', speed: root.e.fx?.spin?.speed ?? 0 });
+    app.pushHistory();
+    app.toast(`Listo: ${links.length} articulaciones desde «${app.nameOf(root.e)}». Elige una pieza y mueve «Posición».`, 'success');
+  }
+
+  // ---------------- marca del pivote ----------------
+  // Un punto naranja sobre la vista; «a mano» se arrastra
+  let pivotShown = null; // pieza cuyo bloque de giro esta abierto
+  let pivotHand = false;
+  const dot = document.createElement('div');
+  dot.id = 'fxPivot';
+  dot.style.cssText = 'position:absolute;display:none;z-index:25;width:14px;height:14px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid #fff;background:#ff8c1a;box-shadow:0 0 0 1px #000;pointer-events:none;touch-action:none';
+  app.wrap.appendChild(dot);
+  const axisLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 1, 0)]),
+    new THREE.LineBasicMaterial({ color: 0xff8c1a, depthTest: false, transparent: true }));
+  axisLine.renderOrder = 999;
+  axisLine.visible = false;
+  axisLine.userData.fxGlow = axisLine.userData.fxMark = true;
+  axisLine.raycast = () => {};
+  fxGroup.add(axisLine);
+  let pivotWorld = null;
+  function updPivot() {
+    const e = pivotShown && app.sceneObjects.get(pivotShown);
+    const c = e && spinOf(e);
+    if (!c || !shown(e.mesh)) { dot.style.display = 'none'; axisLine.visible = false; pivotWorld = null; return; }
+    // el pivote viaja con la pieza
+    let at, axis;
+    if (moved.length) {
+      const now = moved.map(m => ({ m, p: m.mesh.position.clone(), q: m.mesh.quaternion.clone(), s: m.mesh.scale.clone() }));
+      moved.forEach(m => { m.mesh.position.copy(m.p); m.mesh.quaternion.copy(m.q); m.mesh.scale.copy(m.s); });
+      scene.updateMatrixWorld();
+      const m = motions()(e);
+      at = pivotOf(e, c).applyMatrix4(m);
+      axis = axisOf(e, c.axis).transformDirection(m);
+      now.forEach(({ m: o, p, q, s: sc }) => { o.mesh.position.copy(p); o.mesh.quaternion.copy(q); o.mesh.scale.copy(sc); });
+      scene.updateMatrixWorld();
+    } else {
+      at = pivotOf(e, c);
+      axis = axisOf(e, c.axis);
+    }
+    pivotWorld = at;
+    const size = app.worldBox(e).getSize(V()).length() || 100;
+    axisLine.position.copy(at);
+    axisLine.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+    axisLine.scale.setScalar(size * 0.35);
+    axisLine.visible = true;
+    const s = app.screenOf(at);
+    dot.style.display = s ? '' : 'none';
+    if (s) { dot.style.left = s.x + 'px'; dot.style.top = s.y + 'px'; }
+  }
+  function handMode(on) {
+    pivotHand = on;
+    dot.style.pointerEvents = on ? 'auto' : 'none';
+    dot.style.cursor = on ? 'move' : '';
+    dot.style.width = dot.style.height = on ? '24px' : '14px';
+    dot.style.margin = on ? '-14px 0 0 -14px' : '-9px 0 0 -9px';
+  }
+  ['pointerdown', 'wheel', 'dblclick', 'contextmenu'].forEach(n => dot.addEventListener(n, ev => ev.stopPropagation()));
+  dot.addEventListener('pointerdown', ev => {
+    const e = app.sceneObjects.get(pivotShown);
+    if (!e || !pivotWorld) return;
+    ev.preventDefault();
+    dot.setPointerCapture(ev.pointerId);
+    const start = pivotWorld.clone();
+    // con las piezas en su sitio, para que el punto quede donde se suelta
+    const c = spinOf(e);
+    scene.updateMatrixWorld();
+    const back = motions()(e).clone().invert();
+    let dragged = false;
+    const moveDot = m => {
+      const to = app.pointAt(m.clientX, m.clientY, start);
+      if (!to || !c) return;
+      dragged = true;
+      const local = e.mesh.worldToLocal(to.applyMatrix4(back));
+      e.fx = { ...e.fx, spin: { ...e.fx.spin, pivot: 'hand', pv: local.toArray().map(n => Math.round(n * 1000) / 1000) } };
+    };
+    const up = () => {
+      dot.removeEventListener('pointermove', moveDot);
+      dot.removeEventListener('pointerup', up);
+      dot.removeEventListener('pointercancel', up);
+      if (dragged) { app.pushHistory(); ui.sync(); }
+    };
+    dot.addEventListener('pointermove', moveDot);
+    dot.addEventListener('pointerup', up);
+    dot.addEventListener('pointercancel', up);
+  });
 
   // ---------------- dibujo: desenfoque y halo ----------------
   const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -816,11 +1773,13 @@ export function initPartFX(app) {
     if (targets.size > 4) { targets.forEach(free); targets.clear(); }
     const rt = (W, H, depth) => new THREE.WebGLRenderTarget(Math.max(1, W), Math.max(1, H), { type: THREE.HalfFloatType, depthBuffer: !!depth, samples: 0 });
     T = { glow: rt(w >> 1, h >> 1, true), levels: [] };
+    T.glow.depthTexture = new THREE.DepthTexture(T.glow.width, T.glow.height);
     for (let i = 0; i < LEVELS; i++) T.levels.push([rt(w >> (i + 1), h >> (i + 1)), rt(w >> (i + 1), h >> (i + 1))]);
     targets.set(key, T);
     return T;
   }
   function free(T) {
+    T.glow.depthTexture?.dispose();
     T.glow.dispose();
     T.levels.forEach(l => l.forEach(r => r.dispose()));
     if (T.scene) { T.scene.depthTexture.dispose(); T.scene.dispose(); }
@@ -828,13 +1787,7 @@ export function initPartFX(app) {
 
   const blackMat = new THREE.ShaderMaterial({ side: THREE.DoubleSide, vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }', fragmentShader: 'void main(){ gl_FragColor = vec4(0.0); }' });
   const glowMats = new Map();
-  function glowMat(o) {
-    let m = glowMats.get(o);
-    if (!m) glowMats.set(o, m = new THREE.ShaderMaterial({ side: THREE.DoubleSide, blending: THREE.NoBlending, uniforms: { col: { value: new THREE.Color() }, a: { value: 0 } },
-      vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }', fragmentShader: 'uniform vec3 col; uniform float a; void main(){ gl_FragColor = vec4(col, a); }' }));
-    return m;
-  }
-  const hasGlow = () => glowing.size > 0 || parts.size > 0 || !!disco;
+  const hasGlow = () => glowing.size > 0 || parts.size > 0 || emitters.size > 0 || !!disco;
   // La escena otra vez, en negro, y encima solo lo que brilla
   function drawGlowSources(camera, target) {
     const hidden = [], swapped = [];
@@ -846,10 +1799,7 @@ export function initPartFX(app) {
         const m = Array.isArray(o.material) ? o.material[0] : o.material;
         const g = glowing.get(o);
         if (g) {
-          const mat = glowMat(o);
-          mat.uniforms.col.value.set(g.color).lerp(new THREE.Color(1, 1, 1), g.core * 0.6).multiplyScalar(g.k);
-          mat.uniforms.a.value = Math.min(1, g.core * g.k);
-          swapped.push([o, o.material]); o.material = mat;
+          swapped.push([o, o.material]); o.material = hotMat(o, g, true);
         } else if (m && m.visible !== false) {
           const seeThrough = (m.transparent && m.opacity < 0.9) || m.transmission > 0.2 || m.depthWrite === false || m.isShadowMaterial || m.isShaderMaterial;
           swapped.push([o, o.material]); o.material = seeThrough ? glowNone : blackMat;
@@ -879,15 +1829,33 @@ export function initPartFX(app) {
 
   // Reemplaza a renderer.render(scene, camera) respetando el cuadro (4 vistas)
   function draw(camera) {
+    const base = ambient(camera);
+    const light = darken(camera);
+    const lit = [];
+    glowing.forEach((g, mesh) => { lit.push([mesh, mesh.material]); mesh.material = hotMat(mesh, g, false); });
+    const undress = hologram.dress();
+    const air = !camera.isOrthographicCamera && volOf();
+    if (air) volume.shadows(air.shadow ? volumes : [], [fxGroup, ...app.marks().filter(Boolean)], filming);
+    try { paint(camera); } finally { undress(); lit.forEach(([mesh, m]) => { mesh.material = m; }); light(); base(); }
+  }
+  function paint(camera) {
+    // las copias y el humo son de la vista 3D, no de las vistas planas
+    hall.visible = !camera.isOrthographicCamera;
+    if (smoke) smoke.visible = !camera.isOrthographicCamera && !!showOf()?.smoke;
     updFog(camera);
-    if (flareTex) parts.forEach(p => { if (p.sprite && p.light) p.sprite.visible = p.sprite.material.opacity > 0.01 && !camera.isOrthographicCamera; });
-    const dof = env.dof && env.dof.on && camera.isPerspectiveCamera ? merged(ENV_FX.dof, env.dof) : null;
-    const glow = hasGlow();
-    if (!dof && !glow) { renderer.render(scene, camera); return; }
+    if (flareTex) parts.forEach(p => { [p.sprite, p.hotSprite, p.lens].forEach(sp => { if (sp && p.light) sp.visible = sp.material.opacity > 0.01 && !camera.isOrthographicCamera; }); });
+    // una camara con "fondo desenfocado" (vendor/Cameras.js) manda sobre el ambiente
+    const own = camera.isPerspectiveCamera ? camera.userData.blur : null;
+    const dof = own ? { amount: own.amount, focus: 100 }
+      : env.dof && env.dof.on && camera.isPerspectiveCamera ? merged(ENV_FX.dof, env.dof) : null;
+    const air = camera.isOrthographicCamera ? null : volOf();
+    const glow = hasGlow() || hologram.count > 0 || !!(air && volumes.length);
+    const bounce = app.bounce && app.bounce.active(camera) ? app.bounce : null; // vendor/LightBounce.js
+    if (!dof && !glow && !bounce) { renderer.render(scene, camera); return; }
     const view = renderer.getViewport(new THREE.Vector4());
     const ratio = renderer.getPixelRatio();
     const w = Math.max(2, Math.round(view.z * ratio)), h = Math.max(2, Math.round(view.w * ratio));
-    const T = targetsFor(w, h);
+    const T = dof || glow ? targetsFor(w, h) : null;
     if (dof) {
       if (!T.scene) {
         T.scene = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
@@ -896,12 +1864,14 @@ export function initPartFX(app) {
       renderer.setRenderTarget(T.scene);
       renderer.render(scene, camera);
       const u = dofMat.uniforms;
-      u.t.value = T.scene.texture; u.z.value = T.scene.depthTexture;
+      u.t.value = bounce ? bounce.apply(T.scene, camera) : T.scene.texture; u.z.value = T.scene.depthTexture;
       u.near.value = camera.near; u.far.value = camera.far;
-      u.focus.value = app.focusDistance(camera) * dof.focus / 100;
+      u.focus.value = (own ? own.focus : app.focusDistance(camera)) * dof.focus / 100;
       u.amount.value = dof.amount / 100 * 0.03;
       u.aspect.value = w / h;
       pass(dofMat, null);
+    } else if (bounce) {
+      bounce.render(scene, camera, w, h, app.marks().filter(o => o && !o.receiveShadow));
     } else {
       renderer.setRenderTarget(null);
       renderer.render(scene, camera);
@@ -921,14 +1891,23 @@ export function initPartFX(app) {
       });
       const s = halo.size / 100;
       const u = mixMat.uniforms;
-      u.w.value = [1 - s * 0.7, 0.9 - s * 0.3, 0.3 + s * 0.6, s * 1.1, s * s * 2];
-      u.power.value = halo.power / 100 * 0.6;
+      const sw = camera.isOrthographicCamera ? null : showOf();
+      const wide = sw ? Math.max(s, 0.65) : s;
+      u.w.value = [1 - wide * 0.7, 0.9 - wide * 0.3, 0.3 + wide * 0.6, wide * 1.1, wide * wide * 2];
+      u.power.value = halo.power / 100 * (sw ? 0.45 * sw.boost / 100 : 0.6);
       u.sharp.value = T.glow.texture;
       T.levels.forEach(([, b], i) => { u['t' + i].value = b.texture; });
       const auto = renderer.autoClear;
       renderer.autoClear = false;
       pass(mixMat, null);
       renderer.autoClear = auto;
+      if (air && volumes.length) {
+        const unit = floorFrame().max;
+        volume.draw(volumes, camera, T.glow.depthTexture, w, h, {
+          density: air.density / 100, puff: unit * 0.3 * air.size / 100, lumps: 0.9, shadow: air.shadow,
+          tint: new THREE.Color(air.color), drift: V().set(0.11, 0.065, 0.04).multiplyScalar(clock * air.move / 100)
+        });
+      }
     }
     renderer.setRenderTarget(null);
   }
@@ -1022,6 +2001,9 @@ export function initPartFX(app) {
       const targetsList = app.targets(), chosen = app.selected();
       section.style.display = chosen.length ? '' : 'none';
       body.textContent = '';
+      const chosenId = chosen.length ? chosen[chosen.length - 1].id : null;
+      if (chosenId !== pivotShown) handMode(false);
+      pivotShown = chosenId != null && opened.has('spin') ? chosenId : null;
       if (!chosen.length) return;
       const last = chosen[chosen.length - 1], e = targetsList[targetsList.length - 1];
       if (targetsList.length > 1) {
@@ -1032,18 +2014,41 @@ export function initPartFX(app) {
       }
       const others = [];
       app.sceneObjects.forEach(o => { if (o !== e && o !== last && usable(o) && !app.sourceOf(o)) others.push([String(o.id), app.nameOf(o)]); });
+      // para colgar o pivotar sirve cualquier cosa de la lista de Objetos (grupos y luces tambien)
+      const movers = [];
+      app.sceneObjects.forEach(o => { if (o !== last && !['spline', 'decal'].includes(o.kind) && !app.sourceOf(o)) movers.push([String(o.id), app.nameOf(o)]); });
       Object.entries(PIECE_FX).forEach(([key, def]) => {
         // el giro va en lo elegido (un grupo gira entero); lo demas, en cada pieza de adentro
         const list = () => key === 'spin' ? app.selected() : app.targets();
         const from = key === 'spin' ? last : e;
         if (!from) return;
-        const d = { ...def, fields: def.fields.map(f => (f.k === 'pivot' || f.k === 'to') ? { ...f, options: f.options.concat(others) } : f) };
+        const d = { ...def, fields: def.fields.map(f => f.k === 'piece' ? { ...f, options: f.options.concat(others) }
+          : f.k === 'to' ? { ...f, options: f.options.concat(others) }
+          : f.k === 'hang' ? { ...f, options: f.options.concat(movers) }
+          : f.k === 'pivot' ? { ...f, options: f.options.concat(movers.map(([v, n]) => [v, 'Centro de «' + n + '»'])) } : f) };
         const write = patch => list().forEach(t => {
-          t.fx = { ...t.fx, [key]: { ...(t.fx && t.fx[key]), ...patch } };
-          if (key === 'spin') { t._spinA = 0; t._spinT = 0; }
+          const old = t.fx && t.fx[key];
+          const next = { ...old, ...patch };
+          if (key === 'spin') {
+            if (next.hang === String(t.id)) next.hang = '';
+            // si solo se cuelga o se posa, que no salga girando solo
+            if (next.speed === undefined && ['hang', 'ang', 'ang2', 'pivot', 'swing', 'swing2'].some(k => k in patch)) next.speed = 0;
+            if (['speed', 'axis', 'swing', 'swing2', 'period', 'period2'].some(k => k in patch)) { t._spinA = 0; t._spinT = 0; }
+          }
+          t.fx = { ...t.fx, [key]: next };
         });
-        body.appendChild(block(key, d, from.fx && from.fx[key], opened.has(key), write, () => app.pushHistory(),
-          o => { if (o) opened.add(key); else opened.delete(key); }));
+        const box = block(key, d, from.fx && from.fx[key], opened.has(key), write, () => app.pushHistory(),
+          o => {
+            if (o) opened.add(key); else opened.delete(key);
+            if (key === 'spin') { if (!o) handMode(false); pivotShown = o ? last.id : null; }
+          });
+        if (key === 'spin') spinExtras(box, last);
+        if (key === 'parts') {
+          const more = particleControls(box, from.fx && from.fx.parts, write, () => { opened.add('parts'); app.pushHistory(); sync(); });
+          more.open = opened.has('partsMore');
+          more.addEventListener('toggle', ev => { ev.stopPropagation(); if (more.open) opened.add('partsMore'); else opened.delete('partsMore'); });
+        }
+        body.appendChild(box);
       });
       const see = document.createElement('button');
       see.className = 'context-btn';
@@ -1051,6 +2056,82 @@ export function initPartFX(app) {
       see.textContent = 'Volver transparente esta pieza (para ver por dentro)';
       see.addEventListener('click', () => app.makeSeeThrough(app.targets()));
       body.querySelector('[data-fx="flow"]')?.appendChild(see);
+      // copiar de una pieza a otras (de quien cuelga y su pivote no se copian: son de cada una)
+      const everyone = () => Array.from(new Set(app.targets().concat(app.selected())));
+      const own = ['hang', 'pivot', 'pv'];
+      body.appendChild(button('📋 Copiar efectos de esta pieza', () => {
+        copied = JSON.parse(JSON.stringify(e?.fx || last.fx || {}));
+        if (last.fx?.spin) copied.spin = { ...last.fx.spin };
+        if (copied.spin) own.forEach(k => delete copied.spin[k]);
+        app.toast(Object.keys(copied).length ? 'Efectos copiados. Elige otras piezas y toca «Pegar».' : 'Esta pieza no tiene efectos.', 'info');
+        sync();
+      }));
+      if (copied && Object.keys(copied).length) body.appendChild(button('📥 Pegar efectos', () => {
+        everyone().forEach(t => {
+          const next = { ...t.fx };
+          Object.entries(copied).forEach(([k, v]) => {
+            // el giro va en lo elegido (un grupo gira entero), lo demas en cada pieza
+            if (!(k === 'spin' ? app.selected() : app.targets()).includes(t)) return;
+            next[k] = k === 'spin' ? { ...v, ...Object.fromEntries(own.filter(o => next.spin?.[o] !== undefined).map(o => [o, next.spin[o]])) } : { ...v };
+          });
+          t.fx = next;
+          t._spinA = 0; t._spinT = 0;
+        });
+        app.pushHistory();
+        sync();
+      }));
+      if (everyone().some(t => t.fx)) body.appendChild(button('✕ Quitar todos los efectos', () => {
+        everyone().forEach(t => { delete t.fx; });
+        app.pushHistory();
+        sync();
+      }));
+    }
+    let copied = null;
+
+    // botones del bloque de giro: pivote a mano, armado solo y luces colgadas
+    function spinExtras(box, e) {
+      const btn = (text, fn) => {
+        const b = button(text, fn);
+        b.style.cssText += ';margin-bottom:6px;white-space:normal;height:auto;line-height:1.35;padding:6px 8px';
+        return b;
+      };
+      const first = box.querySelector('[data-k="axis"]');
+      const hand = btn(pivotHand ? '✔ Listo con el pivote' : '✋ Mover el pivote a mano', () => {
+        if (!(e.fx && e.fx.spin && e.fx.spin.on)) e.fx = { ...e.fx, spin: { ...(e.fx && e.fx.spin), on: true, speed: e.fx?.spin?.speed ?? 0 } };
+        handMode(!pivotHand);
+        opened.add('spin');
+        sync();
+      });
+      box.insertBefore(hand, first);
+      box.appendChild(btn('⚙ Pivotes automáticos para todo el aparato', () => {
+        const ids = app.parts();
+        autoJoints(ids);
+        opened.add('spin');
+        sync();
+      }));
+      box.appendChild(btn(showRest ? '▶ Volver a ver la pose y el movimiento' : '⏸ Ver las piezas en su sitio (para editar)', () => { showRest = !showRest; sync(); }));
+      // luces que se mueven con esta pieza
+      const hung = [], free = [];
+      app.sceneObjects.forEach(o => {
+        if (!app.isLightKind(o.kind)) return;
+        (o.fx?.spin?.on && o.fx.spin.hang === String(e.id) ? hung : free).push(o);
+      });
+      hung.forEach(l => box.appendChild(btn(`✕ Soltar la luz «${app.nameOf(l)}»`, () => {
+        l.fx = { ...l.fx, spin: { ...l.fx.spin, on: false, hang: '' } };
+        app.pushHistory();
+        sync();
+      })));
+      if (free.length) {
+        const row = control(select('lamp', 'Pegarle una luz (se mueve con ella)', [['', 'Elegir luz…']].concat(free.map(l => [String(l.id), app.nameOf(l)]))), '', () => {}, () => {});
+        row.querySelector('select').addEventListener('change', ev => {
+          const l = app.sceneObjects.get(Number(ev.target.value));
+          if (!l) return;
+          l.fx = { ...l.fx, spin: { on: true, hang: String(e.id), speed: 0, pivot: 'center' } };
+          app.pushHistory();
+          sync();
+        });
+        box.appendChild(row);
+      }
     }
 
     // --- panel de ambiente, sobre la vista
@@ -1063,6 +2144,37 @@ export function initPartFX(app) {
     openBtn.textContent = 'Efectos';
     openBtn.title = 'Música, piso, neblina y desenfoque';
     app.bar.appendChild(openBtn);
+    const showBtn = document.createElement('button');
+    showBtn.className = 'vp-pill-btn';
+    showBtn.id = 'fxShowBtn';
+    showBtn.textContent = '🎆 En vivo';
+    showBtn.title = 'Ver la escena como en el show: a oscuras, con glow fuerte, piso que refleja y humo. Vuelve a tocar para apagarlo.';
+    showBtn.addEventListener('click', () => {
+      env = { ...env, show: { ...env.show, on: !(env.show && env.show.on) } };
+      markShow();
+      app.envChanged();
+      if (panel.style.display === 'flex') syncEnv();
+    });
+    app.bar.appendChild(showBtn);
+    const airBtn = document.createElement('button');
+    airBtn.className = 'vp-pill-btn';
+    airBtn.id = 'fxAirBtn';
+    airBtn.textContent = '🌫️ Humo en luces';
+    airBtn.title = 'Las luces y los haces se ven en el aire, con humo que se mueve. Vuelve a tocar para apagarlo.';
+    airBtn.addEventListener('click', () => {
+      const on = !(env.vol && env.vol.on);
+      env = { ...env, vol: { ...env.vol, on } };
+      if (on) envOpened.add('vol');
+      markShow();
+      app.envChanged();
+      toggle(on);
+      if (!on) return;
+      let any = false;
+      app.sceneObjects.forEach(e => { if (app.isLightKind(e.kind) || e.fx?.beam?.on || e.fx?.light?.on) any = true; });
+      if (!any) app.toast('Para ver el humo hace falta una luz: agrega un foco, o ponle «Haz de luz» a una pieza (Material → Efectos).', 'info');
+    });
+    app.bar.appendChild(airBtn);
+    const markShow = () => { showBtn.classList.toggle('active', !!(env.show && env.show.on)); app.wrap.ownerDocument.getElementById('fxAirBtn')?.classList.toggle('active', !!(env.vol && env.vol.on)); };
     const envOpened = new Set();
     const button = (text, fn) => {
       const b = document.createElement('button');
@@ -1116,7 +2228,7 @@ export function initPartFX(app) {
       panel.appendChild(hint);
       Object.entries(ENV_FX).forEach(([key, def]) => {
         panel.appendChild(block(key, def, env[key], envOpened.has(key),
-          patch => { env = { ...env, [key]: { ...env[key], ...patch } }; },
+          patch => { env = { ...env, [key]: { ...env[key], ...patch } }; markShow(); },
           () => app.envChanged(),
           o => { if (o) envOpened.add(key); else envOpened.delete(key); }));
       });
@@ -1127,7 +2239,7 @@ export function initPartFX(app) {
       if (open) syncEnv();
     }
     openBtn.addEventListener('click', () => toggle(panel.style.display === 'none' || !panel.style.display));
-    return { sync, song: () => { if (panel.style.display === 'flex') syncEnv(); }, env: () => { if (panel.style.display === 'flex') syncEnv(); } };
+    return { sync, song: () => { if (panel.style.display === 'flex') syncEnv(); }, env: () => { markShow(); if (panel.style.display === 'flex') syncEnv(); } };
   }
 
   return {
@@ -1135,7 +2247,8 @@ export function initPartFX(app) {
     // Para el render realista: la pieza con glow emite luz de verdad; los
     // ayudantes que el trazador no entiende se esconden. Devuelve como deshacerlo.
     forRender() {
-      const undo = [];
+      applySpin(true);
+      const undo = [restoreSpin];
       fxGroup.children.forEach(o => {
         if (o.visible && (!o.isLight || o.userData.shine)) { o.visible = false; undo.push(() => { o.visible = true; }); }
       });
@@ -1146,15 +2259,15 @@ export function initPartFX(app) {
         m.emissiveIntensity = g.k * (0.6 + g.shine * 2.4);
         undo.push(() => { m.emissive.copy(color); m.emissiveIntensity = power; });
       }));
-      return () => undo.forEach(f => f());
+      return () => undo.reverse().forEach(f => f());
     },
     syncUI: () => ui.sync(),
     getEnv: () => JSON.parse(JSON.stringify(env)),
     setEnv(value) { env = value ? JSON.parse(JSON.stringify(value)) : {}; ui.env(); },
     videoSize: () => videoPrefs.size,
     song: () => audio.buffer,
-    quiet: () => playSong(false),
+    quiet: () => { playSong(false); pivotShown = null; handMode(false); dot.style.display = 'none'; axisLine.visible = false; },
     group: fxGroup,
-    _glowing: glowing, _parts: parts
+    _glowing: glowing, _parts: parts, _volumes: () => volumes
   };
 }

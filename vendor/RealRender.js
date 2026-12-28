@@ -336,7 +336,8 @@ export function initRealRender(ctx) {
           for (let i = 0; i < p.count; i++) p.setXYZ(i, p.getX(i) + n.getX(i) * 0.15, p.getY(i) + n.getY(i) * 0.15, p.getZ(i) + n.getZ(i) * 0.15);
         }
         const vertexColors = !!(main.vertexColors || (own && own.gradEnabled));
-        const made = list.map(m => materialFor(m, vertexColors, materials));
+        // el degradado es solo de la pieza, no del bisel de otro color
+        const made = list.map(m => materialFor(m, vertexColors && (m === main || m.vertexColors), materials));
         const mesh = new THREE.Mesh(geo, Array.isArray(o.material) ? made : made[0]);
         o.matrixWorld.decompose(mesh.position, mesh.quaternion, mesh.scale);
         mesh.matrixAutoUpdate = false;

@@ -2,6 +2,7 @@
 // "Sacar foto". main.js entrega lo que necesita en initLooks().
 import * as THREE from './three.module.js';
 import { getProceduralTexture, MATERIAL_PRESETS } from './MaterialFX.js';
+import { LAYERS, layerStale, layerThumb } from './Layers.js';
 
 // dir: de donde viene el sol (giro en grados, altura en grados)
 const AMBIENTES = [
@@ -41,7 +42,7 @@ const TEXTURAS = [
 
 const PREF_KEY = '3dpro-ambiente';
 
-const MATERIALES = ['chrome', 'silver', 'gold', 'copper', 'metal', 'glass', 'plastic', 'matte', 'obsidian', 'carpaint', 'neon_w', 'neon_g'];
+const MATERIALES = ['chrome', 'silver', 'gold', 'copper', 'fierro', 'metal', 'glass', 'plastic', 'matte', 'obsidian', 'carpaint', 'neon_w', 'neon_g'];
 
 // ---- "Crear mi textura": dibujos simples hechos con dos colores ----
 // mm: cuanto mide un cuadro del dibujo. fit: cubre la cara entera (señales).
@@ -408,8 +409,108 @@ export function initLooks(ctx) {
     if (open) { pickDesign(); maker.scrollIntoView({ block: 'nearest' }); }
   });
 
+  // ---- Capa encima (oxido, pintura saltada...): su propia ventana, al costado
+  // para que la pieza se vea cambiar mientras se ajusta ----
+  const over = makePanel('🧱 Capa encima');
+  const overGrid = el('div', 'looks-grid three');
+  const overOpts = el('div', 'looks-row');
+  overOpts.style.gap = '12px';
+  const layered = () => ctx.getTargets().filter(e => e.layer);
+  const baseMat = e => (Array.isArray(e.mesh.material) ? e.mesh.material[0] : e.mesh.material);
+  function pieceSize(e) {
+    const s = new THREE.Box3().setFromObject(e.mesh).getSize(new THREE.Vector3());
+    return Math.round(Math.max(40, Math.min(1200, Math.max(s.x, s.y, s.z) * 0.8)));
+  }
+  function putLayer(type) {
+    const list = targets();
+    list.forEach(e => {
+      if (!type) e.layer = null;
+      else {
+        const old = e.layer, mm = old ? old.base : pieceSize(e);
+        e.layer = { ...(old || {}), type, cover: LAYERS[type].cover || 45, relief: 60, base: mm, mm: old ? old.mm : mm,
+          seed: old ? old.seed : 1, tint: type === 'pintura' ? '#2f6db5' : '' };
+      }
+      ctx.sync(e);
+    });
+    if (list.length) { done(list); syncLayerUI(); }
+  }
+  const thumbs = [];
+  const overCards = [...Object.entries(LAYERS).map(([k, d]) => [k, d.label]), ['', 'Quitar capa']].map(([key, label]) => {
+    const card = el('button', 'looks-card');
+    const c = el('canvas', 'looks-sw');
+    c.width = c.height = 96;
+    thumbs.push([key, c]);
+    card.append(c, el('span', null, label));
+    card.addEventListener('click', () => putLayer(key));
+    overGrid.appendChild(card);
+    return [key, card];
+  });
+  let overThumbsBuilt = false;
+  function buildOverThumbs() {
+    if (overThumbsBuilt) return;
+    overThumbsBuilt = true;
+    const pending = thumbs.slice();
+    const next = () => {
+      const item = pending.shift();
+      if (!item) return;
+      const [key, c] = item, g = c.getContext('2d');
+      if (key) g.drawImage(layerThumb(key), 0, 0, 96, 96);
+      else { g.fillStyle = '#c9ccd2'; g.fillRect(0, 0, 96, 96); }
+      setTimeout(next, 0);
+    };
+    setTimeout(next, 0);
+  }
+  // Mientras se arrastra se rehace a lo mas una vez por cuadro
+  let pending = null;
+  function change(fn) {
+    layered().forEach(e => fn(e.layer));
+    if (pending) return;
+    pending = requestAnimationFrame(() => { pending = null; layered().forEach(e => ctx.sync(e)); });
+  }
+  const coverCtl = slider('Cuánto cubre', 0, 100, ['poco', 'todo'], v => change(l => { l.cover = v; }));
+  const spotCtl = slider('Tamaño de las manchas', -100, 100, ['chicas', 'grandes'], v => change(l => { l.mm = l.base * Math.pow(2, v / 50); }));
+  const reliefCtl = slider('Relieve', 0, 100, ['liso', 'marcado'], v => change(l => { l.relief = v; }));
+  const more = el('details');
+  more.style.cssText = 'display:flex;flex-direction:column;';
+  const summary = el('summary', null, 'Más opciones');
+  summary.style.cssText = 'cursor:pointer;padding:6px 0;color:#9aa0a8;';
+  const tintRow = el('div');
+  tintRow.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0 8px;';
+  const tintIn = el('input');
+  tintIn.type = 'color';
+  tintRow.append(el('span', null, 'Color de la capa'), tintIn);
+  tintIn.addEventListener('input', () => change(l => { l.tint = tintIn.value; }));
+  const seedBtn = el('button', 'looks-btn', '🎲 Cambiar las manchas de lugar');
+  seedBtn.style.width = '100%';
+  seedBtn.addEventListener('click', () => { change(l => { l.seed = (l.seed || 1) % 97 + 1; }); requestAnimationFrame(() => ctx.pushHistory()); });
+  more.append(summary, tintRow, seedBtn);
+  [coverCtl.input, spotCtl.input, reliefCtl.input, tintIn].forEach(i => i.addEventListener('change', () => requestAnimationFrame(() => ctx.pushHistory())));
+  overOpts.append(coverCtl.row, spotCtl.row, reliefCtl.row, more);
+  const overNote = el('div', 'looks-note');
+  over.body.append(overNote, overGrid, overOpts);
+  function syncLayerUI() {
+    const e = layered()[0];
+    overNote.textContent = ctx.getTargets().length ? '1. Toca una capa.  2. Ajusta abajo.' : 'Primero toca una pieza en la escena.';
+    overCards.forEach(([key, card]) => card.classList.toggle('on', !!e && e.layer.type === key));
+    overOpts.style.display = e ? 'flex' : 'none';
+    if (!e) return;
+    const l = e.layer;
+    coverCtl.input.value = l.cover;
+    spotCtl.input.value = Math.round(50 * Math.log2(l.mm / l.base));
+    reliefCtl.input.value = l.relief;
+    tintIn.value = l.tint || LAYERS[l.type].colors[1];
+  }
+  function openOver() {
+    if (!toggle(over.panel)) return;
+    buildOverThumbs();
+    syncLayerUI();
+    if (layered().length) overOpts.scrollIntoView({ block: 'nearest' });
+  }
+  const overBtn = el('button', 'looks-btn big', '🧱 Óxido, rayones, polvo… encima');
+  overBtn.addEventListener('click', openOver);
+
   tex.body.append(el('div', 'looks-note', 'Elige una pieza (o varias) y toca una textura o un material. Las texturas quedan en tamaño real.'),
-    makeBtn, maker, el('strong', null, 'Materiales'), matGrid, el('strong', null, 'Texturas'), texGrid, el('strong', null, 'Mis texturas'), myGrid, addBtn, fileInput, sizeCtl.row, turnBtn, noneBtn);
+    overBtn, makeBtn, maker, el('strong', null, 'Materiales'), matGrid, el('strong', null, 'Texturas'), texGrid, el('strong', null, 'Mis texturas'), myGrid, addBtn, fileInput, sizeCtl.row, turnBtn, noneBtn);
 
   function targets(quiet) {
     const list = ctx.getTargets();
@@ -555,6 +656,7 @@ export function initLooks(ctx) {
   };
   bar.append(el('div', 'vp-pill-sep'),
     button('looksLightBtn', '💡 Luz', 'Ambientes de luz', () => { if (toggle(amb.panel)) syncAmbUI(); }),
+    button('looksOverBtn', '🧱 Capas', 'Óxido, rayones, polvo… encima del material', openOver),
     button('looksTexBtn', '🎨 Texturas', 'Galería de texturas', () => {
       if (!toggle(tex.panel)) return;
       buildThumbs(); renderMine(); sizeCtl.input.value = sizeSliderValue();
@@ -564,6 +666,19 @@ export function initLooks(ctx) {
   else fitSun(true);
   syncAmbUI();
 
-  let frame = 0;
-  return { tick() { if (++frame % 30 === 0) fitSun(false); }, current };
+  let frame = 0, shown = null;
+  return {
+    tick() {
+      // Color o brillo cambiados desde otro panel: rehacer la capa sobre la base nueva
+      for (const e of ctx.sceneObjects.values()) {
+        if (e.layer && e.mesh.material && layerStale(e, baseMat(e))) ctx.sync(e);
+      }
+      if (++frame % 30 === 0) {
+        fitSun(false);
+        if (over.panel.classList.contains('open') && ctx.getTargets()[0] !== shown) { shown = ctx.getTargets()[0]; syncLayerUI(); }
+      }
+    },
+    current,
+    photoButton: photo
+  };
 }

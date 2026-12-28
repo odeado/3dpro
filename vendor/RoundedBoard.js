@@ -7,6 +7,7 @@
  * despiece mide exactamente lo mismo que antes de redondear.
  */
 import * as THREE from './three.module.js';
+import { buildBevelSolid, faceOutline } from './Bevel.js';
 import { mirrorMiter } from './Miter.js';
 
 const HALF = 33;
@@ -81,7 +82,37 @@ export function boxOf(geo) {
   return Math.abs(area - full) < full * 0.005 ? [...min, ...max] : null;
 }
 
-export function buildRoundedBoardGeometry(scale, axis, radii, box = UNIT_BOX) {
+// Tabla con bisel en los bordes (mas las esquinas elegidas, si las hay)
+function buildBeveledBoard(scale, axis, radii, box, bevel) {
+  const [iu, iv, iw] = FACE_AXES[axis] || FACE_AXES.z;
+  const s = [scale.x, scale.y, scale.z].map(v => Math.max(1e-6, Math.abs(v)));
+  const half = [0, 1, 2].map(k => (box[k + 3] - box[k]) / 2 * s[k]);
+  const hu = half[iu], hv = half[iv], hw = half[iw];
+  const size = Math.min(bevel.size, hu * 0.98, hv * 0.98, hw * 0.98);
+  const shaped = { ...bevel, size };
+  const geo = buildBevelSolid([{ outer: faceOutline(hu, hv, fitRadii(radii, hu, hv), shaped) }], 2 * hw, shaped);
+  const pos = geo.attributes.position, nor = geo.attributes.normal, uv = geo.attributes.uv;
+  const mid = [0, 1, 2].map(k => (box[k] + box[k + 3]) / 2);
+  for (let i = 0; i < pos.count; i++) {
+    const p = [0, 0, 0], n = [0, 0, 0];
+    p[iu] = pos.getX(i) / s[iu]; p[iv] = pos.getY(i) / s[iv]; p[iw] = (pos.getZ(i) - hw) / s[iw];
+    n[iu] = nor.getX(i) * s[iu]; n[iv] = nor.getY(i) * s[iv]; n[iw] = nor.getZ(i) * s[iw];
+    const len = Math.hypot(...n) || 1;
+    pos.setXYZ(i, p[0] + mid[0], p[1] + mid[1], p[2] + mid[2]);
+    nor.setXYZ(i, n[0] / len, n[1] / len, n[2] / len);
+  }
+  // La veta: cada triangulo usa la cara de la caja hacia la que mira mas
+  for (let i = 0; i < pos.count; i += 3) {
+    const n = [0, 1, 2].map(k => nor.getComponent(i, k) + nor.getComponent(i + 1, k) + nor.getComponent(i + 2, k));
+    for (let j = i; j < i + 3; j++) uv.setXY(j, ...boxUV([0, 1, 2].map(k => pos.getComponent(j, k) - mid[k]), n));
+  }
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+export function buildRoundedBoardGeometry(scale, axis, radii, box = UNIT_BOX, bevel = null) {
+  if (bevel && bevel.size > 0) return buildBeveledBoard(scale, axis, radii, box, bevel);
   const [iu, iv, iw] = FACE_AXES[axis] || FACE_AXES.z;
   const s = [scale.x, scale.y, scale.z].map(v => Math.max(1e-6, Math.abs(v)));
   const half = [0, 1, 2].map(k => (box[k + 3] - box[k]) / 2);
@@ -179,5 +210,5 @@ export function mirrorCorners(corners, ax) {
   let next = r.slice();
   if (ax === iu) next = [r[1], r[0], r[3], r[2]];
   else if (ax === iv) next = [r[3], r[2], r[1], r[0]];
-  return { axis: corners.axis, r: next, box, flat: mirrorFlat(corners.flat, ax), miter: mirrorMiter(corners.miter, ax) };
+  return { axis: corners.axis, r: next, box, flat: mirrorFlat(corners.flat, ax), miter: mirrorMiter(corners.miter, ax), bevel: corners.bevel || null };
 }

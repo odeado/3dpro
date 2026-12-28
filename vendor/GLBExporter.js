@@ -229,11 +229,19 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       const tIdx = getTextureIndex(mat.map);
       if (tIdx >= 0) pbr.baseColorTexture = { index: tIdx };
     }
+    if (mat.roughnessMap) {
+      const tIdx = getTextureIndex(mat.roughnessMap);
+      if (tIdx >= 0) pbr.metallicRoughnessTexture = { index: tIdx };
+    }
 
     const gltfMat = {
       name: mat.name || 'Material',
       pbrMetallicRoughness: pbr
     };
+    if (mat.normalMap) {
+      const tIdx = getTextureIndex(mat.normalMap);
+      if (tIdx >= 0) gltfMat.normalTexture = { index: tIdx };
+    }
 
     if (mat.side === THREE.DoubleSide) {
       gltfMat.doubleSided = true;
@@ -421,6 +429,13 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       gradient = factor;
     }
 
+    // Color por vertice (pelaje)
+    if (!gradient && mats[0] && mats[0].vertexColors && srcGeo.attributes.color) {
+      const c = srcGeo.attributes.color, colors = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) colors.set([c.getX(i), c.getY(i), c.getZ(i)], i * 3);
+      attributes.COLOR_0 = appendAccessor(colors, 5126, 'VEC3', { target: 34962 });
+    }
+
     // Indices
     const addIndices = (idxArr) => {
       const idxBv = appendBytes(new Uint8Array(idxArr.buffer, idxArr.byteOffset, idxArr.byteLength), 34963);
@@ -448,7 +463,10 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       prims = groups.map(g => {
         const m = mats[g.materialIndex] || mats[0];
         if (!converted.has(m)) converted.set(m, convertMaterial(m, m === mats[0] ? gradient : null));
-        return { attributes, indices: addIndices(slice(g.start, Math.min(g.count, total - g.start))), material: converted.get(m) };
+        // el degradado es solo de la pieza, no del bisel de otro color
+        const { COLOR_0, ...plain } = attributes;
+        const own = gradient && m !== mats[0] ? plain : attributes;
+        return { attributes: own, indices: addIndices(slice(g.start, Math.min(g.count, total - g.start))), material: converted.get(m) };
       });
     } else {
       const prim = { attributes, material: convertMaterial(mats[0], gradient) };

@@ -1,4 +1,5 @@
 import * as THREE from './three.module.js';
+import { applyLayer, removeLayer, layerPlan } from './Layers.js';
 
 /**
  * Material presets ported from Explorador/renderer/scene3d.js (MATS).
@@ -9,6 +10,7 @@ export const MATERIAL_PRESETS = {
   chrome:  { label: 'Cromo',             color: '#ffffff', metalness: 1.0, roughness: 0.03, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
   silver:  { label: 'Plata',             color: '#e8e8ee', metalness: 1.0, roughness: 0.12, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
   copper:  { label: 'Cobre',             color: '#d98a5f', metalness: 1.0, roughness: 0.20, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
+  fierro:  { label: 'Fierro',            color: '#777b81', metalness: 1.0, roughness: 0.48, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
   metal:   { label: 'Metal difuso',      color: '#bfc3c9', metalness: 1.0, roughness: 0.45, clearcoat: 0,   transmission: 0,   glow: 0,   wireframe: false },
   glass:   { label: 'Vidrio / Cristal',  color: '#ffffff', metalness: 0.0, roughness: 0.03, clearcoat: 0.2, transmission: 1.0, ior: 1.5, glow: 0, wireframe: false },
   plastic: { label: 'Plástico brillante', color: '#f2f2f2', metalness: 0.0, roughness: 0.35, clearcoat: 1.0, transmission: 0,   glow: 0,   wireframe: false },
@@ -298,6 +300,12 @@ export function getProceduralTexture(kind, options = {}) {
 // mismo en mm, sin importar cuanto mida la pieza. La veta (madera, metal) sigue
 // el lado mas largo de cada cara. boxUV() es la misma regla para el GLB.
 export function boxTile(entry) {
+  if (entry.layer) {
+    // Con capa encima, el cuadro horneado manda (una señal usa sus UV de siempre)
+    const mm = layerPlan(entry).mm;
+    const g = entry.textureDataUrl ? 0 : entry.texLib === 'madera' ? 1 : entry.texLib === 'metal' ? -1 : 0;
+    return mm ? { w: mm, h: mm, grain: g, rot: !!entry.texRot } : null;
+  }
   if (!entry.texMM) return null;
   const grain = entry.textureDataUrl ? 0 : entry.texLib === 'madera' ? 1 : entry.texLib === 'metal' ? -1 : 0;
   return { w: entry.texMM, h: entry.texMM * (entry.texRatio || 1), grain, rot: !!entry.texRot };
@@ -413,7 +421,11 @@ export function syncMaterialShader(mat, entry) {
         }`);
       fs = fs.replace('#include <common>', '#include <common>\n' + BOX_GLSL)
         .replace('#include <map_fragment>', THREE.ShaderChunk.map_fragment.replaceAll('vMapUv', 'boxUv()'))
-        .replace('#include <bumpmap_pars_fragment>', THREE.ShaderChunk.bumpmap_pars_fragment.replaceAll('vBumpMapUv', 'boxUv()'));
+        .replace('#include <bumpmap_pars_fragment>', THREE.ShaderChunk.bumpmap_pars_fragment.replaceAll('vBumpMapUv', 'boxUv()'))
+        .replace('#include <roughnessmap_fragment>', THREE.ShaderChunk.roughnessmap_fragment.replaceAll('vRoughnessMapUv', 'boxUv()'))
+        .replace('#include <metalnessmap_fragment>', THREE.ShaderChunk.metalnessmap_fragment.replaceAll('vMetalnessMapUv', 'boxUv()'))
+        .replace('#include <normal_fragment_begin>', THREE.ShaderChunk.normal_fragment_begin.replaceAll('vNormalMapUv', 'boxUv()'))
+        .replace('#include <normal_fragment_maps>', THREE.ShaderChunk.normal_fragment_maps.replaceAll('vNormalMapUv', 'boxUv()'));
     }
     shader.vertexShader = vs;
     shader.fragmentShader = fs;
@@ -429,6 +441,7 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
   if (!entry || !entry.mesh || !entry.mesh.material) return;
   const mat = getFrontMaterialFn ? getFrontMaterialFn(entry) : (Array.isArray(entry.mesh.material) ? entry.mesh.material[0] : entry.mesh.material);
   if (!mat) return;
+  removeLayer(entry, mat); // todo lo de abajo trabaja sobre la base
 
   // Clearcoat & Glass Transmission / IOR
   if ('clearcoat' in mat) {
@@ -439,8 +452,10 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
     const tr = Math.max(0, Math.min(1, entry.matTransmission != null ? entry.matTransmission : 0));
     mat.transmission = tr;
     mat.ior = Math.max(1.0, Math.min(2.3, entry.matIor != null ? entry.matIor : 1.5));
-    mat.thickness = tr > 0 ? 18 : 0;
+    mat.thickness = tr > 0 ? (entry.matThickness != null ? entry.matThickness * 0.36 : 18) : 0;
   }
+  // el vidrio deja pasar la luz: no hace sombra
+  if (entry.mesh.isMesh) entry.mesh.castShadow = !(mat.transmission > 0.5);
 
   // Glow / Emissive (las curvas no tienen luz propia)
   const glow = Math.max(0, Math.min(1, entry.matGlow != null ? entry.matGlow : 0));
@@ -498,6 +513,7 @@ export function syncEntryMaterialFX(entry, getFrontMaterialFn) {
   if ('envMapIntensity' in mat) {
     mat.envMapIntensity = entry.matEnvIntensity != null ? entry.matEnvIntensity : 1.15;
   }
+  applyLayer(entry, mat);
   syncMaterialShader(mat, entry);
   mat.needsUpdate = true;
 }

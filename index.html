@@ -182,6 +182,7 @@
   .context-slider { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
   .context-slider input[type="range"] { width: 66px; cursor: pointer; accent-color: var(--accent); }
   .shape-num { width: 58px !important; padding: 3px 5px; background: #1b1b1b; border: 1px solid #3c3c3c; border-radius: 4px; }
+  body.bevel-mode #defaultToolOptions { display: none !important; }
   body.corner-mode #defaultToolOptions, body.corner-mode #dimensionHud { display: none !important; }
   #cornerDots { display: none; position: absolute; inset: 0; pointer-events: none; z-index: 45; overflow: hidden; }
   #cornerDots.on { display: block; }
@@ -235,6 +236,18 @@
   }
   canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 
+  #sculptMore { position: fixed; z-index: 60; display: none; width: 240px; padding: 8px; flex-direction: column; gap: 6px;
+    background: #262626; border: 1px solid #444; border-radius: 6px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); font-size: 11.5px; color: #ccc; }
+  #sculptMore.open { display: flex; }
+  #sculptMore .sm-row { display: flex; gap: 4px; }
+  #sculptMore .sm-row button { flex: 1; }
+  #sculptMore label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  #sculptMore p { margin: 0; color: #888; font-size: 10.5px; }
+  /* barra de brochas compacta: el valor ya se lee al lado, sin la casilla repetida */
+  #brushRow { gap: 4px; }
+  #brushRow .context-btn { padding-left: 7px; padding-right: 7px; }
+  #brushRow .stepper-slider > .stepper { display: none; }
+  #brushRow .context-slider input[type="range"] { width: 66px; }
   /* Brocha del Esculpir: se dibuja encima de la vista y nunca recibe toques */
   #brushCursor { position: absolute; display: none; overflow: hidden; pointer-events: none; z-index: 5; }
   #brushCursor path { fill: none; stroke-linejoin: round; }
@@ -258,8 +271,11 @@
   #canvasWrap.four-view.quad-maximized #viewportControls { top: 8px; bottom: auto; left: 8px; right: 170px; align-items: flex-end; }
   #canvasWrap.four-view .vp-overlay-bar { flex-wrap: wrap; justify-content: center; max-width: 100%; }
 
+  /* Con muchos botones la barra sigue en otra fila en vez de cortarse */
+  #viewportControls { max-width: calc(100% - 20px); }
   .vp-overlay-bar {
     pointer-events: auto;
+    flex-wrap: wrap; justify-content: flex-end;
     display: flex; align-items: center; gap: 2px;
     background: rgba(30, 30, 30, 0.82); backdrop-filter: blur(6px);
     border: 1px solid rgba(255,255,255,0.1); border-radius: 6px;
@@ -995,7 +1011,8 @@
     <symbol id="i-type-null" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
     <symbol id="i-type-spline" viewBox="0 0 24 24"><path d="M4 18C7 7 17 7 20 15"/><circle cx="4" cy="18" r="1.5"/><circle cx="20" cy="15" r="1.5"/></symbol>
     <symbol id="i-type-text" viewBox="0 0 24 24"><path d="M6 19 12 5l6 14M8.5 14h7"/></symbol>
-    <symbol id="i-type-light" viewBox="0 0 24 24"><circle cx="12" cy="10" r="4"/><path d="M12 2v2M4.9 4.9l1.4 1.4M2 10h2M19.1 4.9l-1.4 1.4M22 10h-2M10 17h4M10.5 20h3"/></symbol>
+    <symbol id="i-type-camera" viewBox="0 0 24 24"><rect x="2" y="7" width="13" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3z"/></symbol>
+      <symbol id="i-type-light" viewBox="0 0 24 24"><circle cx="12" cy="10" r="4"/><path d="M12 2v2M4.9 4.9l1.4 1.4M2 10h2M19.1 4.9l-1.4 1.4M22 10h-2M10 17h4M10.5 20h3"/></symbol>
     <symbol id="i-type-decal" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m5 17 5-5 4 4 3-3 2 2"/></symbol>
     <!-- Properties Rail Icons -->
     <symbol id="i-prop-all" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></symbol>
@@ -1022,10 +1039,10 @@
           <button id="importJsonBtn">📥 Abrir del PC (.3dpro)</button>
           <input id="importJsonInput" type="file" accept=".json,.3dpro" style="display:none;">
           <div class="dropdown-divider"></div>
-          <button id="importModelBtn">📦 Importar modelo (GLB, FBX)</button>
-          <input id="importModelInput" type="file" multiple accept=".glb,.gltf,.fbx,.bin,.png,.jpg,.jpeg,.webp" style="display:none;">
+          <button id="importModelBtn">📦 Importar aquí (.3dpro, GLB, FBX)</button>
+          <input id="importModelInput" type="file" multiple accept=".3dpro,.json,.glb,.gltf,.fbx,.bin,.png,.jpg,.jpeg,.webp" style="display:none;">
           <div class="dropdown-divider"></div>
-          <button id="exportBtn">🖼️ Exportar PNG</button>
+          <button id="exportBtn">🖼️ PNG sin fondo / calcomanía</button>
           <button id="exportObjBtn">📦 Exportar 3D (.OBJ)</button>
           <button id="exportFbxBtn">🧊 Exportar FBX (.FBX)</button>
           <button id="exportGlbBtn">📦 Exportar GLB (.GLB)</button>
@@ -1081,6 +1098,10 @@
           <button class="abtn" data-add="herraje-tapon">🔘 Tapita para perno</button>
           <button class="abtn" data-add="herraje-rosca">🌀 Rosca (enroscar pieza)</button>
           <div class="dropdown-divider"></div>
+          <button class="abtn" data-add="tela">🧵 Tela (cae encima)</button>
+          <button class="abtn" data-add="cortina">🪟 Cortina</button>
+          <button class="abtn" data-add="cuerda">🪢 Cuerda</button>
+          <div class="dropdown-divider"></div>
           <button class="abtn" data-add="spline-circle">⭕ Spline Círculo</button>
           <button class="abtn" data-add="spline-rect">▭ Spline Rectángulo</button>
           <button class="abtn" data-add="spline-star">⭐ Spline Estrella</button>
@@ -1098,6 +1119,10 @@
           <button class="abtn" data-add="decal">🏷️ Calcomanía (PNG)</button>
           <input id="decalFileInput" type="file" accept=".png,image/png" style="display:none;">
           <div class="dropdown-divider"></div>
+          <button class="abtn" data-add="gen-meta" title="Piezas que se funden al acercarse">🫧 Metaball</button>
+          <button class="abtn" data-add="gen-atom" title="Barras en las líneas y bolitas en los puntos">⚛️ Atom Array</button>
+          <button class="abtn" data-add="gen-mask" title="Sumar, restar o cruzar curvas cerradas">✂️ Spline Mask</button>
+          <button class="abtn" data-add="camera">🎥 Cámara (desde esta vista)</button>
           <button class="abtn" data-add="null">🗂️ Grupo / Colección (Nulo)</button>
         </div>
       </div>
@@ -1142,7 +1167,18 @@
     <div class="context-left">
       <span class="active-mode-pill" id="activeModePill"><span class="active-mode-dot"></span><span id="activeModeText">Mover (G)</span></span>
 
+      <div id="bevelRow" class="context-group" style="display:none;">
+        <button class="context-btn" data-bevel-type="round" title="Borde redondo"><svg viewBox="0 0 24 24" style="width:20px;height:20px;fill:rgba(255,208,138,.25);stroke:currentColor;stroke-width:2;stroke-linejoin:round;"><path d="M3 21V11C3 6 6 3 11 3H21V21Z"/></svg> Redondo</button>
+        <button class="context-btn" data-bevel-type="flat" title="Borde recto, en diagonal"><svg viewBox="0 0 24 24" style="width:20px;height:20px;fill:rgba(255,208,138,.25);stroke:currentColor;stroke-width:2;stroke-linejoin:round;"><path d="M3 21V10L10 3H21V21Z"/></svg> Recto</button>
+        <label class="context-slider">Tamaño<input id="bevelSizeInput" type="range" min="0" max="20" step="0.1" value="0"><span>mm</span></label>
+        <label id="bevelSegLabel" class="context-slider">Suavidad<input id="bevelSegInput" type="range" min="3" max="10" step="1" value="3"></label>
+        <button id="bevelColorBtn" class="context-btn" title="Otro color o material para el bisel y el costado">🎨 Colores</button>
+        <button id="bevelNoneBtn" class="context-btn">Sin bisel</button>
+        <button id="bevelDoneBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">✓ Listo</button>
+      </div>
+
       <div id="shapeRow" class="context-group" style="display:none;">
+        <button id="bevelStartBtn" class="context-btn" style="display:none; background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Redondear o achaflanar los bordes"><svg viewBox="0 0 24 24" style="width:20px;height:20px;fill:rgba(255,208,138,.25);stroke:currentColor;stroke-width:2;stroke-linejoin:round;"><path d="M3 21V11C3 6 6 3 11 3H21V21Z"/></svg> Bisel</button>
         <button id="flipHBtn" class="context-btn btn-mirror" style="display:none;" title="Voltear en espejo de izquierda a derecha (según como la miras)">⇆ Voltear</button>
         <button id="flipVBtn" class="context-btn btn-mirror" style="display:none;" title="Voltear en espejo de arriba a abajo (según como la miras)">⇅ Voltear</button>
         <button id="miterBtn" class="context-btn" style="display:none; background:#2e2440; border-color:#6b4fa8; color:#cdb6ff;" title="Unir dos tablas en la esquina con las puntas cortadas en ángulo (marco de puerta o ventana)">◣ Unir a 45°</button>
@@ -1164,6 +1200,11 @@
         <button id="cornerNoneBtn" class="context-btn">Ninguna</button>
         <button id="cornerFaceBtn" class="context-btn" title="Redondear las esquinas de otra cara">Otra cara</button>
         <button id="cornerDoneBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;">✓ Listo</button>
+      </div>
+
+      <div id="designRow" class="context-group" style="display:none;">
+        <span style="font-size:11px; color:#d9c2ff;">Tocá la pieza donde va la calcomanía</span>
+        <button id="designCancelBtn" class="context-btn">✕ Cancelar</button>
       </div>
 
       <div id="stickerRow" class="context-group" style="display:none;">
@@ -1219,21 +1260,22 @@
       </div>
 
       <div id="brushRow" class="context-group" style="display:none;">
-        <button class="context-btn active" data-brush="push">Empujar</button>
-        <button class="context-btn" data-brush="pull">Hundir</button>
-        <button class="context-btn" data-brush="clay">Arcilla</button>
-        <button class="context-btn" data-brush="inflate">Inflar</button>
-        <button class="context-btn" data-brush="smooth">Suavizar</button>
-        <button class="context-btn" data-brush="pinch">Pellizcar</button>
-        <button class="context-btn" data-brush="flatten">Aplanar</button>
-        <button class="context-btn" data-brush="drag">Arrastrar</button>
-        <label class="context-slider">Radio<input id="brushSize" type="range" min="8" max="60" step="0.5" value="24"><span id="brushSizeValue" class="context-slider-value">24 mm</span></label>
+        <button class="context-btn active" data-brush="push" title="Saca material. Con Ctrl, hunde.">Empujar</button>
+        <button class="context-btn" data-brush="pull" title="Mete material">Hundir</button>
+        <button class="context-btn" data-brush="clay" title="Agrega capas parejas">Arcilla</button>
+        <button class="context-btn" data-brush="inflate" title="Hincha como un globo">Inflar</button>
+        <button class="context-btn" data-brush="smooth" title="Alisa. También con Shift en cualquier brocha.">Suavizar</button>
+        <button class="context-btn" data-brush="grab" title="Agarra una parte y la lleva">Arrastrar</button>
+        <button class="context-btn" data-brush="snake" title="Saca orejas, colas, cuernos">Estirar</button>
+        <button id="sculptMoreBtn" class="context-btn" title="Más brochas y opciones">Más ▾</button>
+        <label class="context-slider">Radio<input id="brushSize" type="range" min="3" max="80" step="0.5" value="24"><span id="brushSizeValue" class="context-slider-value">24 mm</span></label>
         <label class="context-slider">Fuerza<input id="brushStrength" type="range" min="1" max="100" step="1" value="40"><span id="brushStrengthValue" class="context-slider-value">40%</span></label>
         <label class="context-slider" style="margin-left:2px;"><input id="symmetryX" type="checkbox" checked> Simetría X</label>
-        <button id="densityBtn" class="context-btn" style="background:#3a1e2e; border-color:#8a2456; color:#ff7eb6;" title="Subdivide TODA la figura una vez">+ Densidad</button>
       </div>
 
       <div id="hairRow" class="context-group" style="display:none;">
+        <button id="hairPlushBtn" class="context-btn" style="background:#3a3222; border-color:#8a6a3c; color:#f0cf98;">🧸 Peluche en la pieza</button>
+        <label class="context-slider" title="Cada trazo sale como muchos pelitos finos"><input id="hairLock" type="checkbox" checked> Mechón real</label>
         <span style="color:#9e9e9e; font-size:11px;">Grosor del Pelo</span>
         <label class="context-slider">Raíz<input id="hairRootRadius" type="range" min="1" max="10" step="0.5" value="4"></label>
         <label class="context-slider">Punta<input id="hairTipRadius" type="range" min="0.2" max="4" step="0.1" value="0.6"></label>
@@ -1282,6 +1324,14 @@
   </aside>
 
   <!-- Viewport Canvas -->
+  <div id="sculptMore">
+    <div class="sm-row"><button class="context-btn" data-brush="crease" title="Surco marcado: boca, pliegues">Marcar</button><button class="context-btn" data-brush="pinch" title="Junta y afila">Pellizcar</button><button class="context-btn" data-brush="flatten" title="Empareja">Aplanar</button></div>
+    <button id="sculptSmoothAll" class="context-btn">Suavizar toda la figura</button>
+    <button id="densityBtn" class="context-btn" title="Subdivide TODA la figura una vez">Más malla en toda la figura</button>
+    <label><input id="sculptDetail" type="checkbox" checked> Agregar malla al esculpir</label>
+    <label><input id="sculptPressure" type="checkbox" checked> Presión del lápiz</label>
+    <p>Shift: suavizar · Ctrl: al revés · [ ]: tamaño</p>
+  </div>
   <div id="canvasWrap">
     <div id="dimensionHud"></div>
     <div id="cornerDots"></div>
@@ -1298,6 +1348,7 @@
         <div class="vp-pill-sep"></div>
         <button class="vp-pill-btn" id="vpQuadBtn" title="4 Vistas (Q)">4 Vistas</button>
         <button class="vp-pill-btn" id="vpFocusBtn" title="Enfocar selección (F)">Enfocar</button>
+        <button class="vp-pill-btn" id="vpPngBtn" title="Guardar el diseño como PNG sin fondo o usarlo de calcomanía">🏷️ PNG</button>
       </div>
       <div id="axisGizmo" title="Clic en un eje para alinear la cámara">
         <svg id="axisGizmoSvg" viewBox="0 0 76 76"></svg>
@@ -1935,6 +1986,7 @@
                     <option value="chrome">Cromo</option>
                     <option value="silver">Plata</option>
                     <option value="copper">Cobre</option>
+                    <option value="fierro">Fierro</option>
                     <option value="metal">Metal difuso</option>
                     <option value="glass">Vidrio / Cristal</option>
                     <option value="plastic">Plástico brillante</option>
@@ -1972,6 +2024,10 @@
                 <div class="prop-row" id="matIorRow" style="display:none;">
                   <label>Refracción (IOR): <span id="matIorVal">1.5</span></label>
                   <input id="matIorInput" type="range" min="1" max="2.2" step="0.05" value="1.5">
+                </div>
+                <div class="prop-row" id="matThickRow" style="display:none;">
+                  <label>Grosor del vidrio: <span id="matThickVal">50</span></label>
+                  <input id="matThickInput" type="range" min="0" max="300" step="5" value="50">
                 </div>
                 <div class="prop-row">
                   <label>Glow / Luz Propia: <span id="matGlowVal">0</span>%</label>
