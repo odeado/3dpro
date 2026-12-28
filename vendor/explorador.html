@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- El explorador de ExploradorR, tal cual, para Abrir e Importar de 3DPro (solo cuando 3DPro corre dentro de ExploradorR; ver ExplorerPicker.js) -->
+  <link rel="stylesheet" href="/renderer/styles.css">
+  <link rel="stylesheet" href="/renderer/ui-pro.css">
+  <link rel="stylesheet" href="/renderer/file-picker.css">
+  <style>html, body { background: transparent !important; } body::before { display: none !important; } dialog.file-picker { margin: auto; }</style>
+</head>
+<body>
+  <!-- los colores de las carpetas (en ExploradorR los pone app.js) -->
+  <svg width="0" height="0" style="position:absolute"><defs>
+    <linearGradient id="gFolder" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--folder-front-start)"/><stop offset="1" stop-color="var(--folder-front-end)"/></linearGradient>
+    <linearGradient id="gFolderBack" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--folder-back-start)"/><stop offset="1" stop-color="var(--folder-back-end)"/></linearGradient>
+  </defs></svg>
+  <script>
+    // Lo que el selector le pide a ExploradorR pasa por la ventana de 3DPro, que es la que tiene window.api.
+    (() => {
+      const up = window.parent;
+      const mine = {
+        onPicker: () => () => {},           // los pedidos de la ventana principal no son para aqui
+        onDrivesChanged: () => () => {},
+        // copia a esta ventana: three.js solo reconoce datos creados aqui
+        readBinaryFile: async (p, max) => { const r = await up.api.readBinaryFile(p, max); return r && r.ok ? { ...r, data: new Uint8Array(r.data) } : r; }
+      };
+      window.api = new Proxy(mine, { get: (t, k) => (k in t ? t[k] : up.api[k]) });
+      window.mediaUrl = p => up.__xrUrl(p);
+      try {
+        let prefs = up.__KV0 && up.__KV0['explorador.prefs'];
+        if (typeof prefs === 'string') prefs = JSON.parse(prefs);
+        const theme = prefs && prefs.settings && prefs.settings.theme;
+        if (theme && theme !== 'mocha') document.documentElement.dataset.theme = theme;
+      } catch { /* tema por defecto */ }
+    })();
+  </script>
+  <!-- vista previa de GLB y FBX del explorador -->
+  <script src="/renderer/vendor/three.min.js"></script>
+  <script src="/renderer/vendor/fbxloader.js"></script>
+  <script src="/renderer/vendor/gltfloader.js"></script>
+  <script src="/renderer/vendor/colladaloader.js"></script>
+  <script src="/renderer/model-tex.js"></script>
+  <script src="/renderer/fbx-preview.js"></script>
+  <script src="/renderer/file-picker.js"></script>
+</body>
+</html>

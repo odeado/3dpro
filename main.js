@@ -3044,7 +3044,8 @@ function updateBooleanView() {
     boolOperands(bool).forEach((root, i) => {
       if (!root.visible) return;
       boolPartsOf(bool, root).forEach(({ entry: p }) => {
-        const chosen = selectedId === p.id || isDescendantOf(p.id, selectedId);
+        // con el Booleano entero elegido no se resalta ninguna: se ve el hueco
+        const chosen = selectedId !== bool.id && (selectedId === p.id || isDescendantOf(p.id, selectedId));
         // La pieza base solo se marca cuando es la elegida: si no, taparia todo.
         const gen = isGenOp(bool.boolOp); // ahi todas las piezas son iguales y se tocan
         if (gen || i > 0 || (chosen && selectedId !== bool.id)) wanted.set(p.id, { p, base: gen || i === 0, chosen });
@@ -3081,7 +3082,7 @@ function updateBooleanView() {
     }
     const color = base ? 0x4da3ff : 0xff6b6b;
     ghost.material.color.setHex(color);
-    ghost.material.opacity = ghost.isLine ? (chosen ? 1 : 0.7) : chosen ? 0.28 : 0.1;
+    ghost.material.opacity = ghost.isLine ? (chosen ? 1 : 0.7) : chosen ? 0.28 : 0.03; // casi solo el contorno: que se vea el hueco
     lines.material.color.setHex(color);
     lines.material.opacity = chosen ? 1 : 0.6;
     p.mesh.updateWorldMatrix(true, false);
@@ -9225,17 +9226,24 @@ importJsonInput.addEventListener('change', () => {
 
 // --- Visor propio para Abrir e Importar (vendor/FileViewer.js) ---
 let fileViewer = null;
+const openFromViewer = (file) => {
+  if (sceneObjects.size && projectSignature() !== savedSignature &&
+      !confirm('Hay cambios sin guardar y se van a perder. ¿Abrir el otro proyecto?')) return;
+  openProjectFile(file);
+};
 async function showFiles(mode) {
   try {
+    // Dentro de ExploradorR se usa su explorador de verdad, con todo el disco
+    const { insideExplorer, pickWithExplorer } = await import('./vendor/ExplorerPicker.js');
+    if (insideExplorer()) {
+      await pickWithExplorer(mode, { openProject: openFromViewer, importFiles });
+      return;
+    }
     if (!fileViewer) {
       const [{ createFileViewer }, { loadScene }] = await Promise.all([import('./vendor/FileViewer.js'), import('./vendor/ModelImport.js')]);
       fileViewer = createFileViewer({
         THREE, loadModel: loadScene, buildProject: buildProjectPreview, studioEnv: (pm) => createStudioEnvTexture(pm, 'studio'),
-        openProject: (file) => {
-          if (sceneObjects.size && projectSignature() !== savedSignature &&
-              !confirm('Hay cambios sin guardar y se van a perder. ¿Abrir el otro proyecto?')) return;
-          openProjectFile(file);
-        },
+        openProject: openFromViewer,
         importFiles, toast: showToast
       });
     }
@@ -9570,13 +9578,40 @@ const pointer = new THREE.Vector2();
 // Clonador y Simetria no cuentan como nivel: un toque elige la pieza (tocar
 // una copia o el espejo elige su original). Ellos se eligen en la lista.
 let lastPick = { time: 0, x: 0, y: 0 };
-function pickLevel(leafId, isDouble) {
+
+// Un grupo que se sale de la vista (estas adentro, o muy encima) es un "lugar",
+// no una figura: tocar ahi elige lo que hay dentro, no el grupo entero.
+function spillsView(entry, cam) {
+  const box = new THREE.Box3(), part = new THREE.Box3();
+  entry.mesh.updateWorldMatrix(true, true);
+  entry.mesh.traverse(o => {
+    const e = o.isMesh && o.visible ? sceneObjects.get(o.userData.ownerId) : null;
+    if (!e || e.kind === 'null' || isLightKind(e.kind)) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    box.union(part.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld));
+  });
+  if (box.isEmpty()) return false;
+  cam.updateMatrixWorld();
+  if (cam.isPerspectiveCamera && box.containsPoint(cam.getWorldPosition(new THREE.Vector3()))) return true;
+  const min = new THREE.Vector2(Infinity, Infinity), max = new THREE.Vector2(-Infinity, -Infinity), v = new THREE.Vector3();
+  for (let i = 0; i < 8; i++) {
+    v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).applyMatrix4(cam.matrixWorldInverse);
+    if (cam.isPerspectiveCamera && v.z > -cam.near) return true; // parte queda detras de la vista
+    v.applyMatrix4(cam.projectionMatrix);
+    min.min(v); max.max(v);
+  }
+  // la pantalla mide 2: se pasa si es bastante mas grande que ella
+  return max.x - min.x > 2.6 || max.y - min.y > 2.6;
+}
+
+function pickLevel(leafId, isDouble, cam) {
   // una puerta o ventana se elige directo, aunque vaya dentro de su muro
   if (sceneObjects.get(leafId)?.kind === 'opening') return originalOf(leafId);
   const chain = [];
   for (let e = sceneObjects.get(originalOf(leafId)); e && chain.length < 50; e = sceneObjects.get(e.parentId)) {
     if (!isGenerator(e)) chain.unshift(e.id);
   }
+  while (cam && chain.length > 1 && spillsView(sceneObjects.get(chain[0]), cam)) chain.shift();
   const at = chain.indexOf(selectedId);
   if (at !== -1) return chain[isDouble ? Math.min(at + 1, chain.length - 1) : at];
   const sel = selectedId != null ? sceneObjects.get(selectedId) : null;
@@ -9605,8 +9640,8 @@ function originalOf(id) {
 // prueba alrededor: el canto de una tabla puede medir muy pocos pixeles.
 function pickAt(clientX, clientY, rect, cam, coarse) {
   const all = Array.from(sceneObjects.values()).filter(o => o.visible && !isAncestorHidden(o) && !isOffView(o));
-  const solids = all.filter(o => o.kind !== 'null').map(o => o.pickMesh);
-  const marks = all.filter(o => o.kind === 'null' && !all.some(c => c.parentId === o.id)).map(o => o.pickMesh);
+  const solids = all.filter(o => o.kind !== 'null' && !isLightKind(o.kind)).map(o => o.pickMesh);
+  const marks = all.filter(o => isLightKind(o.kind) || (o.kind === 'null' && !all.some(c => c.parentId === o.id))).map(o => o.pickMesh);
   const cast = (x, y, meshes) => {
     pointer.x = ((x - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((y - rect.top) / rect.height) * 2 + 1;
@@ -9618,8 +9653,20 @@ function pickAt(clientX, clientY, rect, cam, coarse) {
   // Las siluetas de un Booleano se dibujan encima: tambien se tocan primero.
   const ghostId = boolGhosts.children.length ? cast(clientX, clientY, boolGhosts.children) : null;
   if (ghostId != null) return ghostId;
+  // El dibujito de una luz se ve encima de todo: tocarlo justo la elige.
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, cam);
+  let lamp = null, lampAt = Infinity;
+  all.forEach(o => {
+    const icon = isLightKind(o.kind) && o.mesh.userData.icon;
+    if (!icon || !icon.visible) return;
+    const at = o.mesh.getWorldPosition(new THREE.Vector3()), far = raycaster.ray.origin.distanceTo(at);
+    if (far < lampAt && raycaster.ray.distanceToPoint(at) < 9 * o.mesh.getWorldScale(new THREE.Vector3()).x) { lamp = o.id; lampAt = far; }
+  });
+  if (lamp != null) return lamp;
   // Lo que esta "para ver adentro" se atraviesa: primero se elige lo opaco.
-  const opaque = all.filter(o => o.kind !== 'null' && xrayOf(o) >= 1).map(o => o.pickMesh);
+  const opaque = all.filter(o => o.kind !== 'null' && !isLightKind(o.kind) && xrayOf(o) >= 1).map(o => o.pickMesh);
   let id = cast(clientX, clientY, opaque);
   if (id == null) id = cast(clientX, clientY, solids);
   if (id == null) id = cast(clientX, clientY, marks);
@@ -9662,7 +9709,7 @@ function onPick(clientX, clientY, ev, keepOnMiss) {
   if (ownerId != null) {
     if (toolMode === 'sculpt') selectObject(ownerId);
     else {
-      const target = boolGhostMap.has(ownerId) ? boolTapTarget(ownerId) : pickLevel(ownerId, isDouble);
+      const target = boolGhostMap.has(ownerId) ? boolTapTarget(ownerId) : pickLevel(ownerId, isDouble, cam);
       if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey)) toggleInSelection(target);
       else { multiSelectedIds.clear(); selectObject(target); }
     }
@@ -10541,6 +10588,8 @@ function updateSplineBar() {
   splineClosedCheck.disabled = editing && entry.kind !== 'spline';
   splineClosedCheck.checked = editing ? isClosedCurve(entry) : splineDraftClosed;
   show('splineFinishBtn', !editing);
+  const exitPen = byId('splineExitBtn');
+  if (exitPen) exitPen.textContent = editing || n > 1 ? '✓ Terminar y soltar el lápiz (Esc)' : '✕ Salir del lápiz (Esc)';
   show('splineNewBtn', editing);
   ['splineExtrudeBtn', 'splineWallBtn', 'splineLatheBtn', 'splineTubeBtn'].forEach(id => show(id, !editing || entry.kind === 'spline'));
 }
@@ -10573,12 +10622,46 @@ wrap.addEventListener('dblclick', (e) => {
   setSplinePointType(h.i.length() + h.o.length() < 0.001, hit.index);
 });
 
-// Supr borra el punto elegido (no la figura), Enter termina, Esc suelta
+// Soltar el lapiz: guarda el trazo (si tiene 2 puntos o mas) y vuelve a Mover
+function leaveSplinePen() {
+  if (toolMode !== 'spline') return;
+  cancelSplineGesture();
+  if (splineEditingId == null) finishSplineDraw();
+  setMode('translate');
+}
+const splineExitBtn = document.createElement('button');
+splineExitBtn.id = 'splineExitBtn';
+splineExitBtn.className = 'context-btn';
+splineExitBtn.style.cssText = 'position:absolute; left:50%; bottom:14px; transform:translateX(-50%); z-index:30; display:none; padding:11px 18px; font-size:14px; white-space:nowrap; background:#1e3424; border:1px solid #356b43; color:#8ee8a4; box-shadow:0 4px 14px rgba(0,0,0,.45);';
+splineExitBtn.addEventListener('click', leaveSplinePen);
+wrap.appendChild(splineExitBtn);
+
+// Clic derecho sin arrastrar tambien suelta (arrastrando sigue moviendo la vista)
+let splineRightDown = null;
+window.addEventListener('pointerdown', (e) => {
+  splineRightDown = toolMode === 'spline' && e.button === 2 && e.target === renderer.domElement ? { x: e.clientX, y: e.clientY } : null;
+}, { capture: true });
+window.addEventListener('pointerup', (e) => {
+  const from = splineRightDown;
+  if (!from || e.button !== 2) return;
+  splineRightDown = null;
+  if (Math.hypot(e.clientX - from.x, e.clientY - from.y) < 6) leaveSplinePen();
+}, { capture: true });
+
+// Supr borra el punto elegido (no la figura), Enter termina, Esc suelta el lapiz
 window.addEventListener('keydown', (e) => {
-  if (toolMode !== 'spline' || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+  if (toolMode !== 'spline') return;
+  const typing = document.activeElement.matches('textarea, select, input:not([type=checkbox]):not([type=range])');
+  if (e.key === 'Escape') {
+    if (typing || document.querySelector('#quickAddMenu.open, #outlinerContextMenu.open')) return;
+    leaveSplinePen();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    return;
+  }
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
   if (e.key === 'Delete' || e.key === 'Backspace') deleteSplinePoint(); // aqui nunca borra la figura
   else if (e.key === 'Enter' && splineEditingId == null) finishSplineDraw();
-  else if (e.key === 'Escape' && activeSplinePointIndex >= 0) { activeSplinePointIndex = -1; updateSplineBar(); }
   else return;
   e.preventDefault();
   e.stopImmediatePropagation();
@@ -12495,7 +12578,8 @@ if (hairTipRadiusInput) {
 let tap = null;
 const TAP_SLOP = { mouse: 5, pen: 10, touch: 12 };
 // timeStamp es el momento real del toque, aunque la tablet venga lenta dibujando
-const isTap = (t, up) => t.travel <= (TAP_SLOP[t.type] || 10) && up.timeStamp - t.time < (t.onGizmo ? 350 : 700);
+const isTap = (t, up) => t.travel <= (TAP_SLOP[t.type] || 10) &&
+  up.timeStamp - t.time < (t.onGizmo ? 350 : t.type === 'mouse' ? Infinity : 700);
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
@@ -13602,6 +13686,8 @@ function syncCanvasTop() {
 
 function setMode(mode) {
   const prevMode = toolMode;
+  const exitPen = document.getElementById('splineExitBtn');
+  if (exitPen) exitPen.style.display = mode === 'spline' ? '' : 'none';
   if (mode !== 'translate') fur?.stopPainting();
   if (prevMode === 'edit' && mode !== 'edit') {
     exitEditMode();
@@ -15038,11 +15124,37 @@ document.querySelector('#viewportControls .vp-overlay-bar').addEventListener('cl
 });
 
 // PINTAR LA ELEGIDA (vendor/PickPaint.js): un grupo cuenta por lo que tiene adentro
+// Tocar una copia elige su original: se pintan tambien las copias, para que
+// quede marcado justo lo que tocaste. Se recalcula solo al cambiar algo.
+let paintedKey = '', painted = [];
+function withCopies(selected) {
+  const key = `${selected.join()}|${sceneObjects.size}|${objIdCounter}`;
+  if (key !== paintedKey) {
+    paintedKey = key;
+    const ids = new Set(selected.flatMap(id => getSubtreeIds(id)));
+    const gens = ids.size ? Array.from(sceneObjects.values()).filter(isGenerator) : [];
+    for (let before = -1; before !== ids.size && ids.size < 600;) {
+      before = ids.size;
+      gens.forEach(gen => {
+        const src = generatorSourceId(gen);
+        if (!sceneObjects.has(src)) return;
+        const from = getSubtreeIds(src);
+        if (!from.some(id => ids.has(id))) return;
+        sceneObjects.forEach(c => {
+          if (c.parentId !== gen.id || c.id === src || generatorOfCopy(c.id) == null) return;
+          getSubtreeIds(c.id).forEach((id, k) => { if (ids.has(from[k])) ids.add(id); });
+        });
+      });
+    }
+    painted = Array.from(ids);
+  }
+  return painted.map(id => sceneObjects.get(id)).filter(Boolean);
+}
 pickPaint = createPickPaint({
   scene,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   active: () => ['translate', 'rotate', 'scale'].includes(toolMode),
-  pieces: () => Array.from(new Set(Array.from(selectionIds()).filter(id => sceneObjects.has(id)).flatMap(id => getSubtreeIds(id))), id => sceneObjects.get(id)).filter(Boolean),
+  pieces: () => withCopies(Array.from(selectionIds()).filter(id => sceneObjects.has(id))),
   isLight: isLightKind,
   isHidden: e => !e.visible || isAncestorHidden(e) || isBoolOperand(e)
 });
@@ -15576,7 +15688,7 @@ pushHistory(); // estado inicial (escena vacía), para poder deshacer hasta el p
 offerAutosaveRecovery();
 
 // --- PWA: registrar el service worker para que se pueda instalar ---
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && location.hostname !== 'xr.localhost') { // dentro de ExploradorR no hace falta
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   });

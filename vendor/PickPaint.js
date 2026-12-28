@@ -15,6 +15,11 @@ export function createPickPaint(app) {
   app.scene.add(group);
   const fill = new THREE.MeshBasicMaterial({ color: 0xff8a00, transparent: true, opacity: 0.6, depthTest: false, depthWrite: false });
   const edge = new THREE.LineBasicMaterial({ color: 0xffd27a, transparent: true, depthTest: false });
+  // Un Booleano se pinta solo donde se ve: encima de todo, el fondo y los
+  // costados de sus huecos parecian cajas macizas tapando el corte.
+  const boolFill = fill.clone(), boolEdge = edge.clone();
+  boolFill.depthTest = boolEdge.depthTest = true;
+  boolFill.opacity = 0.45;
   const marks = new Map(); // id -> malla pintada
 
   const button = document.createElement('button');
@@ -37,7 +42,8 @@ export function createPickPaint(app) {
 
   function make(entry) {
     const geo = entry.mesh.geometry;
-    const mark = new THREE.Mesh(geo, fill);
+    const mark = new THREE.Mesh(geo, entry.boolOp ? boolFill : fill);
+    mark.userData.bool = !!entry.boolOp;
     mark.matrixAutoUpdate = false;
     mark.renderOrder = 15; // bajo las flechas y los puntos
     mark.raycast = () => {};
@@ -46,7 +52,7 @@ export function createPickPaint(app) {
     const triangles = (geo.index ? geo.index.count : geo.attributes.position.count) / 3;
     if (!entry._rig && triangles < 60000) {
       mark.userData.edges = new THREE.EdgesGeometry(geo, 30);
-      const lines = new THREE.LineSegments(mark.userData.edges, edge);
+      const lines = new THREE.LineSegments(mark.userData.edges, entry.boolOp ? boolEdge : edge);
       lines.renderOrder = 15;
       lines.raycast = () => {};
       mark.add(lines);
@@ -69,7 +75,7 @@ export function createPickPaint(app) {
       marks.forEach((mark, id) => {
         const e = wanted.get(id);
         // si la forma cambio se vuelve a armar (con huesos se mueve sola)
-        if (!e || mark.geometry !== e.mesh.geometry || (!e._rig && mark.userData.version !== e.mesh.geometry.attributes.position.version)) drop(id);
+        if (!e || mark.geometry !== e.mesh.geometry || mark.userData.bool !== !!e.boolOp || (!e._rig && mark.userData.version !== e.mesh.geometry.attributes.position.version)) drop(id);
       });
       wanted.forEach((e, id) => {
         let mark = marks.get(id);
