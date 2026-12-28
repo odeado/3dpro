@@ -7327,6 +7327,23 @@ if (outlinerCollapseAllBtn) {
   });
 }
 
+function curveRow(entry, depth) {
+  const row = document.createElement('div');
+  row.className = 'curve-row';
+  row.style.paddingLeft = (depth * 14 + 46) + 'px';
+  row.textContent = `└ ✒ Curva · ${entry.splinePoints.length} puntos`;
+  row.title = 'Tocar para cambiar la forma moviendo sus puntos';
+  row.addEventListener('click', () => {
+    if (isLocked(entry)) { showToast('La pieza está bloqueada: desbloquéala para cambiar su curva.', 'info'); return; }
+    if (toolMode === 'spline') setMode('translate');
+    lastOutlinerClickId = entry.id;
+    multiSelectedIds.clear();
+    selectObject(entry.id);
+    setMode('spline');
+  });
+  return row;
+}
+
 function renderLayerList() {
   layerList.innerHTML = '';
   Array.from(multiSelectedIds).forEach(id => { if (!sceneObjects.has(id)) multiSelectedIds.delete(id); });
@@ -7591,6 +7608,8 @@ function renderLayerList() {
     });
 
     layerList.appendChild(row);
+    // La curva que dio la forma queda a la vista, debajo de su pieza (como una mascara en InDesign)
+    if (entry.kind !== 'spline' && canEditSplinePoints(entry)) layerList.appendChild(curveRow(entry, ancestorMore.length));
 
     if (isContainer && (!entry.collapsed || outlinerSearchQuery)) {
       kids.forEach((kidId, idx) => {
