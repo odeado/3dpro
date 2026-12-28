@@ -71,24 +71,31 @@
     return queue;
   }
 
-  /** Busca, entre las hojas ya abiertas, el rectángulo libre con menor desperdicio (best-fit). */
-  function findBestFreeRect(openSheets, piece, allowRotate, considerMaterial) {
+  /**
+   * Busca un hueco para la pieza en las hojas ya abiertas.
+   * rule: 'area' (el hueco que menos sobra), 'lado' (el que mejor calza por un lado)
+   *       o 'orden' (el primero, de arriba a la izquierda).
+   * turn: 0 = derecha si calza, 1 = girada si calza.
+   */
+  function findBestFreeRect(openSheets, piece, allowRotate, considerMaterial, rule, turn) {
     let best = null;
     openSheets.forEach((sheet, sheetIdx) => {
       if (considerMaterial && piece.material && sheet.material && !matEq(sheet.material, piece.material)) return;
       sheet.freeRects.forEach((rect, rectIdx) => {
-        if (rect.w >= piece.w - EPS && rect.h >= piece.h - EPS) {
-          const waste = rect.w * rect.h - piece.w * piece.h;
-          if (!best || waste < best.waste - EPS) {
-            best = { sheetIdx, rectIdx, w: piece.w, h: piece.h, rotated: false, waste };
+        const tryFit = (w, h, rotated) => {
+          if (rect.w < w - EPS || rect.h < h - EPS) return;
+          let score;
+          if (rule === 'lado') score = Math.min(rect.w - w, rect.h - h);
+          else if (rule === 'orden') score = sheetIdx * 1e12 + rect.y * 1e6 + rect.x;
+          else score = rect.w * rect.h - w * h;
+          // a igual hueco, manda la orientacion preferida
+          const pref = rotated === !!turn ? 0 : 1;
+          if (!best || score < best.score - EPS || (score < best.score + EPS && pref < best.pref)) {
+            best = { sheetIdx, rectIdx, w, h, rotated, score, pref };
           }
-        }
-        if (allowRotate && rect.w >= piece.h - EPS && rect.h >= piece.w - EPS) {
-          const waste = rect.w * rect.h - piece.w * piece.h;
-          if (!best || waste < best.waste - EPS) {
-            best = { sheetIdx, rectIdx, w: piece.h, h: piece.w, rotated: true, waste };
-          }
-        }
+        };
+        tryFit(piece.w, piece.h, false);
+        if (allowRotate) tryFit(piece.h, piece.w, true);
       });
     });
     return best;
@@ -98,7 +105,7 @@
    * Corta `rect` para extraer una pieza pieceW x pieceH (hasta dos cortes guillotina).
    * Devuelve la pieza colocada, los rectángulos sobrantes y el registro de cortes.
    */
-  function splitRect(rect, pieceW, pieceH, kerf) {
+  function splitRect(rect, pieceW, pieceH, kerf, invert) {
     const cuts = [];
     const leftovers = [];
     const hasExtraH = rect.h - pieceH > EPS;
@@ -139,7 +146,7 @@
     const areaH = loH ? loH.w * loH.h : 0;
     const areaW = loW ? loW.w * loW.h : 0;
 
-    if (areaH >= areaW) {
+    if ((areaH >= areaW) !== !!invert) {
       cuts.push({ rectW: rect.w, rectH: rect.h, axis: 'y', pos: pieceH, resultLabel: null, surplus: loH });
       if (loH) leftovers.push(loH);
       const stripW = rect.w - pieceW - kerf;
@@ -183,8 +190,9 @@
    * @param {Array} pieces - piezas ya expandidas y en el orden en que se intentarán colocar
    * @param {Array} sheetDefs - hojas en inventario
    * @param {Object} options - { kerf, usarSoloUnaHoja, considerarMaterial, considerarGrano, prioridad }
+   * @param {Function} [choose] - (indice de pieza) => { rule, turn, invert }; para probar variantes
    */
-  function packPieces(pieces, sheetDefs, options) {
+  function packPieces(pieces, sheetDefs, options, choose) {
     options = options || {};
     const kerf = Math.max(0, num(options.kerf, 0));
     const allowRotate = !options.considerarGrano;
@@ -194,12 +202,13 @@
     const openSheets = [];
     const unplaced = [];
 
-    pieces.forEach(piece => {
-      let best = findBestFreeRect(openSheets, piece, allowRotate, considerMaterial);
+    pieces.forEach((piece, pieceIdx) => {
+      const how = choose ? choose(pieceIdx, piece) : {};
+      let best = findBestFreeRect(openSheets, piece, allowRotate, considerMaterial, how.rule, how.turn);
       while (!best) {
         const opened = openNextSheet(sheetQueue, openSheets, piece, allowRotate, considerMaterial);
         if (!opened) break;
-        best = findBestFreeRect(openSheets, piece, allowRotate, considerMaterial);
+        best = findBestFreeRect(openSheets, piece, allowRotate, considerMaterial, how.rule, how.turn);
       }
       if (!best) {
         unplaced.push(piece);
@@ -207,7 +216,7 @@
       }
       const sheet = openSheets[best.sheetIdx];
       const rect = sheet.freeRects[best.rectIdx];
-      const { placed, leftovers, cuts } = splitRect(rect, best.w, best.h, kerf);
+      const { placed, leftovers, cuts } = splitRect(rect, best.w, best.h, kerf, how.invert);
       sheet.freeRects.splice(best.rectIdx, 1, ...leftovers);
       if (cuts.length) {
         cuts[cuts.length - 1].resultLabel = piece.label;
@@ -277,13 +286,71 @@
     return packPieces(pieces, sheetDefs, options);
   }
 
+  /** Cuanto mas grandes (enteros) los retazos, mayor el puntaje. */
+  function scrapScore(result) {
+    return result.sheets.reduce((s, sh) => s + sh.freeRects.reduce((t, r) => t + (r.w * r.h) * (r.w * r.h), 0), 0);
+  }
+
   function isBetter(a, b) {
     // a, b: resultados de packPieces. true si `a` es mejor que `b`.
     if (a.unplaced.length !== b.unplaced.length) return a.unplaced.length < b.unplaced.length;
     if (Math.abs(a.globalStats.areaTotalWaste - b.globalStats.areaTotalWaste) > EPS) {
       return a.globalStats.areaTotalWaste < b.globalStats.areaTotalWaste;
     }
-    return a.globalStats.sheetCount < b.globalStats.sheetCount;
+    if (a.globalStats.sheetCount !== b.globalStats.sheetCount) return a.globalStats.sheetCount < b.globalStats.sheetCount;
+    // Mismas planchas: gana el que deja el sobrante mas aprovechable, y despues menos cortes
+    const sa = scrapScore(a), sb = scrapScore(b);
+    if (Math.abs(sa - sb) > Math.max(sa, sb) * 1e-9) return sa > sb;
+    return a.globalStats.totalCuts < b.globalStats.totalCuts;
+  }
+
+  /** Azar repetible: el mismo despiece da siempre el mismo plano. */
+  function seededRandom(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /**
+   * Prueba miles de acomodos: cambia el orden de las piezas, cuales van giradas,
+   * en que hueco entra cada una y hacia donde va el primer corte.
+   */
+  function searchVariants(groups, sheetDefs, options, consider) {
+    const rnd = seededRandom(12345);
+    const rules = ['area', 'lado', 'orden'];
+    const pick = n => Math.floor(rnd() * n);
+    const start = Date.now();
+    for (let i = 0; i < 12000; i++) {
+      if ((i & 63) === 0 && i > 0 && Date.now() - start > 700) break;
+      const order = groups.map((_, k) => k);
+      if (i % 4 !== 0) {
+        for (let k = order.length - 1; k > 0; k--) {
+          const j = pick(k + 1);
+          [order[k], order[j]] = [order[j], order[k]];
+        }
+      } else {
+        // de mayor a menor, que casi siempre es buen punto de partida
+        order.sort((x, y) => groups[y][0].w * groups[y][0].h - groups[x][0].w * groups[x][0].h);
+      }
+      const pieces = order.reduce((acc, k) => acc.concat(groups[k]), []);
+      // Las piezas iguales suelen ir iguales; a veces se deja que cada una vaya por su lado
+      const free = i % 3 === 0;
+      const byType = new Map();
+      const rule = rules[pick(3)];
+      consider(packPieces(pieces, sheetDefs, options, (idx, piece) => {
+        let how = byType.get(piece.panelId);
+        if (!how || free) {
+          how = { rule, turn: pick(2), invert: rnd() < 0.5 };
+          byType.set(piece.panelId, how);
+        }
+        return how;
+      }));
+    }
   }
 
   function shuffle(arr) {
@@ -352,6 +419,8 @@
         }
       }
     }
+
+    if (allPieces.length) searchVariants(groups, sheetDefs, options, consider);
 
     return best;
   }
