@@ -15,7 +15,7 @@ const MODEL_RE = /\.(glb|gltf|fbx)$/i;
 
 const baseOf = (url) => decodeURIComponent(String(url)).split(/[\\/]/).pop().toLowerCase();
 
-async function loadScene(files) {
+export async function loadScene(files) {
   const main = files.find(f => MODEL_RE.test(f.name));
   if (!main) throw new Error('Elige un archivo .glb, .gltf o .fbx.');
   const blobs = new Map(files.filter(f => f !== main).map(f => [f.name.toLowerCase(), URL.createObjectURL(f)]));
@@ -32,7 +32,9 @@ async function loadScene(files) {
     if (/\.fbx$/i.test(main.name)) root = new FBXLoader(manager).parse(data, '');
     else {
       const loader = new GLTFLoader(manager).setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder);
-      root = (await loader.parseAsync(data, '')).scene;
+      const gltf = await loader.parseAsync(data, '');
+      root = gltf.scene;
+      root.animations = gltf.animations; // para la vista previa
     }
     manager.itemEnd('modelo');
     await Promise.race([done, new Promise(r => setTimeout(r, 15000))]);

@@ -38,6 +38,7 @@ import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMe
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import { createAssembly } from './vendor/Assembly.js';
 import { createAnimator } from './vendor/Animate.js';
+import { createPickPaint } from './vendor/PickPaint.js';
 import { createCameraTour } from './vendor/CameraTour.js';
 import { createCameras, buildCamera, CAMERA_DEFAULTS } from './vendor/Cameras.js';
 import { createHardware, buildHardwareGeometry } from './vendor/Hardware.js';
@@ -383,6 +384,7 @@ let partFX = null; // efectos por pieza y de ambiente (vendor/PartFX.js)
 let softbody = null; // tela y cuerda que caen (vendor/Softbody.js)
 let fur = null; // pelaje de peluche (vendor/Fur.js)
 let animation = null; // linea de tiempo (vendor/Animate.js)
+let pickPaint = null; // pinta la pieza elegida (vendor/PickPaint.js)
 let objIdCounter = 1;
 let selectedId = null;
 let toolMode = 'translate'; // 'translate' | 'rotate' | 'scale' | 'sculpt'
@@ -9193,11 +9195,9 @@ exportJsonBtn.addEventListener('click', () => {
   showToast(`Descargado en tu PC: "${safeFile}.3dpro"`, 'success');
 });
 
-importJsonBtn.addEventListener('click', () => importJsonInput.click());
+importJsonBtn.addEventListener('click', () => showFiles('open'));
 
-importJsonInput.addEventListener('change', (e) => {
-  const file = e.target.files && e.target.files[0];
-  if (!file) return;
+function openProjectFile(file) {
   const reader = new FileReader();
   reader.onload = (evt) => {
     try {
@@ -9216,8 +9216,56 @@ importJsonInput.addEventListener('change', (e) => {
     }
   };
   reader.readAsText(file);
+}
+importJsonInput.addEventListener('change', () => {
+  const file = importJsonInput.files && importJsonInput.files[0];
   importJsonInput.value = '';
+  if (file) openProjectFile(file);
 });
+
+// --- Visor propio para Abrir e Importar (vendor/FileViewer.js) ---
+let fileViewer = null;
+async function showFiles(mode) {
+  try {
+    if (!fileViewer) {
+      const [{ createFileViewer }, { loadScene }] = await Promise.all([import('./vendor/FileViewer.js'), import('./vendor/ModelImport.js')]);
+      fileViewer = createFileViewer({
+        THREE, loadModel: loadScene, buildProject: buildProjectPreview, studioEnv: (pm) => createStudioEnvTexture(pm, 'studio'),
+        openProject: (file) => {
+          if (sceneObjects.size && projectSignature() !== savedSignature &&
+              !confirm('Hay cambios sin guardar y se van a perder. ¿Abrir el otro proyecto?')) return;
+          openProjectFile(file);
+        },
+        importFiles, toast: showToast
+      });
+    }
+    fileViewer.open(mode);
+  } catch (err) {
+    console.error('Visor:', err);
+    (mode === 'open' ? importJsonInput : importModelInput).click(); // sin visor, el dialogo de siempre
+  }
+}
+
+// Las figuras de un .3dpro armadas aparte, solo para mirarlas: no tocan la escena.
+async function buildProjectPreview(parsed) {
+  const data = parsed && (parsed.data || parsed);
+  if (!Array.isArray(data)) throw new Error('no es un proyecto de 3DPro');
+  const root = new THREE.Group(), built = new Map(), images = [];
+  JSON.parse(JSON.stringify(data)).forEach(s => {
+    const entry = buildEntryFromSnapshot(s);
+    if (s.kind === 'null') entry.mesh.clear(); // los ejes del grupo no se muestran
+    if (isLightKind(s.kind)) entry.mesh.visible = false;
+    if (s.textureDataUrl) images.push(loadTextureFromDataUrl(s.textureDataUrl).catch(() => null));
+    built.set(s.id, { s, entry });
+  });
+  built.forEach(({ s, entry }) => {
+    const parent = s.parentId != null ? built.get(s.parentId) : null;
+    if (parent && parent.s.boolOp) entry.mesh.visible = false; // lo que corta va adentro, escondido
+    (parent ? parent.entry.mesh : root).add(entry.mesh);
+  });
+  await Promise.all(images);
+  return { object: root, dispose: () => built.forEach(({ entry }) => disposeEntry(entry)) };
+}
 
 // --- Traer otro proyecto (.3dpro) a esta escena ---
 // Entra como un grupo con su nombre, sin borrar lo que hay. Los numeros de
@@ -9388,7 +9436,7 @@ async function importModelFiles(files) {
 }
 
 const importModelInput = document.getElementById('importModelInput');
-document.getElementById('importModelBtn').addEventListener('click', () => importModelInput.click());
+document.getElementById('importModelBtn').addEventListener('click', () => showFiles('import'));
 importModelInput.addEventListener('change', () => {
   const files = Array.from(importModelInput.files || []);
   importModelInput.value = '';
@@ -14690,6 +14738,7 @@ function animate() {
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = !moving;
+  if (!tourCam && !walkCam) pickPaint?.show();
   if (tourCam || walkCam) {
     renderTour(tourCam || walkCam);
   } else if (fourViewMode) {
@@ -14701,6 +14750,7 @@ function animate() {
     updateAxisGizmo();
   }
   renderer.shadowMap.autoUpdate = true; // los demas dibujos (fotos, export) como siempre
+  pickPaint?.hide(); // solo se ve en el visor: nunca en videos ni exportados
   partFX.restoreSpin();
   assembly.restore();
   restoreXray();
@@ -14941,6 +14991,18 @@ animation = createAnimator({
     const resting = Math.abs(foot.y) < 2 || (under != null && foot.y - under < 2);
     return resting ? 0 : foot.y;
   },
+  nameOf: getOutlinerDisplayName,
+  // para que la figura siga un camino: las mismas curvas del Recorrido
+  curves: () => tourCurves(),
+  drawPath() {
+    selectMany([]);
+    switchCameraPreset('top');
+    setMode('spline');
+  },
+  endDraw() {
+    setMode('translate');
+    switchCameraPreset('perspective');
+  },
   closeOthers() { assembly.close(); tour.close(); },
   // aleja la vista (sin girarla) hasta que la caja quepa; en 4 vistas no se toca
   frame(box) {
@@ -14973,6 +15035,16 @@ animation = createAnimator({
 document.querySelector('#viewportControls .vp-overlay-bar').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (b && /^(Armar|Recorrido)/.test(b.textContent.trim())) animation.close();
+});
+
+// PINTAR LA ELEGIDA (vendor/PickPaint.js): un grupo cuenta por lo que tiene adentro
+pickPaint = createPickPaint({
+  scene,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  active: () => ['translate', 'rotate', 'scale'].includes(toolMode),
+  pieces: () => Array.from(new Set(Array.from(selectionIds()).filter(id => sceneObjects.has(id)).flatMap(id => getSubtreeIds(id))), id => sceneObjects.get(id)).filter(Boolean),
+  isLight: isLightKind,
+  isHidden: e => !e.visible || isAncestorHidden(e) || isBoolOperand(e)
 });
 
 // ROSCA (vendor/Thread.js): la pieza pasa a 'thread' y recuerda como era

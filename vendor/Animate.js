@@ -5,6 +5,9 @@ import * as THREE from './three.module.js';
 // suelta). Todo se guarda como DIFERENCIA con la figura quieta:
 //   entry.anim = { len, keys: [{ t, p, q, s }], jump: { pts, h, air, squash, face }, move }
 //   entry.anim.poses = [{ t, pose }]   (en el cuerpo con huesos)
+//   entry.anim.path = { id, pts, rev }  (sigue la forma de una curva; dura `len`)
+//   entry.anim.spin = { mode: 'spin'|'roll', speed, dir, axis, g }   (cualquier
+//   pieza: gira sobre su centro, o rueda segun lo que avanza la figura)
 // En el segundo 0 la figura es la de siempre: moverla ahi mueve todo el
 // recorrido. Antes de guardar o deshacer se vuelve a dejar quieta, asi lo
 // guardado nunca queda con un cuadro del medio.
@@ -15,7 +18,7 @@ const Q = (a) => new THREE.Quaternion().fromArray(a);
 const UP = new THREE.Vector3(0, 1, 0);
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 const ease = (x) => x * x * (3 - 2 * x);
-const copy = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
+const AXES = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
 
 // ---------------------------------------------------------------- el salto
 // Cada salto: se agacha (aplasta), vuela en arco (estira), cae (aplasta).
@@ -79,22 +82,47 @@ const mixPose = (A, B, f) => {
   return { pose: { q, p: A.pose.p.map((v, k) => v + (B.pose.p[k] - v) * f) } };
 };
 
-// Donde queda la figura en el segundo t. rest = { p, q, s, h0, yaw }
+// ---------------------------------------------------------------- camino
+// pts: puntos a la misma distancia entre si, contados desde el primero
+function pathAt(path, len, t) {
+  const P = path.pts, n = P.length - 1;
+  // parte y llega suave, parejo al medio
+  const x = clamp01(t / len), edge = 0.12, v = 1 / (1 - edge);
+  const u = x < edge ? (v * x * x) / (2 * edge) : x > 1 - edge ? 1 - (v * (1 - x) * (1 - x)) / (2 * edge) : v * (x - edge / 2);
+  const at = (f) => {
+    const k = Math.min(n - 1, Math.floor(clamp01(f) * n)), r = clamp01(f) * n - k;
+    return V(P[k]).lerp(V(P[k + 1]), r);
+  };
+  const yaw = (f) => {
+    const d = at(Math.min(1, f + 0.02)).sub(at(Math.max(0, f - 0.02)));
+    return Math.atan2(d.x, d.z);
+  };
+  return { d: at(u), turn: yaw(u) - yaw(0) };
+}
+
+// Donde queda la figura en el segundo t. rest = { p, q, s, h0, yaw, cx, cz }
 export function evaluate(anim, rest, t) {
   const key = between(anim.keys, t, { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }, mixKey);
   const j = anim.jump;
   const jump = j ? jumpAt(j, t) : { d: [0, 0, 0], k: 1 };
   const q = Q(key.q);
   if (j && j.face) q.multiply(new THREE.Quaternion().setFromAxisAngle(UP, headingAt(j, t, rest.yaw)));
-  q.multiply(rest.q);
+  const road = anim.path && anim.path.pts.length > 1 ? pathAt(anim.path, anim.len || 5, t) : null;
+  const bend = new THREE.Quaternion().setFromAxisAngle(UP, road ? road.turn : 0);
+  q.premultiply(bend).multiply(rest.q);
   const side = 1 / Math.sqrt(jump.k);
   const s = rest.s.clone().multiply(V(key.s)).multiply(new THREE.Vector3(side, jump.k, side));
   const p = rest.p.clone().add(V(key.p)).add(V(jump.d));
   p.y += (jump.k - 1) * rest.h0; // se aplasta apoyado, no desde el medio
+  if (road) {
+    // dobla sobre su centro, no sobre el origen de la figura
+    const arm = new THREE.Vector3(rest.cx || 0, 0, rest.cz || 0);
+    p.add(road.d).add(arm).sub(arm.applyQuaternion(bend));
+  }
   return { p, q, s };
 }
 
-const hasMotion = (a) => !!(a && ((a.keys && a.keys.length) || a.jump || a.move));
+const hasMotion = (a) => !!(a && ((a.keys && a.keys.length) || a.jump || a.move || a.path));
 const same = (a, b) => a.p.distanceTo(b.p) < 1e-3 && a.s.distanceTo(b.s) < 1e-5 && Math.abs(a.q.dot(b.q)) > 0.9999999;
 const read = (o) => ({ p: o.position.clone(), q: o.quaternion.clone(), s: o.scale.clone() });
 const write = (o, v) => { o.position.copy(v.p); o.quaternion.copy(v.q); o.scale.copy(v.s); o.updateMatrixWorld(true); };
@@ -128,6 +156,7 @@ body.animating #toastContainer { bottom: calc(var(--status-h) + var(--anim-h, 17
 
 export function createAnimator(app) {
   let open = false, playing = false, time = 0, last = 0, len = 5, dragging = null, fromVideo = false;
+  const spun = new Map();    // id -> { entry, turn, c }  (giro puesto encima)
   const posed = new Map();   // id -> { entry, parent, rest, shown }
   const poses = new Map();   // id -> { entry, rest, shown }  (huesos)
 
@@ -141,7 +170,8 @@ export function createAnimator(app) {
   const subtree = (root) => app.subtreeIds(root.id).map((id) => app.sceneObjects.get(id)).filter(Boolean);
   const bodyOf = (root) => subtree(root).find((e) => e._rig) || null;
   const sceneLength = () => entries().reduce((m, e) => Math.max(m, (e.anim && e.anim.len) || 0), 0);
-  const animated = () => entries().some((e) => hasMotion(e.anim) || (e.anim && e.anim.poses && e.anim.poses.length));
+  const spinners = () => entries().filter((e) => e.anim && e.anim.spin);
+  const animated = () => entries().some((e) => hasMotion(e.anim) || (e.anim && (e.anim.spin || (e.anim.poses && e.anim.poses.length))));
 
   // La figura que se esta animando: la elegida (entera) o la unica que hay
   function actor() {
@@ -157,6 +187,9 @@ export function createAnimator(app) {
     rest.h0 = box.isEmpty() ? 0 : entry.mesh.getWorldPosition(new THREE.Vector3()).y - box.min.y;
     const front = new THREE.Vector3(0, 0, 1).applyQuaternion(rest.q);
     rest.yaw = Math.atan2(front.x, front.z);
+    const origin = entry.mesh.getWorldPosition(new THREE.Vector3()), mid = box.isEmpty() ? origin : box.getCenter(new THREE.Vector3());
+    rest.cx = mid.x - origin.x;
+    rest.cz = mid.z - origin.z;
     return rest;
   }
 
@@ -178,8 +211,121 @@ export function createAnimator(app) {
     return pose;
   }
 
+  // ---------------------------------------------------------------- giro
+  // Caja de la pieza (con lo que tenga adentro) en sus propios ejes
+  function localBox(entry) {
+    entry.mesh.updateWorldMatrix(true, true);
+    const inverse = entry.mesh.matrixWorld.clone().invert(), box = new THREE.Box3(), part = new THREE.Box3(), rel = new THREE.Matrix4();
+    subtree(entry).forEach((e) => {
+      const g = e.mesh.isMesh && e.mesh.geometry;
+      if (!g || !g.attributes.position) return;
+      if (!g.boundingBox) g.computeBoundingBox();
+      // de una vez: en dos pasos una pieza girada se ve mas gorda de lo que es
+      box.union(part.copy(g.boundingBox).applyMatrix4(rel.multiplyMatrices(inverse, e.mesh.matrixWorld)));
+    });
+    return box.isEmpty() ? box.set(new THREE.Vector3(), new THREE.Vector3()) : box;
+  }
+
+  // Centro, eje y radio: una rueda gira por su lado mas delgado
+  function shapeOf(entry) {
+    const box = localBox(entry), c = box.getCenter(new THREE.Vector3());
+    const scale = entry.mesh.getWorldScale(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3()).multiply(scale).toArray().map(Math.abs);
+    let axis = entry.anim.spin.axis;
+    if (!AXES[axis]) {
+      const thin = [0, 1, 2].sort((a, b) => size[a] - size[b]);
+      const group = subtree(entry).length > 1 && entry.parentId == null; // la figura entera: como un plato
+      axis = !group && size[thin[0]] < size[thin[1]] * 0.85 ? 'xyz'[thin[0]] : 'y';
+    }
+    const others = size.filter((_, i) => i !== 'xyz'.indexOf(axis));
+    return { c, axis: AXES[axis], radius: Math.max(1e-3, (others[0] + others[1]) / 4) };
+  }
+
+  // Cuanto rodo hasta el segundo t: lo avanzado dividido por el radio
+  function rolled(entry, shape, t) {
+    const root = rootOf(entry);
+    if (!hasMotion(root.anim)) return 0;
+    const state = posed.get(root.id), rest = state ? state.rest : restOf(root);
+    const unrest = new THREE.Matrix4().compose(rest.p, rest.q, rest.s).invert();
+    // centro y eje de la rueda con la figura quieta
+    const chain = new THREE.Matrix4();
+    for (let e = entry; e !== root; e = app.sceneObjects.get(e.parentId)) {
+      e.mesh.updateMatrix();
+      chain.premultiply(e.mesh.matrix);
+    }
+    const atRest = new THREE.Matrix4().compose(rest.p, rest.q, rest.s).multiply(chain);
+    const center = shape.c.clone().applyMatrix4(atRest);
+    const axis = shape.axis.clone().transformDirection(atRest);
+    const steps = Math.ceil(t * FPS), D = new THREE.Matrix4(), turn = new THREE.Quaternion(), p = new THREE.Vector3(), k = new THREE.Vector3();
+    let last = center.clone(), angle = 0;
+    for (let i = 1; i <= steps; i++) {
+      const v = evaluate(root.anim, rest, (t * i) / steps);
+      D.compose(v.p, v.q, v.s).multiply(unrest);
+      const now = center.clone().applyMatrix4(D);
+      D.decompose(p, turn, k);
+      angle += new THREE.Vector3().crossVectors(UP, now.clone().sub(last)).dot(axis.clone().applyQuaternion(turn)) / shape.radius;
+      last = now;
+    }
+    return angle;
+  }
+
+  // El giro es una capa encima de como este la pieza: se quita y se pone
+  function layer(mesh, c, turn, back) {
+    const arm = c.clone().multiply(mesh.scale);
+    const before = arm.clone().applyQuaternion(mesh.quaternion);
+    mesh.quaternion.multiply(back ? turn.clone().invert() : turn);
+    mesh.position.add(before).sub(arm.applyQuaternion(mesh.quaternion));
+    mesh.updateMatrixWorld(true);
+  }
+  function unwind() {
+    spun.forEach(({ entry, c, turn }) => { if (app.sceneObjects.get(entry.id) === entry) layer(entry.mesh, c, turn, true); });
+    spun.clear();
+  }
+  function wind() {
+    spinners().forEach((entry) => {
+      const spin = entry.anim.spin, shape = shapeOf(entry);
+      const angle = spin.dir * (spin.mode === 'roll' ? rolled(entry, shape, time) : Math.PI * 2 * spin.speed * time);
+      const turn = new THREE.Quaternion().setFromAxisAngle(shape.axis, angle);
+      layer(entry.mesh, shape.c, turn, false);
+      spun.set(entry.id, { entry, c: shape.c, turn });
+    });
+  }
+
+  // ---------------------------------------------------------------- camino
+  // La forma de la curva, en 160 tramos iguales desde su primer punto
+  function sampleCurve(curve, reverse) {
+    const raw = curve.points();
+    if (reverse) raw.reverse();
+    const at = [0];
+    for (let i = 1; i < raw.length; i++) at.push(at[i - 1] + raw[i].distanceTo(raw[i - 1]));
+    const total = at[at.length - 1];
+    if (!(total > 1e-3)) return null;
+    let k = 0;
+    const pts = Array.from({ length: 161 }, (_, i) => {
+      const want = (total * i) / 160;
+      while (k < raw.length - 2 && at[k + 1] < want) k++;
+      const f = clamp01((want - at[k]) / (at[k + 1] - at[k] || 1));
+      return raw[k].clone().lerp(raw[k + 1], f);
+    });
+    const start = pts[0].clone();
+    return { start, pts: pts.map((p) => p.sub(start).toArray().map((v) => Math.round(v * 100) / 100)) };
+  }
+
+  // si editaron la curva, el camino la sigue (si la borraron, queda el ultimo)
+  function refreshPaths() {
+    const moving = entries().filter((e) => e.anim && e.anim.path);
+    if (!moving.length) return;
+    const curves = app.curves();
+    moving.forEach((e) => {
+      const curve = curves.find((c) => c.id === e.anim.path.id);
+      const fresh = curve && sampleCurve(curve, e.anim.path.rev);
+      if (fresh) e.anim.path.pts = fresh.pts;
+    });
+  }
+
   // ---- quieta <-> en el segundo t ----
   function unpose() {
+    unwind();
     posed.forEach(({ entry, rest }) => { if (app.sceneObjects.get(entry.id) === entry) write(entry.mesh, rest); });
     posed.clear();
     poses.forEach(({ entry, rest }) => { if (app.sceneObjects.get(entry.id) === entry) app.setPose(entry, rest); });
@@ -187,6 +333,8 @@ export function createAnimator(app) {
   }
 
   function pose() {
+    unwind();
+    refreshPaths();
     const list = roots();
     // primero los huesos (con la figura quieta) y despues se mueve entera
     list.forEach((root) => {
@@ -207,12 +355,15 @@ export function createAnimator(app) {
       if (hasMotion(state.entry.anim)) write(state.entry.mesh, evaluate(state.entry.anim, state.rest, time));
       state.shown = read(state.entry.mesh);
     });
+    wind();
   }
 
   // Lo que el usuario movio en este segundo queda como marca
   function capture() {
     if (!posed.size && !poses.size) return;
     if (playing) return;
+    const turning = spun.size > 0;
+    unwind();
     const put = (list, mark) => {
       const i = list.findIndex((k) => Math.abs(k.t - time) < SNAP);
       if (i >= 0) list[i] = { ...mark, t: list[i].t };
@@ -245,6 +396,7 @@ export function createAnimator(app) {
       state.shown = now;
       renderTrack();
     });
+    if (turning) wind();
   }
 
   function goto(t, keepPosed = false) {
@@ -264,7 +416,7 @@ export function createAnimator(app) {
   function play() {
     if (playing) return stop();
     capture();
-    if (!animated()) return app.showToast('Todavía no hay movimiento: toca 🦘 Saltar, o elige un segundo y mueve la figura.', 'info');
+    if (!animated()) return app.showToast('Todavía no hay movimiento: toca 🦘 Saltar o 🔁 Girar, o elige un segundo y mueve la figura.', 'info');
     if (time >= len - 0.02) time = 0;
     playing = true;
     last = performance.now();
@@ -282,6 +434,8 @@ export function createAnimator(app) {
       <span class="time" data-time>0.0 s</span>
       <label>Dura <select data-len><option value="3">3 s</option><option value="5" selected>5 s</option><option value="8">8 s</option><option value="12">12 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
       <button data-a="jump" class="main">🦘 Saltar</button>
+      <button data-a="spin" class="main" title="Vueltas de 360° a lo elegido">🔁 Girar</button>
+      <button data-a="path" class="main" title="Seguir un camino dibujado con curva">🛣️ Camino</button>
       <label data-rig>Movimiento <select data-move></select></label>
       <button data-a="delkey" title="Borrar la marca de este segundo">✕ Marca</button>
       <button data-a="clear" title="Quitar todo el movimiento de la figura elegida">Quitar animación</button>
@@ -298,6 +452,22 @@ export function createAnimator(app) {
       <label>Aplastón <input type="range" data-nobox data-j="squash" min="0" max="1" step="0.05"></label>
       <button data-a="face">Mirar hacia donde salta</button>
       <button data-a="nojump">Quitar salto</button>
+    </div>
+    <div class="row" data-pathrow>
+      <label>Camino <select data-curve></select></label>
+      <button data-a="draw">✏️ Dibujar otro</button>
+      <button data-a="quarter" title="Si no mira hacia donde avanza">↻ Girar la figura 90°</button>
+      <button data-a="back">↔ Partir del otro extremo</button>
+      <button data-a="nopath">Quitar camino</button>
+    </div>
+    <div class="row" data-spinrow>
+      <b data-spinname></b>
+      <select data-mode title="Cómo gira"><option value="spin">Vueltas solas</option><option value="roll">Rueda al avanzar</option></select>
+      <label data-speedrow>Velocidad <input type="range" data-nobox data-speed min="0.25" max="3" step="0.25"> <span data-speedtext></span></label>
+      <button data-a="reverse">↔ Al revés</button>
+      <label>Eje <select data-axis><option value="auto">Automático</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
+      <button data-a="twins"></button>
+      <button data-a="nospin">Quitar giro</button>
     </div>
     <div class="row grow" data-hint></div>`;
   app.wrap.appendChild(panel);
@@ -324,6 +494,11 @@ export function createAnimator(app) {
   line.frustumCulled = false;
   line.raycast = () => {};
   marks.add(line);
+  const road = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x6fd3ff, depthTest: false, transparent: true }));
+  road.renderOrder = 30;
+  road.frustumCulled = false;
+  road.raycast = () => {};
+  marks.add(road);
   const ballGeo = new THREE.SphereGeometry(1, 16, 12);
   const ball = (color) => {
     const m = new THREE.Mesh(ballGeo, new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true }));
@@ -356,10 +531,19 @@ export function createAnimator(app) {
 
   function drawGuide() {
     const root = open && !playing && !fromVideo ? actor() : null;
-    const j = root && root.anim && root.anim.jump;
-    marks.visible = !!j;
-    if (!j) return;
+    const j = root && root.anim && root.anim.jump, path = root && root.anim && root.anim.path;
+    marks.visible = !!(j || path);
+    road.visible = !!path;
+    line.visible = !!j;
+    if (!marks.visible) return;
     const foot = footOf(root), pts = [];
+    if (path) {
+      const state = posed.get(root.id), rest = state ? state.rest : restOf(root);
+      const from = foot.clone().add(new THREE.Vector3(rest.cx, 0, rest.cz));
+      road.geometry.dispose();
+      road.geometry = new THREE.BufferGeometry().setFromPoints(path.pts.map((p) => V(p).add(from)));
+    }
+    if (!j) { balls.forEach((b) => { b.visible = false; }); return; }
     for (let i = 0; i < j.pts.length - 1; i++) {
       for (let k = 0; k <= 24; k++) {
         const a = k / 24, p = V(j.pts[i]).lerp(V(j.pts[i + 1]), a).add(foot);
@@ -524,20 +708,87 @@ export function createAnimator(app) {
     panel.querySelector('[data-a=face]').classList.toggle('on', !!j.face);
   }
 
+  // Lo elegido y sus compañeras de giro (las que se pusieron juntas)
+  const picked = () => app.selectionIds().map((id) => app.sceneObjects.get(id)).filter((e) => e && !app.isLight(e.kind) && !['spline', 'camera'].includes(e.kind));
+  function spinSet() {
+    const chosen = picked().filter((e) => e.anim && e.anim.spin), groups = new Set(chosen.map((e) => e.anim.spin.g));
+    return { chosen, all: spinners().filter((e) => groups.has(e.anim.spin.g)) };
+  }
+  // otras piezas con el mismo nombre de pila ("Rueda ...") en el mismo grupo
+  const word = (e) => app.nameOf(e).trim().split(/[\s_.(]+/)[0].toLowerCase();
+  function twinsOf(e) {
+    if (e.parentId == null) return [];
+    return entries().filter((x) => x.id !== e.id && x.parentId === e.parentId && word(x) === word(e) && !(x.anim && x.anim.spin) && !app.follows(x));
+  }
+
+  function syncSpinRow() {
+    const { chosen, all } = spinSet();
+    panel.querySelector('[data-spinrow]').style.display = chosen.length ? '' : 'none';
+    if (!chosen.length) return;
+    const first = chosen[0], spin = first.anim.spin;
+    panel.querySelector('[data-spinname]').textContent = all.length > 1 ? `Giran ${all.length} piezas` : 'Gira: ' + app.nameOf(first);
+    panel.querySelector('[data-mode]').value = spin.mode;
+    panel.querySelector('[data-axis]').value = spin.axis;
+    panel.querySelector('[data-speed]').value = spin.speed;
+    panel.querySelector('[data-speedtext]').textContent = `${spin.speed} ${spin.speed === 1 ? 'vuelta' : 'vueltas'} por s`;
+    panel.querySelector('[data-speedrow]').style.display = spin.mode === 'spin' ? '' : 'none';
+    panel.querySelector('[data-a=reverse]').classList.toggle('on', spin.dir < 0);
+    const more = twinsOf(first).length;
+    const twins = panel.querySelector('[data-a=twins]');
+    twins.style.display = more ? '' : 'none';
+    twins.textContent = `＋ Las otras «${app.nameOf(first).trim().split(/[\s_.(]+/)[0]}» (${more})`;
+  }
+
+  function changeSpin(change) {
+    stop();
+    capture();
+    goto(0);
+    spinSet().all.forEach((e) => change(e.anim.spin, e));
+    app.save();
+    sync();
+  }
+
+  function addSpin() {
+    stop();
+    capture();
+    goto(0);
+    const list = picked();
+    if (!list.length) return app.showToast('Primero toca la pieza que va a girar (una rueda, por ejemplo).', 'info');
+    if (list.every((e) => e.anim && e.anim.spin)) return play();
+    const g = 1 + spinners().reduce((m, e) => Math.max(m, e.anim.spin.g || 0), 0);
+    list.forEach((e) => {
+      if (e.anim && e.anim.spin) return;
+      const anim = e.anim || (e.anim = { keys: [] });
+      anim.len = len;
+      // si la figura ya avanza, la rueda rueda con ella
+      anim.spin = { mode: e.parentId != null && hasMotion(rootOf(e).anim) ? 'roll' : 'spin', speed: 1, dir: 1, axis: 'auto', g };
+    });
+    app.save();
+    sync();
+    play();
+  }
+
+  panel.querySelector('[data-mode]').addEventListener('change', (ev) => changeSpin((s) => { s.mode = ev.target.value; }));
+  panel.querySelector('[data-axis]').addEventListener('change', (ev) => changeSpin((s) => { s.axis = ev.target.value; }));
+  panel.querySelector('[data-speed]').addEventListener('change', (ev) => changeSpin((s) => { s.speed = +ev.target.value; }));
+
   let lastActor = null;
   function sync() {
     if (!open) return;
     const root = actor(), body = root && bodyOf(root), j = root && root.anim && root.anim.jump;
     lastActor = app.selectedId();
     syncJumpRow();
+    syncPathRow();
+    syncSpinRow();
     panel.querySelector('[data-rig]').style.display = body ? '' : 'none';
     if (body) {
       const names = app.moveNames(body);
       moveSel.replaceChildren(new Option('El mío (marcas)', ''), ...names.map((n) => new Option(n, n)));
       moveSel.value = (root.anim && root.anim.move) || '';
     }
-    panel.querySelector('[data-a=clear]').style.display = root && (hasMotion(root.anim) || keyLists(root).some((l) => l.length)) ? '' : 'none';
+    panel.querySelector('[data-a=clear]').style.display = root && (hasMotion(root.anim) || keyLists(root).some((l) => l.length) || subtree(root).some((e) => e.anim && e.anim.spin)) ? '' : 'none';
     hint.textContent = !root ? 'Toca la figura que quieres mover.'
+      : root.anim && root.anim.path ? (subtree(root).some((e) => e.anim && e.anim.spin) ? 'Toca ▶ Ver. Si mira hacia el lado equivocado, usa ↻ Girar la figura 90°.' : 'Para que las ruedas rueden: toca una rueda y 🔁 Girar.')
       : j ? 'Arrastra los puntos naranjos (dónde cae) y los celestes (qué tan alto).'
       : time === 0 ? '1) Toca un segundo en la línea. 2) Mueve o gira la figura. 3DPro rellena el resto. O toca 🦘 Saltar.'
       : 'Mueve o gira la figura: queda marcado en este segundo.';
@@ -545,6 +796,121 @@ export function createAnimator(app) {
     app.wrap.style.setProperty('--anim-h', panel.offsetHeight + 16 + 'px');
     document.body.style.setProperty('--anim-h', panel.offsetHeight + 16 + 'px');
   }
+
+  // ---------------------------------------------------------------- camino (panel)
+  let drawing = null; // { id de la figura, curvas que ya habia }
+
+  // Deja la figura quieta en la partida del camino, mirando hacia donde sale
+  function place(root, curve, reverse) {
+    const road = sampleCurve(curve, reverse);
+    if (!road) return false;
+    const anim = root.anim || (root.anim = { keys: [] });
+    const old = anim.path;
+    delete anim.path;
+    const box = app.worldBox(root), mid = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3());
+    const headOf = (pts) => Math.atan2(pts[4][0], pts[4][2]);
+    let turn;
+    if (old) turn = headOf(road.pts) - headOf(old.pts); // sigue mirando igual respecto del camino
+    else {
+      // el lado largo queda a lo largo del camino, girando lo menos posible
+      const long = size.x > size.z ? Math.PI / 2 : 0, gap = headOf(road.pts) - long;
+      turn = Math.atan2(Math.sin(gap), Math.cos(gap));
+      if (turn > Math.PI / 2) turn -= Math.PI;
+      if (turn < -Math.PI / 2) turn += Math.PI;
+    }
+    spin90(root, mid, turn);
+    root.mesh.position.x += road.start.x - mid.x;
+    root.mesh.position.z += road.start.z - mid.z;
+    root.mesh.updateMatrixWorld(true);
+    anim.len = len;
+    anim.path = { id: curve.id, pts: road.pts, rev: !!reverse };
+    return true;
+  }
+
+  // gira la figura quieta alrededor de la vertical que pasa por `mid`
+  function spin90(root, mid, angle) {
+    const turn = new THREE.Quaternion().setFromAxisAngle(UP, angle);
+    root.mesh.position.sub(mid).applyQuaternion(turn).add(mid);
+    root.mesh.quaternion.premultiply(turn);
+    root.mesh.updateMatrixWorld(true);
+  }
+
+  function attach(root, curve) {
+    if (len < 8) setLength(8);
+    delete (root.anim || {}).path;
+    if (!place(root, curve, false)) return app.showToast('Esa curva es muy corta para ser un camino.', 'info');
+    // las ruedas que ya giraban pasan a rodar
+    subtree(root).forEach((e) => { if (e !== root && e.anim && e.anim.spin) e.anim.spin.mode = 'roll'; });
+    app.save();
+    app.select(root.id);
+    frameRoad(root);
+    sync();
+    play();
+  }
+
+  function frameRoad(root) {
+    const box = app.worldBox(root), path = box.clone();
+    root.anim.path.pts.forEach((p) => path.union(box.clone().translate(V(p))));
+    app.frame(path);
+  }
+
+  function draw(root) {
+    drawing = { id: root.id, known: new Set(app.curves().map((c) => c.id)) };
+    panel.classList.remove('on');
+    app.drawPath();
+    app.showToast('Dibuja el camino visto desde arriba y termina la curva: la figura la sigue sola.', 'info');
+  }
+
+  function addPath() {
+    stop();
+    capture();
+    goto(0);
+    const root = actorForJump();
+    if (!root) return app.showToast('Primero toca la figura que va a andar.', 'info');
+    if (root.anim && root.anim.path) return play();
+    const curves = app.curves().filter((c) => rootOf(c.entry) !== root);
+    if (!curves.length) return draw(root);
+    attach(root, curves[curves.length - 1]);
+  }
+
+  // mientras se dibuja: en cuanto aparece la curva nueva, se le pone
+  function watchDrawing() {
+    if (!drawing) return;
+    const curve = app.curves().find((c) => !drawing.known.has(c.id));
+    const stillDrawing = app.editing();
+    if (!curve && stillDrawing) return;
+    const root = app.sceneObjects.get(drawing.id);
+    drawing = null;
+    panel.classList.add('on');
+    app.endDraw();
+    if (curve && root) attach(root, curve);
+    else sync();
+  }
+
+  function editPath(change) {
+    const root = actor();
+    if (!root || !root.anim || !root.anim.path) return;
+    stop();
+    capture();
+    goto(0);
+    change(root, root.anim.path, app.curves());
+    app.save();
+    sync();
+  }
+
+  function syncPathRow() {
+    const root = actor(), path = root && root.anim && root.anim.path;
+    panel.querySelector('[data-pathrow]').style.display = path ? '' : 'none';
+    if (!path) return;
+    const sel = panel.querySelector('[data-curve]');
+    sel.replaceChildren(...app.curves().map((c) => new Option(c.name, c.id)));
+    sel.value = String(path.id);
+  }
+
+  panel.querySelector('[data-curve]').addEventListener('change', (ev) => editPath((root, path, curves) => {
+    const curve = curves.find((c) => String(c.id) === ev.target.value);
+    if (curve) place(root, curve, false);
+  }));
 
   // Junta lo elegido en una sola figura si son varias piezas sueltas
   function actorForJump() {
@@ -618,6 +984,32 @@ export function createAnimator(app) {
     if (a === 'play') play();
     else if (a === 'start') { stop(); capture(); goto(0); sync(); }
     else if (a === 'jump') addJump();
+    else if (a === 'spin') addSpin();
+    else if (a === 'path') addPath();
+    else if (a === 'draw') { stop(); capture(); goto(0); const root = actor(); if (root) draw(root); }
+    else if (a === 'quarter') editPath((root) => { spin90(root, app.worldBox(root).getCenter(new THREE.Vector3()), Math.PI / 2); });
+    else if (a === 'back') editPath((root, path, curves) => {
+      const curve = curves.find((c) => c.id === path.id);
+      if (curve) place(root, curve, !path.rev);
+    });
+    else if (a === 'nopath') editPath((root) => { delete root.anim.path; });
+    else if (a === 'reverse') changeSpin((s) => { s.dir = -s.dir; });
+    else if (a === 'nospin') changeSpin((s, x) => { delete x.anim.spin; });
+    else if (a === 'twins') {
+      stop();
+      capture();
+      goto(0);
+      const first = spinSet().chosen[0];
+      if (!first) return;
+      twinsOf(first).forEach((x) => {
+        const anim = x.anim || (x.anim = { keys: [] });
+        anim.len = len;
+        anim.spin = { ...first.anim.spin };
+      });
+      app.save();
+      sync();
+      play();
+    }
     else if (a === 'close') close();
     else if (a === 'more') editJump((j, root) => {
       const n = j.pts.length, A = j.pts[n - 1], B = j.pts[n - 2], foot = footOf(root);
@@ -701,6 +1093,7 @@ export function createAnimator(app) {
   }, { capture: true });
 
   function close() {
+    drawing = null;
     stop();
     capture();
     goto(0);
@@ -733,36 +1126,56 @@ export function createAnimator(app) {
     goto(0);
     const total = sceneLength() || len, n = Math.max(1, Math.round(total * FPS));
     const times = Array.from({ length: n + 1 }, (_, i) => (total * i) / n);
-    const units = roots().filter((r) => hasMotion(r.anim) || bodyOf(r)).map((root) => {
+    // con huesos: lo que se mueve la figura entera y su pose en cada cuadro
+    const units = roots().filter((r) => bodyOf(r)).map((root) => {
       const body = bodyOf(root);
       const rest = restOf(root);
-      const poseList = body ? times.map((t) => poseAt(body, root, t) || app.getPose(body)) : null;
-      const posesMove = !!poseList && poseList.some((p) => JSON.stringify(p) !== JSON.stringify(poseList[0]));
-      if (!hasMotion(root.anim) && !posesMove) return null;
+      const poseList = times.map((t) => poseAt(body, root, t) || app.getPose(body));
+      if (!hasMotion(root.anim) && poseList.every((p) => JSON.stringify(p) === JSON.stringify(poseList[0]))) return null;
       root.mesh.updateWorldMatrix(true, true);
       const inverse = root.mesh.matrixWorld.clone().invert();
-      const box = app.worldBox(root), pivot = box.getCenter(new THREE.Vector3());
-      pivot.y = box.min.y;
       const deltas = times.map((t) => {
         if (!hasMotion(root.anim)) return new THREE.Matrix4();
         const v = evaluate(root.anim, rest, t);
         return new THREE.Matrix4().compose(v.p, v.q, v.s).premultiply(root.mesh.parent.matrixWorld).multiply(inverse);
       });
-      return { root, body, pivot, deltas, poses: poseList };
+      return { root, body, deltas, poses: poseList };
     }).filter(Boolean);
-    const motionOf = (unit) => ({
-      pivot: unit.pivot.toArray(),
-      frames: unit.deltas.map((D, i) => {
-        const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
-        D.decompose(p, q, s);
-        return { t: times[i], p: unit.pivot.clone().applyMatrix4(D).sub(unit.pivot).toArray(), q: q.toArray(), s: s.toArray() };
-      })
+
+    // lo demas: se pone la escena en cada cuadro y se mira donde quedo cada malla
+    const meshes = entries().filter((e) => e.mesh.isMesh);
+    const still = meshes.map((e) => { e.mesh.updateWorldMatrix(true, false); return e.mesh.matrixWorld.clone(); });
+    const tracks = meshes.map((e) => {
+      // gira sobre el centro de lo que gira; si no, desde el apoyo de la figura
+      let owner = e;
+      while (owner && !(owner.anim && owner.anim.spin)) owner = app.sceneObjects.get(owner.parentId);
+      let pivot;
+      if (owner) pivot = localBox(owner).getCenter(new THREE.Vector3()).applyMatrix4(owner.mesh.matrixWorld);
+      else {
+        const box = app.worldBox(rootOf(e));
+        pivot = box.getCenter(new THREE.Vector3());
+        pivot.y = box.min.y;
+      }
+      return { pivot, frames: [], moved: false };
     });
+    const D = new THREE.Matrix4();
+    times.forEach((t) => {
+      time = t;
+      pose();
+      meshes.forEach((e, i) => {
+        e.mesh.updateWorldMatrix(true, false);
+        D.copy(still[i]).invert().premultiply(e.mesh.matrixWorld);
+        const track = tracks[i], p = new THREE.Vector3(), q = new THREE.Quaternion(), k = new THREE.Vector3();
+        D.decompose(p, q, k);
+        const at = track.pivot.clone().applyMatrix4(D).sub(track.pivot);
+        if (at.length() > 1e-3 || Math.abs(q.w) < 0.999999 || k.distanceTo(new THREE.Vector3(1, 1, 1)) > 1e-4) track.moved = true;
+        track.frames.push({ t, p: at.toArray(), q: q.toArray(), s: k.toArray() });
+      });
+    });
+    time = 0;
+    unpose();
     const motions = new Map();
-    units.forEach((unit) => {
-      const m = motionOf(unit);
-      subtree(unit.root).forEach((e) => motions.set(e.id, m));
-    });
+    meshes.forEach((e, i) => { if (tracks[i].moved) motions.set(e.id, { pivot: tracks[i].pivot.toArray(), frames: tracks[i].frames }); });
     // los mechones dibujados van con la pieza donde nacen
     entries().forEach((e) => { if (e.kind === 'hair' && !motions.has(e.id) && motions.has(e.hairHost)) motions.set(e.id, motions.get(e.hairHost)); });
     return { motions, times, unitOf: (body) => units.find((u) => u.body === body) || null };
@@ -777,13 +1190,14 @@ export function createAnimator(app) {
     stop,
     // antes de guardar la escena: dejarla quieta; devuelve como volver
     suspend() {
-      if (!posed.size && !poses.size) return null;
+      if (!posed.size && !poses.size && !spun.size) return null;
       capture();
       unpose();
       return pose;
     },
     // la escena se va a rehacer (deshacer, abrir): lo puesto ya no sirve
     drop() {
+      spun.clear();
       posed.clear();
       poses.clear();
     },
@@ -797,6 +1211,7 @@ export function createAnimator(app) {
     // cada cuadro, antes de dibujar
     tick() {
       if (!open) return;
+      watchDrawing();
       if (app.editing()) { if (time || playing) { playing = false; playBtn.textContent = '▶ Ver'; goto(0); } marks.visible = false; return; }
       if (playing) {
         const now = performance.now();
