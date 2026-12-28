@@ -182,6 +182,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       };
       track(first, 'translation', clip.frames.flatMap(f => fitPoint(f.root)), 'VEC3');
       rig.bones.forEach((_, i) => track(first + i, 'rotation', clip.frames.flatMap(f => f.q[i]), 'VEC4'));
+      if (clip.frames[0].s) track(first, 'scale', clip.frames.flatMap(f => f.s), 'VEC3');
       animations.push({ name: clip.name, samplers, channels });
     });
     skinCache.set(rig, skins.length - 1);
@@ -489,6 +490,7 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
       };
       track('translation', motion.frames.flatMap(f => fitPoint(motion.pivot.map((v, k) => v + f.p[k]))), 'VEC3');
       track('rotation', motion.frames.flatMap(f => f.q), 'VEC4');
+      if (motion.frames[0].s) track('scale', motion.frames.flatMap(f => f.s), 'VEC3');
     }
     nodes.push(node);
     roots.push(nodes.length - 1);
@@ -511,7 +513,16 @@ export function exportSceneToGLBBinary(sceneObjects, options = {}) {
     buffers: [{ byteLength: binOffset }]
   };
   if (skins.length > 0) gltf.skins = skins;
-  if (assembly.channels.length > 0) animations.push(assembly);
+  if (assembly.channels.length > 0) {
+    assembly.name = options.motionName || assembly.name;
+    // con huesos, las piezas sueltas van en la misma animacion del mono
+    const same = animations.find(a => a.name === assembly.name);
+    if (same) {
+      const first = same.samplers.length;
+      same.samplers.push(...assembly.samplers);
+      same.channels.push(...assembly.channels.map(c => ({ ...c, sampler: c.sampler + first })));
+    } else animations.push(assembly);
+  }
   if (animations.length > 0) gltf.animations = animations;
   if (images.length > 0) gltf.images = images;
   if (textures.length > 0) gltf.textures = textures;

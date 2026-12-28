@@ -37,6 +37,7 @@ import { faces, inFront, tiltedFaces, overFace } from './vendor/SnapFaces.js';
 import { SPLINE_PRESETS, resolveSplineParams, generateSplinePresetData, sampleMeshClonerAnchors } from './vendor/SplinePresets.js';
 import { measureCorners, layoutCorners } from './vendor/CornerCloner.js';
 import { createAssembly } from './vendor/Assembly.js';
+import { createAnimator } from './vendor/Animate.js';
 import { createCameraTour } from './vendor/CameraTour.js';
 import { createCameras, buildCamera, CAMERA_DEFAULTS } from './vendor/Cameras.js';
 import { createHardware, buildHardwareGeometry } from './vendor/Hardware.js';
@@ -54,7 +55,7 @@ import {
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
 import {
-  MOVES, MY_MOVE, clipFrames, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
+  MOVES, MY_MOVE, clipFrames, moveDuration, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
 } from './vendor/RigMode.js';
 import { SculptMesh } from './vendor/Sculpt.js';
@@ -381,6 +382,7 @@ const sceneObjects = new Map(); // id -> { id, kind, mesh, visible }
 let partFX = null; // efectos por pieza y de ambiente (vendor/PartFX.js)
 let softbody = null; // tela y cuerda que caen (vendor/Softbody.js)
 let fur = null; // pelaje de peluche (vendor/Fur.js)
+let animation = null; // linea de tiempo (vendor/Animate.js)
 let objIdCounter = 1;
 let selectedId = null;
 let toolMode = 'translate'; // 'translate' | 'rotate' | 'scale' | 'sculpt'
@@ -7813,7 +7815,10 @@ let historyIndex = -1;
 function snapshotScene() {
   stopRigPlay(); // que no se guarde un cuadro del medio del movimiento
   fur?.follow(); // los mechones ya en su lugar junto a su pieza
-  return Array.from(sceneObjects.values()).map(snapshotEntry);
+  const back = animation?.suspend(); // se guarda la figura quieta, no un cuadro del medio
+  const out = Array.from(sceneObjects.values()).map(snapshotEntry);
+  back?.();
+  return out;
 }
 
 // Convierte UNA figura de sceneObjects a un objeto plano (JSON-friendly),
@@ -7833,6 +7838,7 @@ function snapshotEntry(e) {
       bevelLook: e.bevelLook ? { ...e.bevelLook } : null,
       sideLook: e.sideLook ? { ...e.sideLook } : null,
       asm: e.asm ? { ...e.asm } : null,
+      anim: e.anim ? JSON.parse(JSON.stringify(e.anim)) : null,
       sim: e.sim ? JSON.parse(JSON.stringify(e.sim)) : null,
       tour: e.tour ? { ...e.tour } : null,
       cam: e.cam ? { ...e.cam } : null,
@@ -8193,6 +8199,7 @@ function buildEntryFromSnapshot(s) {
     textReverseDirection: !!s.textReverseDirection,
     textTiltDeg: s.textTiltDeg != null ? s.textTiltDeg : undefined
   };
+  if (s.anim) entry.anim = JSON.parse(JSON.stringify(s.anim));
   if (s.bevelType) entry.bevelType = s.bevelType;
   if (s.bevelSeg) entry.bevelSeg = s.bevelSeg;
   if (s.bevelLook) entry.bevelLook = { ...s.bevelLook };
@@ -8230,6 +8237,7 @@ function rebuildSceneFrom(snap) {
   clearEditOverlays();
   stopRigPlay();
   rigEntryId = null;
+  animation?.drop();
   sceneObjects.forEach(e => { scene.remove(e.mesh); disposeEntry(e); });
   sceneObjects.clear();
   hairGroupId = null;
@@ -8253,6 +8261,7 @@ function rebuildSceneFrom(snap) {
   sceneObjects.forEach(e => { if (isGenerator(e)) e._sig = sourceSignature(generatorSourceId(e)); });
   selectObject(null);
   assembly.refresh();
+  animation?.refresh();
 }
 
 function restoreSnapshot(snap) {
@@ -8341,6 +8350,11 @@ function remapJoints(oldToNew) {
 }
 
 function deepCloneSubtree(rootId, copied) {
+  const back = animation?.suspend(); // se copia la figura quieta
+  try { return cloneSubtree(rootId, copied); } finally { back?.(); }
+}
+
+function cloneSubtree(rootId, copied) {
   const ids = getSubtreeIds(rootId);
   const oldToNew = new Map();
 
@@ -8620,6 +8634,7 @@ document.getElementById('flipHBtn').addEventListener('click', () => flipSelectio
 document.getElementById('flipVBtn').addEventListener('click', () => flipSelection(false));
 
 function pushHistory() {
+  animation?.capture(); // lo movido con la linea de tiempo abierta queda como marca
   stopRigPlay();
   dropStaleRigs();
   openings.sync(); // cada puerta o ventana bien metida en su muro
@@ -8981,7 +8996,7 @@ function takePhoto() {
   selectObject(null);
   const hidden = [];
   const hide = o => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
-  [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts].forEach(hide);
+  [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts, animation?.marks].forEach(hide);
   sceneObjects.forEach(e => {
     if (e.kind === 'spline' || e.kind === 'camera') hide(e.mesh);
     // Luces y nulos: se esconde su dibujo, no la luz ni las piezas de adentro
@@ -9130,13 +9145,17 @@ function exportToGLB(...args) { return openings.withHoles(() => hardware.withHol
 function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
   rigExportCache.clear();
+  animExport = motions ? null : animation?.exportMotions() || null; // el movimiento de la linea de tiempo
+  const moves = motions || animExport?.motions || null;
   const shown = [...objects].filter(([, e]) => !isBoolOperand(e) && e.kind !== 'camera');
   const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown), ...fur.exportEntries(shown)]), {
     getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : e.kind === 'fur' ? 'Pelo de ' + getOutlinerDisplayName(e.host) : getOutlinerDisplayName(e),
     isLightKind,
     getSkin: (e) => e.kind === 'fur' ? fur.exportSkin(e) : stickerSkinForExport(e),
-    getMotion: motions && ((e) => motions.get(e.host ? e.host.id : e.id))
+    getMotion: moves && ((e) => moves.get(e.host ? e.host.id : e.id)),
+    motionName: animExport ? 'Animación' : 'Armado'
   });
+  animExport = null;
   if (!exportedCount) {
     showToast('No hay objetos visibles para exportar a GLB.', 'info');
     return;
@@ -13142,6 +13161,7 @@ document.getElementById('rigExitBtn').addEventListener('click', () => setMode(la
 // Lo que necesita el exportador GLB para una figura que se mueve con huesos
 // (el cuerpo, o una pieza suelta pegada a un hueso). null = figura normal.
 const rigExportCache = new Map();
+let animExport = null; // lo que se movio en la linea de tiempo, mientras se exporta
 function rigSkinForExport(entry) {
   let owner = entry._rig ? entry : null, bone = -1, unit = null;
   if (!owner) {
@@ -13179,6 +13199,20 @@ function rigSkinForExport(entry) {
     if (rigged.keys.length > 1) clips.push({ name: MY_MOVE, frames: clipFrames(rigged).map(f => frame(f.t, f.pose)) });
     const now = rigPoseBody(owner);
     if (!isRestPose(now)) clips.push({ name: 'Mi pose', frames: [frame(0, now), frame(1, now)] });
+    // la linea de tiempo: la pose de cada cuadro y la figura entera en su lugar (va primera)
+    const unit = animExport && animExport.unitOf(owner);
+    if (unit) {
+      const s = rigScaleOf(owner).toArray(), top = Math.max(0, bones.findIndex(b => !b.parent));
+      const move = new THREE.Vector3(), rot = new THREE.Quaternion(), size = new THREE.Vector3();
+      clips.unshift({ name: 'Animación', frames: animExport.times.map((t, i) => {
+        const pose = unit.poses[i], f = frame(t, { q: pose.q, p: pose.p.map((x, k) => x * s[k]) });
+        unit.deltas[i].decompose(move, rot, size);
+        f.root = new THREE.Vector3().fromArray(f.root).applyMatrix4(unit.deltas[i]).toArray();
+        f.q[top] = rot.clone().multiply(new THREE.Quaternion().fromArray(f.q[top])).toArray();
+        f.s = size.toArray();
+        return f;
+      }) });
+    }
     rigExportCache.set(owner.id, { bones: bones.map(b => ({ name: prefix + b.bone, parent: bones.findIndex(q => q.key === b.parent), pos: world(b.pos) })), clips });
   }
   const rig = rigExportCache.get(owner.id);
@@ -14568,6 +14602,7 @@ function animate() {
   nav.step();
   orbit.update();
   tickRig();
+  animation?.tick();
   if (sculptDragging) sculptStep();
   if (hairDragging && pendingHairPoint) {
     const p = nextHairPoint(pendingHairPoint.clientX, pendingHairPoint.clientY);
@@ -14680,7 +14715,7 @@ function animate() {
 function hideEditorMarks() {
   const hidden = [];
   const hide = o => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
-  [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts].forEach(hide);
+  [grid, fineGrid, transformHelper, handleGroup, dashedGuideLine, snapGuideMesh, snapPlaneMesh, axisGuideGroup, rigOverlay, boolGhosts, animation?.marks].forEach(hide);
   sceneObjects.forEach(e => {
     if (e.kind === 'spline' || e.kind === 'camera') hide(e.mesh);
     else if (e.kind === 'null' || isLightKind(e.kind)) e.mesh.children.forEach(c => { if (c.isLineSegments || (c.isMesh && c.renderOrder === 999)) hide(c); });
@@ -14832,6 +14867,112 @@ const assembly = createAssembly({
   save: () => pushHistory(),
   exportGLB: (motions) => exportToGLB(sceneObjects, `armado-${Date.now()}`, motions),
   showToast
+});
+
+// LINEA DE TIEMPO (vendor/Animate.js)
+const rigNames = body => [...(body.rig.keys.length > 1 ? [MY_MOVE] : []), ...(isHuman(body.rig.bones) ? MOVES.map(m => m[0]) : [])];
+// punto de la pantalla -> rayo de la vista donde se trabaja
+function viewRay(clientX, clientY) {
+  const { cam, rect } = activeView(), box = wrap.getBoundingClientRect();
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2((clientX - box.left - rect.x) / rect.w * 2 - 1, 1 - (clientY - box.top - rect.y) / rect.h * 2), cam);
+  return ray.ray;
+}
+animation = createAnimator({
+  scene, sceneObjects, wrap,
+  canvas: renderer.domElement,
+  bar: document.querySelector('#viewportControls .vp-overlay-bar'),
+  selectedId: () => selectedId,
+  selectionIds: () => Array.from(selectionIds()),
+  select: id => selectMany([id]),
+  // las que ya siguen solas a otra pieza no llevan marcas propias
+  follows: e => e.isMirrorOf != null || (e.kind === 'hair' && sceneObjects.has(e.hairHost)) || (e.kind === 'text' && e.textSplineTargetId != null),
+  subtreeIds: getSubtreeIds,
+  worldBox: e => entryWorldBox(e),
+  isLight: isLightKind,
+  getPose: body => clonePose(body.rig.pose || emptyPose()),
+  setPose(body, pose) { body.rig.pose = clonePose(pose); applyRigPose(body); },
+  movePose(body, name, t) {
+    const s = rigScaleOf(body).toArray(), pose = clonePose(movePose(rigBody(body), name, t));
+    pose.p = pose.p.map((x, k) => x / (s[k] || 1));
+    return pose;
+  },
+  moveSeconds: (body, name) => moveDuration(rigBody(body), name),
+  moveNames: rigNames,
+  group(ids) {
+    const id = createGroupFromIds(ids);
+    if (id != null) { renderLayerList(); pushHistory(); }
+    return id;
+  },
+  editing: () => ['edit', 'sculpt', 'spline'].includes(toolMode),
+  holdView(on) { orbit.enabled = !on; },
+  mmPerPx: point => mmPerPixelAt(point),
+  screenRight: () => new THREE.Vector3().setFromMatrixColumn(activeView().cam.matrixWorld, 0),
+  screenOf(point) {
+    const { cam, rect } = activeView(), box = wrap.getBoundingClientRect();
+    const v = point.clone().project(cam);
+    if (v.z < -1 || v.z > 1) return null;
+    return { x: box.left + rect.x + (v.x + 1) / 2 * rect.w, y: box.top + rect.y + (1 - v.y) / 2 * rect.h };
+  },
+  // donde cae el dedo, a la altura y (en vistas de frente o de lado, a la misma hondura)
+  onFloor(clientX, clientY, y, near) {
+    const ray = viewRay(clientX, clientY);
+    if (Math.abs(ray.direction.y) > 0.15) {
+      const k = (y - ray.origin.y) / ray.direction.y;
+      return ray.origin.clone().addScaledVector(ray.direction, k);
+    }
+    const p = ray.origin.clone().addScaledVector(ray.direction, near.clone().sub(ray.origin).dot(ray.direction));
+    p.y = y;
+    return p;
+  },
+  // altura donde apoyarse: encima de otra pieza si hay una; si no, el piso
+  heightUnder(point, root, foot) {
+    const own = new Set(getSubtreeIds(root.id));
+    const solids = Array.from(sceneObjects.values())
+      .filter(e => !own.has(e.id) && e.visible && e.mesh.isMesh && !['spline', 'camera', 'null', 'hair', 'decal'].includes(e.kind) && !isLightKind(e.kind) && !isAncestorHidden(e))
+      .map(e => { e.mesh.updateWorldMatrix(true, false); return e.mesh; });
+    const down = (x, z, from) => {
+      const hit = new THREE.Raycaster(new THREE.Vector3(x, from, z), new THREE.Vector3(0, -1, 0)).intersectObjects(solids, false)[0];
+      return hit ? hit.point.y : null;
+    };
+    const top = down(point.x, point.z, 1e5);
+    if (top != null) return top;
+    const under = down(foot.x, foot.z, foot.y + 1);
+    const resting = Math.abs(foot.y) < 2 || (under != null && foot.y - under < 2);
+    return resting ? 0 : foot.y;
+  },
+  closeOthers() { assembly.close(); tour.close(); },
+  // aleja la vista (sin girarla) hasta que la caja quepa; en 4 vistas no se toca
+  frame(box) {
+    if (fourViewMode || activeCamera !== perspCam) return;
+    const sphere = box.getBoundingSphere(new THREE.Sphere()), back = perspCam.position.clone().sub(orbit.target);
+    const half = THREE.MathUtils.degToRad(perspCam.fov) / 2;
+    const covered = Math.min(0.4, 200 / (wrap.clientHeight || 1)); // lo que tapa el panel de abajo
+    const need = sphere.radius / Math.sin(Math.atan(Math.tan(half) * Math.min(1 - covered, perspCam.aspect * 0.8))) * 1.1;
+    const far = Math.max(need, back.length());
+    // se mira un poco mas abajo para que la figura quede sobre el panel
+    const up = new THREE.Vector3().setFromMatrixColumn(perspCam.matrixWorld, 1);
+    orbit.target.copy(sphere.center).addScaledVector(up, -far * Math.tan(half) * covered);
+    perspCam.position.copy(orbit.target).add(back.setLength(far));
+  },
+  refresh() {
+    if (selectedId == null || !sceneObjects.has(selectedId)) return;
+    updateTransformInputs();
+    updateHandles(selectedId);
+  },
+  save: () => pushHistory(),
+  saveVideo({ seconds }) {
+    selectMany([]);
+    const view = perspCam.clone();
+    saveVideo({ seconds, newCamera: () => view, cameraAt() {} });
+  },
+  exportGLB: () => exportToGLB(),
+  showToast
+});
+// Armar y Recorrido usan el mismo lugar de abajo
+document.querySelector('#viewportControls .vp-overlay-bar').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (b && /^(Armar|Recorrido)/.test(b.textContent.trim())) animation.close();
 });
 
 // ROSCA (vendor/Thread.js): la pieza pasa a 'thread' y recuerda como era
@@ -15258,6 +15399,7 @@ const videoOut = initVideoOut({
     renderer.setViewport(0, 0, width, height);
   },
   end() {
+    animation?.videoEnd();
     videoHidden.forEach(o => { o.visible = true; });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(wrap.clientWidth, wrap.clientHeight);
@@ -15272,6 +15414,7 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
     seconds, width, height, name: '3dpro-video', song: partFX.song(),
     frame(t, dt) {
       cameraAt(t, camera);
+      animation?.videoFrame(t);
       looks.tick();
       assembly.apply();
       fur.update();
