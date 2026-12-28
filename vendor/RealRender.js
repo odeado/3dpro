@@ -3,6 +3,7 @@
 // tocar la escena de trabajo. main.js entrega lo que necesita en initRealRender().
 import * as THREE from './three.module.js';
 import { createCleaner } from './CleanRender.js';
+import { blenderState, openBlender, sendScene, blenderFrame, stopBlender, blenderRestarting } from './BlenderLink.js';
 
 const PREF_KEY = '3dpro-render';
 const FPS = 30;
@@ -12,11 +13,15 @@ const QUALITY = {
   video: [[16, 'Borrador (16 pasadas)'], [32, 'Rápida (32 pasadas)'], [48, 'Buena (48 pasadas)'], [128, 'Muy buena (128 pasadas)'], [400, 'Máxima (400 pasadas)']],
 };
 
+// Con Blender: cuantas pasadas son cada calidad de arriba (las limpia el mismo)
+const BLENDER_PASSES = { 30: 64, 100: 256, 500: 1024, 16: 16, 32: 32, 48: 64, 128: 128, 400: 400 };
+const BLENDER_USED = '3dpro-blender-usado';
+
 const CSS = `
 #rrRoot { position:fixed; inset:0; z-index:10000; display:none; background:#17181a; color:#ddd; font:13px system-ui,sans-serif; }
 #rrRoot.open { display:flex; }
 #rrView { flex:1; min-width:0; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px; }
-#rrView canvas { max-width:100%; max-height:100%; background:#000; box-shadow:0 4px 30px rgba(0,0,0,.6); }
+#rrView canvas { max-width:100%; max-height:100%; object-fit:contain; background:none; }
 #rrSide { width:270px; flex:none; overflow-y:auto; padding:12px; background:#232326; border-left:1px solid #3a3a3f; display:flex; flex-direction:column; gap:10px; }
 #rrSide label { display:flex; flex-direction:column; gap:3px; }
 #rrSide label.row { flex-direction:row; align-items:center; gap:7px; }
@@ -225,6 +230,7 @@ export function initRealRender(ctx) {
     <div id="rrView"></div>
     <div id="rrSide">
       <div class="head"><span data-a="title">✨ Render</span><button data-a="close" title="Cerrar (Esc)">✕</button></div>
+      <label data-a="motorRow">Quién lo calcula <select data-a="motor"><option value="web">3DPro (en el navegador)</option><option value="blender">Blender (usa toda la tarjeta)</option></select></label>
       <label>Tamaño <select data-a="size"></select></label>
       <label>Calidad <select data-a="quality"></select></label>
       <label>Claridad <input type="range" data-a="bright" data-nobox min="-200" max="200" step="5"></label>
@@ -250,9 +256,12 @@ export function initRealRender(ctx) {
   const progress = part => { root.querySelector('#rrBar i').style.width = `${Math.round(Math.min(1, part) * 100)}%`; };
   SIZES.forEach(([v, label]) => $('size').add(new Option(label, v)));
 
-  let prefs = { size: '1920x1080', photo: 100, fill: 40, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true };
+  let prefs = { size: '1920x1080', photo: 100, fill: 40, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true, motor: 'web' };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY))); } catch { /* sin preferencia */ }
   prefs.photo = { 60: 30, 250: 100, 1000: 500 }[prefs.photo] || prefs.photo; // ahora se limpia con menos pasadas
+  // Blender corre en el computador: en la tablet no se ofrece
+  const canBlender = !matchMedia('(pointer: coarse)').matches || matchMedia('(any-pointer: fine)').matches && /Windows/.test(navigator.userAgent);
+  const withBlender = () => canBlender && prefs.motor === 'blender';
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* sin almacenamiento */ } };
 
   let open = false, job = null, engine = null, tour = null, hasImage = false, sceneDirty = true, baseExposure = 1;
@@ -291,10 +300,10 @@ export function initRealRender(ctx) {
     image.generateMipmaps = false;
     image.minFilter = THREE.LinearFilter;
     engine = {
-      lib, renderer, tracer, cleaner, out, camera: null, scene: null, lights: [], lost: false,
+      lib, renderer, tracer, cleaner, out, outside: null, camera: null, scene: null, lights: [], lost: false,
       // pasa lo calculado al lienzo (con claridad y, si se pide, sin grano)
       show(smooth, fixed) {
-        plain.uniforms.map.value = smooth ? cleaner.clean(tracer.target.texture) : tracer.target.texture;
+        plain.uniforms.map.value = engine.outside || (smooth ? cleaner.clean(tracer.target.texture) : tracer.target.texture);
         renderer.setRenderTarget(null);
         renderer.render(quadScene, quadCamera);
         const { width, height } = renderer.domElement;
@@ -408,6 +417,7 @@ export function initRealRender(ctx) {
         const made = list.map(m => materialFor(m, vertexColors && (m === main || m.vertexColors), materials, !!lamp));
         if (lamp) { scene.add(lamp); lights.push(lamp); }
         const mesh = new THREE.Mesh(geo, Array.isArray(o.material) ? made : made[0]);
+        mesh.userData.lamp = lamp;
         o.matrixWorld.decompose(mesh.position, mesh.quaternion, mesh.scale);
         mesh.matrixAutoUpdate = false;
         mesh.matrix.copy(o.matrixWorld);
@@ -461,9 +471,58 @@ export function initRealRender(ctx) {
     });
     if (engine.scene.environment) engine.scene.environment.dispose();
     engine.scene = null;
+    engine.traced = false;
   }
 
-  async function prepare(camera, width, height) {
+  // ---- Blender: recibe la escena y devuelve la imagen terminada ----
+  // Espera a que el motor este abierto; false si se toca Parar
+  async function waitForBlender(task) {
+    let state = await blenderState();
+    if (state && state.busy) { await stopBlender(); state = null; } // quedo algo a medias de antes
+    if (state) return state;
+    status('Reiniciando el motor de Blender…');
+    while (!state && blenderRestarting() && !task.stop) {
+      await new Promise(done => setTimeout(done, 500));
+      state = await blenderState();
+    }
+    if (state || task.stop) return task.stop ? null : state;
+    const used = localStorage.getItem(BLENDER_USED);
+    if (used) openBlender();
+    const since = performance.now();
+    while (!task.stop) {
+      status(used && performance.now() - since < 25000 ? 'Abriendo el motor de Blender… Si el navegador pregunta, toca “Abrir” o “Permitir”.'
+        : 'Falta abrir el motor: en la carpeta de 3DPro haz doble clic en MotorBlender.bat. Cuando esté listo sigo solo. Si el navegador pregunta, toca “Permitir”.');
+      // da tiempo a contestar el permiso del navegador; si esta cerrado falla al tiro
+      state = await blenderState(60000);
+      if (state) return state;
+      await new Promise(done => setTimeout(done, 1000));
+    }
+    return null;
+  }
+  async function blenderShot(camera, samples, task, onTick) {
+    const quit = new AbortController(), { width, height } = engine.renderer.domElement;
+    let done = false;
+    const watch = async () => {
+      while (!done) {
+        await new Promise(next => setTimeout(next, 400));
+        if (task.stop && !done) { stopBlender(); return quit.abort(); }
+        const state = onTick && !done && await blenderState();
+        if (state && !done) onTick(state);
+      }
+    };
+    watch();
+    try {
+      const picture = await blenderFrame(camera, width, height, BLENDER_PASSES[samples] || samples, samples >= 400 ? 0.005 : 0.015, quit.signal);
+      if (engine.outside) engine.outside.dispose();
+      engine.outside = picture;
+      return true;
+    } catch (err) {
+      if (task.stop) return false;
+      throw new Error(err instanceof TypeError ? 'Se cerró el motor de Blender. Ábrelo otra vez con MotorBlender.bat.' : `Blender no pudo: ${err.message}`);
+    } finally { done = true; }
+  }
+
+  async function prepare(camera, width, height, task) {
     status('Preparando la escena…');
     progress(0);
     const eng = await getEngine();
@@ -474,17 +533,27 @@ export function initRealRender(ctx) {
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     eng.camera = camera;
+    if (withBlender()) {
+      const state = await waitForBlender(task);
+      if (!state) return null;
+      localStorage.setItem(BLENDER_USED, '1');
+      $('gpu').textContent = `Blender ${state.blender} usa: ${state.gpu}`;
+      status('Mandando la escena a Blender…');
+      copyScene(eng);
+      setLamps();
+      expose();
+      const { r, g, b } = eng.info.fill;
+      await sendScene(eng.info, { fill: (r + g + b) / 3 * prefs.fill / 100 });
+      return eng;
+    }
+    if (eng.outside) { eng.outside.dispose(); eng.outside = null; }
     // 3 rebotes se ven casi igual que 6 y tardan bastante menos
     eng.tracer.bounces = prefs.fast ? 3 : 6;
-    if (sceneDirty || !eng.scene) {
-      disposeScene();
-      const built = collect(eng.lib);
-      eng.scene = built.scene;
-      eng.lights = built.lights;
-      eng.info = built;
+    copyScene(eng);
+    if (!eng.traced) {
       setLamps();
       eng.tracer.setScene(eng.scene, camera);
-      sceneDirty = false;
+      eng.traced = true;
     } else {
       setLamps();
       eng.tracer.setCamera(camera);
@@ -494,6 +563,16 @@ export function initRealRender(ctx) {
     fillUp();
     eng.cleaner.capture(eng.scene, camera, width, height);
     return eng;
+  }
+
+  function copyScene(eng) {
+    if (!sceneDirty && eng.scene) return;
+    disposeScene();
+    const built = collect(eng.lib);
+    eng.scene = built.scene;
+    eng.lights = built.lights;
+    eng.info = built;
+    sceneDirty = false;
   }
 
   function setLamps() {
@@ -559,8 +638,23 @@ export function initRealRender(ctx) {
     let took = 0;
     buttons();
     try {
-      await prepare(camera, width, height);
+      const ready = await prepare(camera, width, height, task);
       const started = performance.now();
+      if (withBlender()) {
+        if (ready && await blenderShot(camera, samples, task, state => {
+          progress(state.part);
+          status(`${label}: ${state.text}. Lleva ${clockText((performance.now() - started) / 1000)}.`);
+        })) {
+          engine.show(prefs.smooth);
+          hasImage = true;
+          took = (performance.now() - started) / 1000;
+          status(`Lista en ${clockText(took)}. Toca “Guardar imagen”.`);
+          progress(1);
+        } else status('Parado.');
+        if (job === task) job = null;
+        buttons();
+        return took;
+      }
       const tick = done => {
         const elapsed = (performance.now() - started) / 1000;
         progress(done / samples);
@@ -605,7 +699,7 @@ export function initRealRender(ctx) {
     try {
       const camera = tour.newCamera();
       tour.cameraAt(0, camera);
-      await prepare(camera, width, height);
+      if (!await prepare(camera, width, height, task)) task.discard = true;
       const picked = await pickCodec(engine.lib, width, height);
       if (!picked) throw new Error('Este navegador no puede armar el video. Usa Chrome o Edge en el computador.');
       muxer = new engine.lib.Muxer({ target: new engine.lib.ArrayBufferTarget(), fastStart: 'in-memory',
@@ -618,14 +712,17 @@ export function initRealRender(ctx) {
       const moving = Math.ceil(tour.seconds * FPS), total = moving + Math.round(0.8 * FPS);
       const started = performance.now();
       const samples = prefs.video;
-      status('Preparando la tarjeta gráfica (la primera vez tarda un poco)…');
+      if (!task.discard) status('Preparando la tarjeta gráfica (la primera vez tarda un poco)…');
       let held = null;
       while (frames < total && !task.stop) {
         if (frames <= moving) {
           tour.cameraAt(Math.min(tour.seconds, frames / FPS), camera);
-          engine.tracer.updateCamera();
-          engine.cleaner.capture(engine.scene, camera, width, height);
-          await accumulate(samples, task, () => {});
+          if (withBlender()) await blenderShot(camera, samples, task);
+          else {
+            engine.tracer.updateCamera();
+            engine.cleaner.capture(engine.scene, camera, width, height);
+            await accumulate(samples, task, () => {});
+          }
           if (task.stop) break;
           engine.show(prefs.smooth, { t: frames / FPS, dt: frames ? 1 / FPS : 0 });
           hasImage = true;
@@ -675,8 +772,15 @@ export function initRealRender(ctx) {
     $('test').disabled = busy;
     $('stop').style.display = busy ? '' : 'none';
     $('stop').textContent = job && job.video ? '⏹ Parar y guardar lo que va' : '⏹ Parar';
+    for (const a of ['smooth', 'fast']) $(a).parentElement.style.display = withBlender() ? 'none' : '';
     $('save').disabled = busy || !hasImage;
-    for (const a of ['size', 'quality', 'lamps', 'fill', 'effects', 'floor', 'fast']) $(a).disabled = busy;
+    for (const a of ['size', 'quality', 'lamps', 'fill', 'effects', 'floor', 'fast', 'motor']) $(a).disabled = busy;
+  }
+
+  function qualities() {
+    $('quality').replaceChildren(...QUALITY[tour ? 'video' : 'photo'].map(([v, label]) =>
+      new Option(withBlender() ? label.replace(/\d+ pas/, `${BLENDER_PASSES[v]} pas`) : label, v)));
+    $('quality').value = tour ? prefs.video : prefs.photo;
   }
 
   function show(tourInfo) {
@@ -687,8 +791,9 @@ export function initRealRender(ctx) {
     root.classList.add('open');
     baseExposure = ctx.lightState().exposure;
     $('title').textContent = tour ? '🎬 Video realista' : '✨ Render';
-    $('quality').replaceChildren(...QUALITY[tour ? 'video' : 'photo'].map(([v, label]) => new Option(label, v)));
-    $('quality').value = tour ? prefs.video : prefs.photo;
+    $('motorRow').style.display = canBlender ? '' : 'none';
+    $('motor').value = prefs.motor;
+    qualities();
     $('size').value = prefs.size;
     $('bright').value = prefs.bright;
     $('lamps').value = prefs.lamps;
@@ -731,7 +836,7 @@ export function initRealRender(ctx) {
     const release = () => {
       if (open) return;
       if (job) setTimeout(release, 200);
-      else { disposeScene(); if (engine) engine.cleaner.free(); ctx.effectsDone(); }
+      else { disposeScene(); if (engine) engine.cleaner.free(); if (engine && engine.outside) { engine.outside.dispose(); engine.outside = null; } ctx.effectsDone(); }
     };
     release();
   }
@@ -741,6 +846,13 @@ export function initRealRender(ctx) {
   $('go').addEventListener('click', () => (tour ? (reveal(), renderVideo()) : photoNow()));
   $('test').addEventListener('click', testFrame);
   $('save').addEventListener('click', () => engine.out.toBlob(b => download(b, `render-3dpro-${Date.now()}.png`), 'image/png'));
+  $('motor').addEventListener('change', e => {
+    prefs.motor = e.target.value;
+    savePrefs();
+    qualities();
+    buttons();
+    if (!tour) photoNow();
+  });
   $('size').addEventListener('change', e => { prefs.size = e.target.value; savePrefs(); });
   $('quality').addEventListener('change', e => { prefs[tour ? 'video' : 'photo'] = Number(e.target.value); savePrefs(); });
   $('bright').addEventListener('input', e => {
