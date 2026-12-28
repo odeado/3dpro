@@ -4,7 +4,7 @@
 // suma encima de la imagen.
 export function createVolumeLight(THREE, renderer, scene) {
   const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-  const STEPS = touch ? 24 : 48, MAX = touch ? 4 : 8, SHADOW = touch ? 256 : 512;
+  const STEPS = touch ? 24 : 48, MAX = touch ? 5 : 12, SHADOW = touch ? 256 : 512;
 
   // ruido 3D que se repite: las volutas del humo
   const N = 32, data = new Uint8Array(N * N * N);
@@ -227,7 +227,7 @@ export function createVolumeLight(THREE, renderer, scene) {
     MAX,
     // una sombra por cuadro, por turnos (en el video, todas)
     shadows(list, skip, all) {
-      const wanted = list.slice(0, MAX);
+      const wanted = list.slice(0, MAX).filter(v => !v.glow);
       const ids = new Set(wanted.map(v => v.id));
       shadows.forEach((s, id) => { if (!ids.has(id)) { free(s); shadows.delete(id); } });
       if (!wanted.length) return;

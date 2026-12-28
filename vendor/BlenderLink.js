@@ -107,7 +107,7 @@ async function pack(built, { fill }) {
   const floats = new Float32Array(pixels.length);
   for (let i = 0; i < pixels.length; i++) floats[i] = pixels instanceof Uint16Array ? THREE.DataUtils.fromHalfFloat(pixels[i]) : pixels[i];
   const info = { meshes, materials, images, lights, fill, reach: built.reach,
-    sky: { w: sky.image.width, h: sky.image.height, data: put(floats), power: built.scene.environmentIntensity, back: back && back.isColor ? back.toArray() : null } };
+    sky: { w: sky.image.width, h: sky.image.height, data: put(floats), power: built.scene.environmentIntensity, see: built.scene.backgroundIntensity ?? 1, back: back && back.isColor ? back.toArray() : null } };
   const text = new TextEncoder().encode(JSON.stringify(info));
   const head = 4 + text.length, start = new Uint8Array(Math.ceil(head / 16) * 16);
   new DataView(start.buffer).setUint32(0, text.length, true);

@@ -7,6 +7,8 @@ import { blenderState, openBlender, sendScene, blenderFrame, stopBlender, blende
 
 const PREF_KEY = '3dpro-render';
 const FPS = 30;
+// ControlCasa, en este mismo computador: muestra girando el modelo que se renderiza
+const HOUSE_URL = 'http://127.0.0.1:5009/render-modelo', HOUSE_MAX = 80 * 1024 * 1024;
 const SIZES = [['1280x720', 'HD 1280×720'], ['1920x1080', 'Full HD 1920×1080'], ['2560x1440', '2K 2560×1440'], ['3840x2160', '4K 3840×2160']];
 const QUALITY = {
   photo: [[30, 'Rápida (30 pasadas)'], [100, 'Buena (100 pasadas)'], [500, 'Máxima (500 pasadas)']],
@@ -446,9 +448,10 @@ export function initRealRender(ctx) {
     } else {
       top = '#e9eef7'; horizon = '#b9c0cc'; ground = '#4a4a4e';
     }
-    scene.environment = makeSky(lib, top, horizon, ground, !state.sky || state.studio, mood.night && mood.mirror);
+    scene.environment = makeSky(lib, top, horizon, ground, !state.sky || state.studio, mood.dark > 0.7 && mood.mirror);
     scene.environmentIntensity = state.skyPower * mood.env;
-    scene.background = mood.night ? mood.night.clone() : state.sky ? scene.environment : new THREE.Color(0x2b2f33);
+    scene.background = state.sky && mood.dark <= 0.7 ? scene.environment : new THREE.Color(state.sky ? 0x000000 : 0x2b2f33).lerp(mood.night, 1 - (1 - mood.dark) ** 2);
+    scene.backgroundIntensity = state.sky ? (1 - mood.dark) ** 2 : 1;
 
     if (prefs.floor) {
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
@@ -565,6 +568,20 @@ export function initRealRender(ctx) {
     return eng;
   }
 
+  // Solo sale hacia este computador. Si ControlCasa no esta abierto no pasa nada.
+  let houseModel = null;
+  async function showAtHouse() {
+    if (!canBlender) return;
+    try {
+      // primero se mira si alguien contesta: armar el modelo cuesta un poco
+      await fetch(HOUSE_URL, { method: 'HEAD', mode: 'no-cors', cache: 'no-store' });
+      if (!open) return;
+      houseModel = houseModel || ctx.modelGLB();
+      if (!houseModel || !houseModel.byteLength || houseModel.byteLength > HOUSE_MAX) return;
+      await fetch(HOUSE_URL, { method: 'POST', headers: { 'content-type': 'model/gltf-binary' }, body: houseModel });
+    } catch { /* ControlCasa cerrado */ }
+  }
+
   function copyScene(eng) {
     if (!sceneDirty && eng.scene) return;
     disposeScene();
@@ -639,6 +656,7 @@ export function initRealRender(ctx) {
     buttons();
     try {
       const ready = await prepare(camera, width, height, task);
+      if (ready) showAtHouse();
       const started = performance.now();
       if (withBlender()) {
         if (ready && await blenderShot(camera, samples, task, state => {
@@ -699,7 +717,8 @@ export function initRealRender(ctx) {
     try {
       const camera = tour.newCamera();
       tour.cameraAt(0, camera);
-      if (!await prepare(camera, width, height, task)) task.discard = true;
+      if (await prepare(camera, width, height, task)) showAtHouse();
+      else task.discard = true;
       const picked = await pickCodec(engine.lib, width, height);
       if (!picked) throw new Error('Este navegador no puede armar el video. Usa Chrome o Edge en el computador.');
       muxer = new engine.lib.Muxer({ target: new engine.lib.ArrayBufferTarget(), fastStart: 'in-memory',
@@ -788,6 +807,7 @@ export function initRealRender(ctx) {
     open = true;
     hasImage = false;
     sceneDirty = true;
+    houseModel = null;
     root.classList.add('open');
     baseExposure = ctx.lightState().exposure;
     $('title').textContent = tour ? '🎬 Video realista' : '✨ Render';
@@ -832,6 +852,7 @@ export function initRealRender(ctx) {
     if (job) { job.stop = true; job.discard = true; }
     open = false;
     root.classList.remove('open');
+    houseModel = null;
     // suelta la memoria de la tarjeta grafica: la escena se vuelve a copiar al abrir
     const release = () => {
       if (open) return;

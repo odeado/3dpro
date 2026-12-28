@@ -48,10 +48,12 @@ export const PIECE_FX = {
     select('glry', 'Rayos y estrellas de lente', FLARES()), range('glri', 'Intensidad de los rayos (%)', 0, 300, 100), range('glp', 'Parpadeo / pulso (%)', 0, 100, 0), ...music()] },
   beam: { title: '🔦 Haz de luz y láser', fields: [
     select('style', 'Estilo del haz', [['soft', 'Suave (luz de foco)'], ['laser', 'Láser / neón (rayo fino con resplandor)']]),
-    select('dir', 'Hacia dónde sale', [['-y', 'Abajo'], ['+y', 'Arriba'], ['+x', 'Derecha (X)'], ['-x', 'Izquierda (−X)'], ['+z', 'Adelante (Z)'], ['-z', 'Atrás (−Z)']]),
+    select('aim', 'Apunta siempre a', [['', 'Hacia donde mira la pieza'], ['cam', 'La cámara (a quien mira)']]),
+    select('dir', 'Hacia dónde sale', [['-y', 'Abajo'], ['auto', 'Automático (hacia afuera)'], ['+y', 'Arriba'], ['+x', 'Derecha (X)'], ['-x', 'Izquierda (−X)'], ['+z', 'Adelante (Z)'], ['-z', 'Atrás (−Z)']]),
+    check('flip', 'Dar vuelta el haz (sale al revés)'),
     color('color', 'Color del haz', '#8fd0ff'), ...heat(50, 30),
-    range('len', 'Largo del haz (%)', 10, 1500, 400), range('angle', 'Apertura (°)', 1, 70, 16),
-    range('int', 'Intensidad (%)', 0, 250, 100), range('bo', 'Punto de salida (%)', -100, 150, 100),
+    range('len', 'Largo del haz (%)', 10, 6000, 400), range('angle', 'Apertura (°)', 1, 70, 16),
+    range('int', 'Intensidad (%)', 0, 1000, 100), range('bo', 'Punto de salida (%)', -100, 150, 100),
     range('bw0', 'Ancho en la boca del foco (%)', 0, 200, 30), range('bgl', 'Resplandor del láser (%)', 0, 300, 100),
     select('bsp', 'Si son varios bloques', [['one', 'Un solo haz al centro'], ['each', 'Un haz en cada bloque']]),
     range('smoke', 'Humo dentro del haz', 0, 100, 35),
@@ -118,8 +120,22 @@ const defaultsOf = def => Object.fromEntries(def.fields.map(f => [f.k, f.def]));
 const merged = (def, saved) => Object.assign(defaultsOf(def), saved);
 const hash = n => { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); };
 
+// Una lampara grande no quema lo que tiene pegado: con "decay" negativo, three
+// reparte la luz como si saliera de una zona de ese tamaño
+function softLamps(THREE) {
+  const from = 'float distanceFalloff = 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );';
+  const chunk = THREE.ShaderChunk.lights_pars_begin;
+  // el piso transparente del editor solo oscurece: no lleva la sombra de estas lamparas
+  const mask = 'pointLight = pointLightShadows[ i ];';
+  if (THREE.ShaderChunk.shadowmask_pars_fragment.includes(mask)) THREE.ShaderChunk.shadowmask_pars_fragment = THREE.ShaderChunk.shadowmask_pars_fragment.replace(mask, mask + `\n\t\tif ( pointLight.shadowRadius == ${LAMP_BLUR} ) pointLight.shadowIntensity = 0.0;`);
+  if (chunk.includes(from)) THREE.ShaderChunk.lights_pars_begin = chunk.replace(from, 'if ( decayExponent < 0.0 ) return 1.0 / ( lightDistance * lightDistance + decayExponent * decayExponent );\n\t' + from);
+}
+const LAMP_BLUR = 5.25;
+const tabletShine = window.matchMedia('(pointer: coarse)').matches;
+
 export function initPartFX(app) {
   const THREE = app.THREE;
+  softLamps(THREE);
   const { renderer, scene } = app;
   const fxGroup = new THREE.Group();
   fxGroup.name = 'efectos';
@@ -276,7 +292,7 @@ export function initPartFX(app) {
     u.lo.value.copy(b.min);
     b.getSize(u.size.value);
     u.heat.value = g.core;
-    u.k.value = inGlow ? g.k * g.halo : g.k;
+    u.k.value = inGlow ? g.k * g.halo : g.k * (g.shine > 0 ? 1.4 : 1); // lo que alumbra se ve lo mas claro de la escena
     u.low.value = g.low;
     return m;
   }
@@ -320,7 +336,9 @@ export function initPartFX(app) {
         float n = noise(vec2(vUv.x * 14.0 + t * 0.35, vUv.y * 7.0 + t * 0.9)) * 0.65 + noise(vec2(vUv.x * 31.0 - t * 0.5, vUv.y * 17.0 + t)) * 0.35;
         float a = edge * fade * mix(1.0, n * 1.9, smoke) * k * mix(1.0, 0.35, uPass);
         float h = clamp(hot * pow(abs(dot(normalize(vN), normalize(vV))), sharp) * (0.4 + 0.6 * fade) * 1.3, 0.0, 1.0);
-        gl_FragColor = vec4(mix(col, core, h), a * (1.0 + 1.2 * h));
+        a *= 1.0 + 1.2 * h;
+        if (sharp > 2.0) a = min(a / (1.0 + a * 0.3), 0.95); // muy fuerte: se llena de luz sin quedar todo blanco
+        gl_FragColor = vec4(mix(col, core, h), a);
         #include <colorspace_fragment>
       }`
   }));
@@ -555,7 +573,87 @@ export function initPartFX(app) {
       return;
     }
     if (!p.blocks || p.blocks.length !== list.length) { dropBeam(p); p.blocks = list.map(() => ({})); }
-    list.forEach((box, i) => updBeam(p.blocks[i], e, i ? { ...c, lit: false } : c, box));
+    // una luz de verdad por cada lado al que apuntan los bloques (focos de adelante, de atras...)
+    const dirs = beamDirs(p, e, c, list), sides = new Map(), same = {};
+    dirs.forEach(d => { same[d] = (same[d] || 0) + 1; });
+    list.forEach((box, i) => {
+      const side = c.aim ? '' : dirs[i], first = !sides.has(side) && sides.size < 4;
+      updBeam(p.blocks[i], e, { ...c, dir: dirs[i], lit: c.lit && first, share: Math.pow(c.aim ? list.length : same[dirs[i]], -0.25) }, box);
+      if (first) sides.set(side, []);
+      sides.get(side)?.push(p.blocks[i]);
+    });
+    sides.forEach(group => {
+      const spot = group[0].spot;
+      if (!spot || group.length < 2) return;
+      const ray = spot.target.position.clone().sub(spot.position);
+      spot.position.set(0, 0, 0);
+      group.forEach(b => spot.position.addScaledVector(b.beamAt, 1 / group.length));
+      spot.target.position.copy(spot.position).add(ray);
+    });
+  }
+  const beamDirs = (p, e, c, boxes) => {
+    if (c.dir !== 'auto') return boxes.map(() => c.dir);
+    if (c.dirs && c.dirs.length === boxes.length) return c.dirs;
+    const key = e.mesh.geometry.uuid + boxes.length;
+    if (!p.auto || p.auto.key !== key) p.auto = { key, dirs: autoDirs(e, boxes) };
+    return p.auto.dirs;
+  };
+  // Hacia donde mira cada foco de una pieza: por su lado mas delgado (el vidrio),
+  // de espaldas a donde esta montado y hacia donde hay aire
+  function autoDirs(e, boxes) {
+    scene.updateMatrixWorld();
+    const mesh = e.mesh, q = mesh.getWorldQuaternion(new THREE.Quaternion()), ws = mesh.getWorldScale(V());
+    let near = [];
+    app.sceneObjects.forEach(o => { if (o !== e && usable(o) && shown(o.mesh)) near.push(o.mesh); });
+    const all = new THREE.Box3().setFromObject(mesh);
+    near.forEach(m => all.union(boxOf(m).clone().applyMatrix4(m.matrixWorld)));
+    if (near.length > 300) near = near.slice(0, 300);
+    const diag = all.getSize(V()).length() || 1, ray = new THREE.Raycaster();
+    const reach = (from, dir) => {
+      ray.set(from, dir);
+      ray.far = diag;
+      let best = 1;
+      near.forEach(m => {
+        const hit = [];
+        THREE.Mesh.prototype.raycast.call(m, ray, hit);
+        hit.forEach(h => { best = Math.min(best, h.distance / diag); });
+      });
+      return best;
+    };
+    const whole = all.getCenter(V());
+    return boxes.map(b => {
+      const size = b.getSize(V()).multiply(ws), at = b.getCenter(V()).applyMatrix4(mesh.matrixWorld);
+      const wide = Math.max(...size.toArray().map(Math.abs)) || 1, free = {};
+      Object.entries(DIRS).forEach(([k, d]) => { free[k] = reach(at, new THREE.Vector3(...d).applyQuaternion(q)); });
+      let pick = '-y', top = -1;
+      Object.entries(DIRS).forEach(([k, d]) => {
+        const dir = new THREE.Vector3(...d).applyQuaternion(q), back = (k[0] === '+' ? '-' : '+') + k[1];
+        const score = 2 * (1 - Math.abs(size[k[1]]) / wide) + free[k] + 1.2 * (1 - Math.min(1, free[back] * 4))
+          + 0.5 * at.clone().sub(whole).dot(dir) / diag + (dir.y < -0.7 ? 0.05 : dir.y > 0.7 ? -0.4 : 0.02);
+        if (score > top + 1e-6) { top = score; pick = k; }
+      });
+      return pick;
+    });
+  }
+  // al prender un haz por primera vez: que salga de cada foco, hacia afuera y con buen largo
+  function lampStart(e) {
+    const boxes = islandsOf(e.mesh.geometry) || [boxOf(e.mesh)], ws = e.mesh.getWorldScale(V());
+    const mids = boxes.map(b => { const s = b.getSize(V()).multiply(ws); return (Math.abs(s.x) + Math.abs(s.y) + Math.abs(s.z)) / 3; });
+    const mid = mids.reduce((a, b) => a + b, 0) / mids.length || 1;
+    return { dir: 'auto', dirs: autoDirs(e, boxes), bsp: 'each', len: Math.round(Math.max(400, sceneSpan() * 1.2 / Math.max(mid, sceneSpan() * 0.1) * 100)), int: 120 };
+  }
+
+  // tamaño de la escena; no cambia por cada cosa que se mueve, solo si crece o se achica de verdad
+  let span = 0;
+  function sceneSpan() {
+    const now = floorFrame().max;
+    if (now > span * 1.4 || now < span * 0.6) span = now;
+    return span;
+  }
+  function aimPoint(id) {
+    const o = app.sceneObjects.get(Number(id));
+    if (!o || !o.mesh) return null;
+    return o.mesh.isMesh && o.mesh.geometry ? frameOf(o.mesh).c : o.mesh.getWorldPosition(V());
   }
 
   function updBeam(p, e, c, box) {
@@ -565,12 +663,23 @@ export function initPartFX(app) {
       size.set(Math.abs(size.x), Math.abs(size.y), Math.abs(size.z));
       Object.assign(f, { c: box.getCenter(V()).applyMatrix4(mesh.matrixWorld), s: size, max: Math.max(size.x, size.y, size.z) || 1, mid: (size.x + size.y + size.z) / 3 || 1 });
     }
-    const local = new THREE.Vector3(...DIRS[c.dir]);
+    const local = new THREE.Vector3(...DIRS[c.dir === 'auto' ? beamDirs(p, e, c, [b])[0] : c.dir]);
+    if (c.flip) local.negate();
     const at = b.getCenter(V()).add(b.getSize(V()).multiplyScalar(0.5 * c.bo / 100).multiply(local)).applyMatrix4(mesh.matrixWorld);
     const dir = local.clone().applyQuaternion(f.q).normalize();
+    // siempre hacia otra pieza (o la camara), se mueva quien se mueva
+    const goal = c.aim === 'cam' ? app.camera().getWorldPosition(V()) : c.aim ? aimPoint(c.aim) : null;
+    if (goal && goal.distanceToSquared(f.c) > 1e-6) {
+      dir.copy(goal).sub(f.c).normalize();
+      if (c.flip) dir.negate();
+      const inside = dir.clone().applyQuaternion(f.q.clone().invert());
+      const out = Math.min(...['x', 'y', 'z'].map(k => Math.abs(inside[k]) > 1e-6 ? f.s[k] / 2 / Math.abs(inside[k]) : Infinity));
+      at.copy(f.c).addScaledVector(dir, out * c.bo / 100);
+    }
+    p.beamAt = at.clone();
     const laser = c.style === 'laser';
     const n = 1;
-    const len = f.mid * c.len / 100;
+    const len = Math.max(f.mid, sceneSpan() * (laser ? 0.04 : 0.1)) * c.len / 100; // un foco chico en una escena grande tambien llega lejos
     const thin = Math.min(f.s.x, f.s.z, f.s.y);
     const mouth = Math.max(f.mid * 0.008, thin * (laser ? 0.04 : 0.3) * c.bw0 / 30);
     const far = laser ? mouth * 0.6 : mouth + Math.tan(c.angle * Math.PI / 180) * len;
@@ -610,10 +719,11 @@ export function initPartFX(app) {
       ray.visible = !c.bfo;
       ray.children.forEach((m, j) => {
         const u = m.material.uniforms;
+        if (!laser) m.material.blendDst = THREE.OneMinusSrcAlphaFactor; // sobre un piso claro no se quema
         u.col.value.set(c.color);
         coreColor(c.temp, u.core.value);
         u.sharp.value = laser ? 1.5 : 3;
-        u.k.value = (laser ? k * (j ? 0.22 * c.bgl / 100 : 1.1) : k * 0.75) * (laser && showOf() ? 0.6 : 1);
+        u.k.value = (laser ? k * (j ? 0.22 * c.bgl / 100 : 1.1) : k * 0.75 * (c.share || 1)) * (laser && showOf() ? 0.6 : 1);
         u.hot.value = laser && j ? 0 : c.heat / 100;
         u.smoke.value = c.smoke / 100;
         u.t.value = clock;
@@ -631,8 +741,8 @@ export function initPartFX(app) {
       p.spot.position.copy(at);
       p.spot.target.position.copy(at).add(dir);
       p.spot.angle = Math.min(1.4, Math.max(0.03, (laser ? 2 : c.angle) * Math.PI / 180 + (c.bfn ? c.bfa * Math.PI / 360 : 0)));
-      p.spot.distance = len * 1.4;
-      p.spot.intensity = 2.5 * k;
+      p.spot.distance = Math.max(len * 2.5, sceneSpan() * 3); // alumbra mas alla de donde el haz se deja de ver
+      p.spot.intensity = 2.5 * (k > 1 ? Math.pow(k, 0.7) : k);
     }
   }
 
@@ -980,7 +1090,10 @@ export function initPartFX(app) {
     return () => undo.reverse().forEach(f => f());
   }
   // ---------------- vista de show ----------------
-  const showOf = () => env.show && env.show.on ? merged(ENV_FX.show, env.show) : null;
+  // Mientras no se toque "Sala a oscuras", la decide el ambiente de 💡 Luz: Normal y
+  // Noche van a oscuras (como un show); los demas se ven con su luz.
+  const showSaved = () => ({ dark: ['clasico', 'noche'].includes(app.look()) ? 85 : 0, ...env.show });
+  const showOf = () => env.show && env.show.on ? merged(ENV_FX.show, showSaved()) : null;
   // largo del pasillo: cuanto se corre cada copia y cuantas hay
   function hallOf() {
     const sw = showOf(), n = sw ? Math.round(sw.hall) : 1;
@@ -989,6 +1102,51 @@ export function initPartFX(app) {
     return { n, step: Math.max(s.z, s.x * 0.5, 50) * sw.gap / 100 * 1.05 };
   }
   let wet = null, disco = null;
+  // El piso que refleja es solo espejo: la mancha de luz de cada haz se le suma aparte
+  let pool = null;
+  const POOLS = 6;
+  function updPools(on) {
+    const spots = [];
+    if (on) parts.forEach(p => [p, ...(p.blocks || [])].forEach(q => { if (q.spot && q.spot.intensity > 0) spots.push(q.spot); }));
+    if (!spots.length) { if (pool) pool.visible = false; return; }
+    if (!pool) {
+      const list = make => Array.from({ length: POOLS }, make);
+      pool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial(additive({
+        uniforms: { n: { value: 0 }, pos: { value: list(V) }, dir: { value: list(V) }, col: { value: list(V) }, cone: { value: list(() => new THREE.Vector2()) } },
+        vertexShader: 'varying vec3 vW; varying vec2 vP; void main(){ vP = uv - 0.5; vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+        fragmentShader: `uniform int n; uniform vec3 pos[${POOLS}], dir[${POOLS}], col[${POOLS}]; uniform vec2 cone[${POOLS}]; varying vec3 vW; varying vec2 vP;
+          void main(){
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < ${POOLS}; i++) {
+              if (i >= n) break;
+              vec3 l = vW - pos[i]; float d = length(l); l /= max(d, 1e-4);
+              float x = d / cone[i].y, far = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+              sum += col[i] * smoothstep(cone[i].x, mix(cone[i].x, 1.0, 0.7), dot(l, dir[i])) * far * far * (0.3 + 0.7 * max(-l.y, 0.0)) * step(l.y, 0.0);
+            }
+            sum = sum / (1.0 + max(sum.r, max(sum.g, sum.b)) * 0.55);
+            gl_FragColor = vec4(sum, 1.0 - smoothstep(0.3, 0.5, length(vP)));
+            #include <colorspace_fragment>
+          }`
+      })));
+      pool.rotation.x = -Math.PI / 2;
+      pool.renderOrder = 3;
+      pool.raycast = () => {};
+      fxGroup.add(pool);
+    }
+    const f = floorFrame(), u = pool.material.uniforms;
+    pool.visible = !app.camera().isOrthographicCamera;
+    pool.position.set(f.x, f.y + f.max * 0.0018, f.z);
+    pool.scale.set(f.size, f.size, 1);
+    spots.sort((a, b) => b.intensity - a.intensity);
+    u.n.value = Math.min(POOLS, spots.length);
+    spots.slice(0, POOLS).forEach((l, i) => {
+      u.pos.value[i].copy(l.position);
+      u.dir.value[i].copy(l.target.position).sub(l.position).normalize();
+      u.col.value[i].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity * 0.16);
+      u.cone.value[i].set(Math.cos(l.angle), l.distance);
+    });
+  }
+
   function updFloor() {
     const sw = showOf();
     const w = env.wet && env.wet.on ? merged(ENV_FX.wet, env.wet) : sw && sw.floor ? { str: 85 } : null;
@@ -1025,6 +1183,7 @@ export function initPartFX(app) {
     } else if (wet) {
       fxGroup.remove(wet); wet.geometry.dispose(); wet.dispose(); wet = null;
     }
+    updPools(w);
     if (d) {
       if (!disco) {
         const mat = new THREE.ShaderMaterial({
@@ -1125,7 +1284,7 @@ export function initPartFX(app) {
         if (m && m.isMesh && m.material && !['spline', 'null'].includes(e.kind) && !app.isLightKind(e.kind) && e.visible !== false && shown(m)) sources.push(m);
       });
       const helpers = o => {
-        if (!o.visible || o === hall || o === wet || o === disco || o === smoke || o === axisLine) return;
+        if (!o.visible || o === hall || o === wet || o === pool || o === disco || o === smoke || o === axisLine) return;
         if (o.isMesh) sources.push(o);
         o.children.forEach(helpers);
       };
@@ -1161,10 +1320,10 @@ export function initPartFX(app) {
   }
 
   // Sala a oscuras mientras se dibuja: baja las luces generales y deja lo que brilla. Devuelve como deshacerlo
-  const night = new THREE.Color(0x010207);
+  const night = new THREE.Color(0x010207), dimBack = new THREE.Color();
   function darken(camera) {
     const sw = showOf() || volOf();
-    if (!sw || !sw.dark || camera.isOrthographicCamera) return () => {};
+    if (!sw || camera.isOrthographicCamera) return () => {};
     const undo = [], k = 1 - sw.dark / 100;
     scene.children.forEach(o => {
       if (!o.isLight) return;
@@ -1172,11 +1331,19 @@ export function initPartFX(app) {
       o.intensity = power * k;
       undo.push(() => { o.intensity = power; });
     });
-    const bg = scene.background, envI = scene.environmentIntensity;
-    if (sw.dark > 30) scene.background = night;
-    scene.environmentIntensity = envI * Math.max(0.06, k);
-    undo.push(() => { scene.background = bg; scene.environmentIntensity = envI; });
-    app.backdrop().forEach(o => { if (o.visible) { o.visible = false; undo.push(() => { o.visible = true; }); } });
+    // el fondo se apaga de a poco, junto con las luces
+    const bg = scene.background, bgI = scene.backgroundIntensity, envI = scene.environmentIntensity;
+    if (!bg || bg.isColor) scene.background = dimBack.copy(bg || night).lerp(night, 1 - k * k); // al ojo, asi baja parejo
+    else scene.backgroundIntensity = bgI * k * k;
+    scene.environmentIntensity = envI * (0.06 + 0.94 * k);
+    undo.push(() => { scene.background = bg; scene.backgroundIntensity = bgI; scene.environmentIntensity = envI; });
+    app.backdrop().forEach(o => {
+      if (o.visible && o.material.isShadowMaterial) { // la sombra del suelo tambien se va de a poco
+        const see = o.material.opacity;
+        o.material.opacity = see * k;
+        o.material.depthWrite = false; // que no tape el piso que refleja ni el humo
+        undo.push(() => { o.material.opacity = see; o.material.depthWrite = true; });
+      } else if (o.visible) { o.visible = false; undo.push(() => { o.visible = true; }); } });
     return () => undo.reverse().forEach(f => f());
   }
   let fog = null;
@@ -1347,6 +1514,22 @@ export function initPartFX(app) {
     return more;
   }
 
+  // de donde sale la luz de una pieza con glow: de cada foco suelto, o a lo largo si es una linea
+  function glowPoints(mesh) {
+    const g = mesh.geometry, count = g.index ? g.index.count : g.attributes.position.count;
+    const blocks = count <= 60000 ? islandsOf(g) : null;
+    if (blocks) return blocks.map(b => b.getCenter(V()).applyMatrix4(mesh.matrixWorld));
+    const b = boxOf(mesh), size = b.getSize(V()), ws = mesh.getWorldScale(V());
+    const dims = [Math.abs(size.x * ws.x), Math.abs(size.y * ws.y), Math.abs(size.z * ws.z)];
+    const axis = dims.indexOf(Math.max(...dims)), second = [...dims].sort((a, c) => c - a)[1];
+    const n = dims[axis] > second * 4 ? 3 : 1;
+    return Array.from({ length: n }, (_, i) => {
+      const at = b.getCenter(V());
+      if (n > 1) at['xyz'[axis]] += size['xyz'[axis]] * (i - 1) * 0.36;
+      return at.applyMatrix4(mesh.matrixWorld);
+    });
+  }
+
   // ---------------- humo en las luces ----------------
   const volOf = () => env.vol && env.vol.on ? merged(ENV_FX.vol, env.vol) : null;
   // todas las luces que se pueden ver en el humo: haces, resplandores y las luces de la escena
@@ -1371,55 +1554,172 @@ export function initPartFX(app) {
         volumes.push({ ...base, cone: true, dir, len, start: 0, angle: Math.min(1.4, l.angle), soft: 0.12 + (l.penumbra || 0) * 0.8 });
       } else volumes.push({ ...base, len: l.distance || floor.max * 0.3 });
     });
-    volumes.sort((a, b) => b.k * b.len - a.k * a.len);
+    // el glow de neon tambien prende el humo que tiene alrededor (sin sombras: van muchas)
+    if (glowing.size) {
+      if (!updated) scene.updateMatrixWorld();
+      const base = floorFrame().max;
+      glowing.forEach(g => {
+        if (g.mesh.parent === hall || !(g.k > 0) || !(g.halo > 0)) return;
+        const at = glowPoints(g.mesh), size = frameOf(g.mesh).mid;
+        const len = Math.max(at.length > 1 ? 0 : size * 1.8, base * 0.17) * Math.min(2, Math.max(0.5, g.reach));
+        at.forEach((pos, i) => volumes.push({ id: 'glow' + g.mesh.uuid + i, pos, color: g.color, soft: 0, glow: true, len, skip: [],
+          k: 1.1 * g.k * Math.min(2, Math.sqrt(g.halo)) * Math.min(1.5, Math.max(0.35, g.shine)) / Math.sqrt(at.length) }));
+      });
+    }
+    // primero las luces y los haces; el glow ocupa los lugares que quedan
+    volumes.sort((a, b) => !!a.glow - !!b.glow || b.k * b.len - a.k * a.len);
   }
   // el pedazo de humo que le toca a un haz o resplandor de una pieza
   const volId = q => q.uid || (q.uid = 'fx' + (++uid));
 
   // ---------------- lo que brilla alumbra ----------------
-  // Luces de verdad repartidas entre las piezas con glow (las mas cercanas a
-  // donde se mira). Van de a 4 para no rearmar los materiales a cada rato.
-  const MAX_SHINE = 12;
+  // Adelanto en vivo de como queda ✨ Render: mismas fuerzas y mismos controles de
+  // esa ventana. Todas las piezas que brillan se juntan en pocas lamparas (una por
+  // zona) con sombra, para que la luz no cruce las paredes. No dependen de donde se
+  // mira, asi la sombra se calcula solo cuando algo se mueve.
+  const MAX_SHINE = tabletShine ? 4 : 6;
   const shine = [];
+  const roomLight = new THREE.AmbientLight(0xffffff, 0); // lo que rebota en las paredes
+  roomLight.userData.shine = true;
+  let zones = [], zonesKey = '', shadowKey = 0, frameNo = 0, look = { lamps: 150, bright: 50, fill: 40 };
+  const lampBox = new WeakMap();
+  // piezas que brillan solas (sin el efecto Glow): el Render tambien las usa de lampara
+  function ownGlow(spots) {
+    app.sceneObjects.forEach(e => {
+      const mesh = e.mesh, m = mesh && mesh.isMesh && (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+      if (!m || !m.emissive || m.emissiveMap || m.isShaderMaterial || glowing.has(mesh)) return;
+      if (!(m.emissiveIntensity * Math.max(m.emissive.r, m.emissive.g, m.emissive.b) > 0.2) || !(mesh.layers.mask & 1) || !shown(mesh)) return;
+      let box = lampBox.get(mesh.geometry);
+      if (!box) { mesh.geometry.computeBoundingBox(); lampBox.set(mesh.geometry, box = mesh.geometry.boundingBox.clone()); }
+      const s = box.getSize(V()).multiply(mesh.getWorldScale(V()));
+      const area = 2 * Math.abs(s.x * s.y + s.y * s.z + s.x * s.z);
+      spots.push({ at: box.getCenter(V()).applyMatrix4(mesh.matrixWorld), color: m.emissive, power: m.emissiveIntensity * area / 4, reach: Math.sqrt(area) });
+    });
+  }
+  // reparte las lamparas en zonas: primero las mas separadas, despues se acomodan
+  function makeZones(spots, count) {
+    const seeds = [spots[0].at.clone()];
+    while (seeds.length < count) {
+      let far = null, best = 1;
+      spots.forEach(s => { const d = Math.min(...seeds.map(c => c.distanceToSquared(s.at))); if (d > best) { best = d; far = s; } });
+      if (!far) break;
+      seeds.push(far.at.clone());
+    }
+    let groups;
+    for (let turn = 0; turn < 4; turn++) {
+      groups = seeds.map(() => []);
+      spots.forEach((s, i) => { let k = 0; seeds.forEach((c, j) => { if (c.distanceToSquared(s.at) < seeds[k].distanceToSquared(s.at)) k = j; }); groups[k].push(i); });
+      groups.forEach((g, j) => { if (g.length) { seeds[j].set(0, 0, 0); g.forEach(i => seeds[j].add(spots[i].at)); seeds[j].divideScalar(g.length); } });
+    }
+    return groups.map((members, j) => {
+      if (!members.length) return null;
+      // la luz va donde hay una lampara de verdad: el promedio podria caer dentro de un muro
+      const heart = members.reduce((a, i) => spots[i].at.distanceToSquared(seeds[j]) < spots[a].at.distanceToSquared(seeds[j]) ? i : a, members[0]);
+      const spread = Math.sqrt(members.reduce((n, i) => n + spots[i].at.distanceToSquared(spots[heart].at), 0) / members.length);
+      return { members, heart, spread };
+    }).filter(Boolean);
+  }
+  // cambia si alguna pieza se movio, aparecio o se escondio
+  function sceneKey() {
+    let key = app.sceneObjects.size;
+    app.sceneObjects.forEach(e => {
+      const m = e.mesh.matrixWorld.elements;
+      key = (key * 31 + m[0] * 7 + m[5] * 11 + m[10] * 13 + m[12] * 17 + m[13] * 19 + m[14] * 23 + (e.mesh.visible ? 3 : 0) + (e.mesh.geometry ? e.mesh.geometry.id : 0)) % 1e9;
+    });
+    return key;
+  }
+  // con pocas lamparas cada una alumbra mas; con muchas se reparten
+  const lampPower = g => g.k * g.shine * 1.6 / Math.sqrt(glowing.size) * (1 + 1.5 / Math.sqrt(glowing.size));
   function updShine(updated) {
     const spots = [];
-    if (glowing.size) {
-      if (!updated) scene.updateMatrixWorld();
-      const reachBase = floorFrame().max * 0.55;
-      const eye = app.camera().position;
-      glowing.forEach(g => {
-        if (!(g.shine > 0)) return;
-        const f = frameOf(g.mesh);
-        const b = boxOf(g.mesh), size = b.getSize(V()), ws = g.mesh.getWorldScale(V());
-        const dims = [Math.abs(size.x * ws.x), Math.abs(size.y * ws.y), Math.abs(size.z * ws.z)];
-        const axis = dims.indexOf(Math.max(...dims)), second = [...dims].sort((a, c) => c - a)[1];
-        const n = dims[axis] > second * 4 ? 3 : 1; // una linea larga alumbra a lo largo
-        for (let i = 0; i < n; i++) {
-          const at = b.getCenter(V());
-          if (n > 1) at['xyz'[axis]] += size['xyz'[axis]] * (i - 1) * 0.36;
-          at.applyMatrix4(g.mesh.matrixWorld);
-          spots.push({ at, color: g.color, power: g.k * g.shine * 1.6 / Math.sqrt(n * Math.max(1, glowing.size)), reach: Math.max(f.mid * 3, reachBase) * g.reach, d: at.distanceTo(eye) });
-        }
-      });
-      spots.sort((a, b) => a.d - b.d);
+    if (glowing.size && !updated) scene.updateMatrixWorld();
+    const wide = glowing.size ? floorFrame().max * 0.55 : 0;
+    glowing.forEach(g => {
+      if (!(g.shine > 0)) return;
+      const f = frameOf(g.mesh);
+      const b = boxOf(g.mesh), size = b.getSize(V()), ws = g.mesh.getWorldScale(V());
+      const dims = [Math.abs(size.x * ws.x), Math.abs(size.y * ws.y), Math.abs(size.z * ws.z)];
+      const axis = dims.indexOf(Math.max(...dims)), second = [...dims].sort((a, c) => c - a)[1];
+      const n = dims[axis] > second * 4 ? 3 : 1; // una linea larga alumbra a lo largo
+      const reach = Math.max(f.mid * 3, wide) * g.reach * 0.13;
+      for (let i = 0; i < n; i++) {
+        const at = b.getCenter(V());
+        if (n > 1) at['xyz'[axis]] += size['xyz'[axis]] * (i - 1) * 0.36;
+        at.applyMatrix4(g.mesh.matrixWorld);
+        spots.push({ at, color: g.color, power: lampPower(g) * reach * reach / n, reach });
+      }
+    });
+    if (frameNo++ % 30 === 0) {
+      try { look = { lamps: 150, bright: 50, fill: 40, ...JSON.parse(localStorage.getItem('3dpro-render')) }; } catch { /* sin preferencia */ }
     }
-    const want = Math.min(MAX_SHINE, Math.ceil(spots.length / 4) * 4);
+    ownGlow(spots);
+    // de a pocos tamaños, para no rearmar los materiales a cada rato
+    const want = !spots.length ? 0 : spots.length <= 2 ? 2 : MAX_SHINE;
+    const shadows = !tabletShine;
     while (shine.length < want) {
-      const l = new THREE.PointLight(0xffffff, 0, 1, 0);
+      const l = new THREE.PointLight(0xffffff, 0, 0, 2);
       l.userData.shine = true;
+      l.shadow.autoUpdate = false;
+      l.shadow.mapSize.set(512, 512);
+      l.shadow.radius = LAMP_BLUR;
+      l.shadow.bias = -0.003;
       fxGroup.add(l);
       shine.push(l);
     }
-    if (!want) while (shine.length) { const l = shine.pop(); fxGroup.remove(l); l.dispose(); }
+    while (shine.length > want) { const l = shine.pop(); fxGroup.remove(l); l.dispose(); }
+    if (want && roomLight.parent !== fxGroup) fxGroup.add(roomLight);
+    else if (!want && roomLight.parent) roomLight.removeFromParent();
+    if (!want) { zones = []; zonesKey = ''; return; }
+
+    let sum = 0;
+    spots.forEach((s, i) => { sum += (s.at.x * 3 + s.at.y * 5 + s.at.z * 7) * (i % 13 + 1); });
+    const key = want + ' ' + spots.length + ' ' + sum.toFixed(1);
+    const moved = key !== zonesKey;
+    if (moved) { zonesKey = key; zones = makeZones(spots, want); }
+    if (shadows && (moved || frameNo % 4 === 0)) {
+      const now = sceneKey();
+      if (moved || now !== shadowKey) { shadowKey = now; shine.forEach(l => { l.userData.stale = true; }); }
+    }
+    const factor = 0.75 * Math.pow(2, (look.lamps + look.bright) / 100);
+    const tint = new THREE.Color(), room = new THREE.Color(0, 0, 0), floor = floorFrame().max;
     shine.forEach((l, i) => {
-      const s = spots[i];
-      if (!s) { l.intensity = 0; return; }
-      l.position.copy(s.at);
-      l.color.set(s.color);
-      l.distance = s.reach;
-      l.intensity = s.power;
+      const z = zones[i];
+      l.shadow.intensity = z ? 1 : 0;
+      if (!z) { l.intensity = 0; return; }
+      let power = 0;
+      l.color.setRGB(0, 0, 0);
+      z.members.forEach(k => { const s = spots[k]; power += s.power; l.color.add(tint.set(s.color).multiplyScalar(s.power)); });
+      if (power > 0) l.color.multiplyScalar(1 / power);
+      l.position.copy(spots[z.heart].at);
+      l.intensity = power * factor;
+      // decay negativo = tamaño de la zona que alumbra (ver softLamps)
+      l.decay = -Math.max(z.spread * 0.7, spots[z.heart].reach * 0.25);
+      // lo muy pegado no da sombra: suele ser el soporte de la propia lampara
+      const lens = l.shadow.camera, near = Math.max(0.5, -l.decay * 0.5), far = Math.max(500, floor * 3);
+      if (Math.abs(lens.near / near - 1) > 0.01 || Math.abs(lens.far / far - 1) > 0.01) {
+        lens.near = near;
+        lens.far = far;
+        lens.updateProjectionMatrix();
+        l.shadow.normalBias = near * 0.12;
+        l.userData.stale = true;
+      }
     });
+    // cuanto llega de rebote: lo que se alumbran entre si las zonas
+    zones.forEach(a => shine.forEach((l, j) => {
+      if (!zones[j] || !(l.intensity > 0)) return;
+      const r = spots[a.heart].reach, d = spots[a.heart].at.distanceToSquared(l.position) + r * r * 1.5 + l.decay * l.decay;
+      room.add(tint.copy(l.color).multiplyScalar(l.intensity / d / zones.length));
+    }));
+    const dim = showOf() || volOf(), k = dim ? 1 - dim.dark / 100 : 1;
+    const fill = dim ? (1 - k) * look.fill / 100 * k * Math.pow(2, look.bright / 100) * FILL_LIVE : 0;
+    roomLight.color.copy(room).multiplyScalar(BOUNCE_LIVE * Math.min(1, spots.length / 12)) // una sola cosa que brilla no llena una sala
+     .addScalar(fill);
+    roomLight.intensity = 1;
+    // una sombra por cuadro, para que no se trabe al mover cosas
+    const next = filming ? shine.filter(l => l.userData.stale) : shine.filter(l => l.userData.stale).slice(0, 1);
+    next.forEach(l => { l.userData.asked = true; });
   }
+  const BOUNCE_LIVE = 0.09, FILL_LIVE = 0.8;
 
   // ---------------- giro y articulaciones (se ponen antes de dibujar y se sacan despues) ----------------
   // Cada pieza puede colgar de otra (brazo -> pala, base -> cabeza, foco -> brazo):
@@ -1837,11 +2137,18 @@ export function initPartFX(app) {
     const base = ambient(camera);
     const light = darken(camera);
     const lit = [];
-    glowing.forEach((g, mesh) => { lit.push([mesh, mesh.material]); mesh.material = hotMat(mesh, g, false); });
+    glowing.forEach((g, mesh) => { lit.push([mesh, mesh.material, mesh.castShadow]); mesh.material = hotMat(mesh, g, false); mesh.castShadow = false; });
+    // una lampara recien puesta no puede dar sombra hasta tener la suya calculada
+    const maps = renderer.shadowMap, canCast = !tabletShine && maps.enabled && (maps.autoUpdate || maps.needsUpdate);
+    shine.forEach(l => {
+      if (l.shadow.map) { l.castShadow = true; if (l.userData.asked) l.shadow.needsUpdate = true; }
+      else if ((l.castShadow = canCast)) l.shadow.needsUpdate = true;
+    });
     const undress = hologram.dress();
     const air = !camera.isOrthographicCamera && volOf();
     if (air) volume.shadows(air.shadow ? volumes : [], [fxGroup, ...app.marks().filter(Boolean)], filming);
-    try { paint(camera, backdrop); } finally { undress(); lit.forEach(([mesh, m]) => { mesh.material = m; }); light(); base(); }
+    try { paint(camera, backdrop); } finally { undress(); lit.forEach(([mesh, m, cast]) => { mesh.material = m; mesh.castShadow = cast; }); light(); base(); }
+    shine.forEach(l => { if (l.userData.asked && !l.shadow.needsUpdate) l.userData.stale = l.userData.asked = false; });
   }
   const backMat = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false, uniforms: { t: { value: null } },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
@@ -1855,7 +2162,7 @@ export function initPartFX(app) {
     const visit = o => {
       if (!o.visible) return;
       const hide = () => { o.visible = false; undo.push(() => { o.visible = true; }); };
-      if (o === hall || (o.parent !== fxGroup && !o.userData.fxGlow && (o.isLine || o.isPoints || o.isSprite))) return hide();
+      if (o === hall || o === pool || (o.parent !== fxGroup && !o.userData.fxGlow && (o.isLine || o.isPoints || o.isSprite))) return hide();
       if (o === fxGroup) return;
       if (o.isMesh && !o.userData.fxGlow) {
         const m = Array.isArray(o.material) ? o.material[0] : o.material;
@@ -2064,6 +2371,29 @@ export function initPartFX(app) {
         note.textContent = `Se le pone a las ${targetsList.length} piezas elegidas.`;
         body.appendChild(note);
       }
+      if (e) {
+        const lamps = app.targets(), on = lamps.some(t => t.fx?.beam?.on);
+        const lamp = button(on ? '✕ Apagar el foco' : '🔦 Que esta pieza sea un foco', () => {
+          lamps.forEach(t => {
+            const fx = { ...t.fx };
+            if (on) {
+              if (fx.beam) fx.beam = { ...fx.beam, on: false };
+              if (fx.neon?.lamp) delete fx.neon;
+            } else {
+              const tint = fx.neon?.on ? fx.neon.color || PIECE_FX.neon.fields[0].def : '#ffe6b8';
+              fx.beam = fx.beam ? { ...fx.beam, on: true } : { ...lampStart(t), on: true, color: tint };
+              if (!fx.neon?.on) fx.neon = { ...fx.neon, on: true, lamp: true, shine: 25, color: fx.beam.color || tint };
+            }
+            t.fx = fx;
+          });
+          if (!on) opened.add('beam');
+          app.pushHistory();
+          sync();
+        });
+        lamp.id = 'fxLampBtn';
+        lamp.title = 'La pieza se prende y tira un haz de luz hacia donde mira. Si tiene varios focos, sale uno de cada uno.';
+        body.appendChild(lamp);
+      }
       const others = [];
       app.sceneObjects.forEach(o => { if (o !== e && o !== last && usable(o) && !app.sourceOf(o)) others.push([String(o.id), app.nameOf(o)]); });
       // para colgar o pivotar sirve cualquier cosa de la lista de Objetos (grupos y luces tambien)
@@ -2075,12 +2405,18 @@ export function initPartFX(app) {
         const from = key === 'spin' ? last : e;
         if (!from) return;
         const d = { ...def, fields: def.fields.map(f => f.k === 'piece' ? { ...f, options: f.options.concat(others) }
+          : f.k === 'aim' ? { ...f, options: f.options.concat(movers.filter(([v]) => v !== String(from.id))) }
           : f.k === 'to' ? { ...f, options: f.options.concat(others) }
           : f.k === 'hang' ? { ...f, options: f.options.concat(movers) }
           : f.k === 'pivot' ? { ...f, options: f.options.concat(movers.map(([v, n]) => [v, 'Centro de «' + n + '»'])) } : f) };
+        let fresh = false;
         const write = patch => list().forEach(t => {
           const old = t.fx && t.fx[key];
           const next = { ...old, ...patch };
+          if (key === 'beam') {
+            if (!old) { Object.assign(next, lampStart(t), patch); fresh = true; }
+            else if (patch.dir === 'auto') delete next.dirs;
+          }
           if (key === 'spin') {
             if (next.hang === String(t.id)) next.hang = '';
             // si solo se cuelga o se posa, que no salga girando solo
@@ -2089,7 +2425,7 @@ export function initPartFX(app) {
           }
           t.fx = { ...t.fx, [key]: next };
         });
-        const box = block(key, d, from.fx && from.fx[key], opened.has(key), write, () => app.pushHistory(),
+        const box = block(key, d, from.fx && from.fx[key], opened.has(key), write, () => { app.pushHistory(); if (fresh) { opened.add(key); sync(); } },
           o => {
             if (o) opened.add(key); else opened.delete(key);
             if (key === 'spin') { if (!o) handMode(false); pivotShown = o ? last.id : null; }
@@ -2124,6 +2460,7 @@ export function initPartFX(app) {
           Object.entries(copied).forEach(([k, v]) => {
             // el giro va en lo elegido (un grupo gira entero), lo demas en cada pieza
             if (!(k === 'spin' ? app.selected() : app.targets()).includes(t)) return;
+            if (k === 'beam') { next[k] = { ...v }; delete next[k].dirs; return; } // cada pieza mira hacia su lado
             next[k] = k === 'spin' ? { ...v, ...Object.fromEntries(own.filter(o => next.spin?.[o] !== undefined).map(o => [o, next.spin[o]])) } : { ...v };
           });
           t.fx = next;
@@ -2212,7 +2549,7 @@ export function initPartFX(app) {
     airBtn.className = 'vp-pill-btn';
     airBtn.id = 'fxAirBtn';
     airBtn.textContent = '🌫️ Humo en luces';
-    airBtn.title = 'Las luces y los haces se ven en el aire, con humo que se mueve. Vuelve a tocar para apagarlo.';
+    airBtn.title = 'Las luces, los haces y las piezas con glow se ven en el aire, con humo que se mueve. Vuelve a tocar para apagarlo.';
     airBtn.addEventListener('click', () => {
       const on = !(env.vol && env.vol.on);
       env = { ...env, vol: { ...env.vol, on } };
@@ -2222,8 +2559,8 @@ export function initPartFX(app) {
       toggle(on);
       if (!on) return;
       let any = false;
-      app.sceneObjects.forEach(e => { if (app.isLightKind(e.kind) || e.fx?.beam?.on || e.fx?.light?.on) any = true; });
-      if (!any) app.toast('Para ver el humo hace falta una luz: agrega un foco, o ponle «Haz de luz» a una pieza (Material → Efectos).', 'info');
+      app.sceneObjects.forEach(e => { if (app.isLightKind(e.kind) || ['beam', 'light', 'neon', 'holo', 'parts'].some(k => e.fx?.[k]?.on)) any = true; });
+      if (!any) app.toast('Para ver el humo hace falta algo que alumbre: agrega un foco, o elige una pieza y toca «Que esta pieza sea un foco» (Material → Efectos).', 'info');
     });
     app.bar.appendChild(airBtn);
     const markShow = () => { showBtn.classList.toggle('active', !!(env.show && env.show.on)); app.wrap.ownerDocument.getElementById('fxAirBtn')?.classList.toggle('active', !!(env.vol && env.vol.on)); };
@@ -2292,7 +2629,7 @@ export function initPartFX(app) {
       hint.textContent = 'Los efectos de cada pieza están a la derecha, en Material → Efectos.';
       panel.appendChild(hint);
       Object.entries(ENV_FX).forEach(([key, def]) => {
-        panel.appendChild(block(key, def, env[key], envOpened.has(key),
+        panel.appendChild(block(key, def, key === 'show' ? showSaved() : env[key], envOpened.has(key),
           patch => { env = { ...env, [key]: { ...env[key], ...patch } }; markShow(); },
           () => app.envChanged(),
           o => { if (o) envOpened.add(key); else envOpened.delete(key); }));
@@ -2329,7 +2666,7 @@ export function initPartFX(app) {
       glowing.forEach((g, mesh) => {
         if (!(g.shine > 0) || !(g.k > 0)) return;
         const reach = Math.max(frameOf(g.mesh).mid * 3, wide) * g.reach * 0.13;
-        mesh.userData.renderLamp = { color: g.color, power: g.k * g.shine * 1.6 / Math.sqrt(glowing.size) * reach * reach };
+        mesh.userData.renderLamp = { color: g.color, power: lampPower(g) * reach * reach };
         undo.push(() => { delete mesh.userData.renderLamp; });
       });
       return () => undo.reverse().forEach(f => f());
@@ -2339,8 +2676,16 @@ export function initPartFX(app) {
     mood() {
       const a = ambOf(), sw = showOf(), dim = sw || volOf(), k = dim ? 1 - dim.dark / 100 : 1;
       const w = env.wet && env.wet.on ? merged(ENV_FX.wet, env.wet).str : sw && sw.floor ? 85 : 0;
-      return { light: (a ? a.light / 100 : 1) * k, env: (a ? a.envI / 100 : 1) * (dim ? Math.max(0.06, k) : 1),
-        night: dim && dim.dark > 30 ? night : null, mirror: w / 100 };
+      return { light: (a ? a.light / 100 : 1) * k, env: (a ? a.envI / 100 : 1) * (dim ? 0.06 + 0.94 * k : 1),
+        dark: 1 - k, night, mirror: w / 100 };
+    },
+    // se eligio otro ambiente: En vivo lo muestra
+    lookChosen() {
+      if (!env.show || env.show.dark === undefined) return ui.env();
+      const { dark, ...rest } = env.show;
+      env = { ...env, show: rest };
+      ui.env();
+      app.envChanged();
     },
     syncUI: () => ui.sync(),
     getEnv: () => JSON.parse(JSON.stringify(env)),

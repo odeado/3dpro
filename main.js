@@ -9147,17 +9147,8 @@ if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 function exportToGLB(...args) { return openings.withHoles(() => hardware.withHoles(() => exportToGLBDrilled(...args))); }
 function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
-  rigExportCache.clear();
   animExport = motions ? null : animation?.exportMotions() || null; // el movimiento de la linea de tiempo
-  const moves = motions || animExport?.motions || null;
-  const shown = [...objects].filter(([, e]) => !isBoolOperand(e) && e.kind !== 'camera');
-  const { bytes, exportedCount } = exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown), ...fur.exportEntries(shown)]), {
-    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : e.kind === 'fur' ? 'Pelo de ' + getOutlinerDisplayName(e.host) : getOutlinerDisplayName(e),
-    isLightKind,
-    getSkin: (e) => e.kind === 'fur' ? fur.exportSkin(e) : stickerSkinForExport(e),
-    getMotion: moves && ((e) => moves.get(e.host ? e.host.id : e.id)),
-    motionName: animExport ? 'Animación' : 'Armado'
-  });
+  const { bytes, exportedCount } = packGLB(objects, motions);
   animExport = null;
   if (!exportedCount) {
     showToast('No hay objetos visibles para exportar a GLB.', 'info');
@@ -9173,6 +9164,18 @@ function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${D
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast(`GLB exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
+}
+function packGLB(objects, motions = null) {
+  rigExportCache.clear();
+  const moves = motions || animExport?.motions || null;
+  const shown = [...objects].filter(([, e]) => !isBoolOperand(e) && e.kind !== 'camera');
+  return exportSceneToGLBBinary(new Map([...shown, ...stickerExportEntries(shown), ...fur.exportEntries(shown)]), {
+    getLabel: (e) => e.kind === 'sticker' ? 'Calcomania' : e.kind === 'fur' ? 'Pelo de ' + getOutlinerDisplayName(e.host) : getOutlinerDisplayName(e),
+    isLightKind,
+    getSkin: (e) => e.kind === 'fur' ? fur.exportSkin(e) : stickerSkinForExport(e),
+    getMotion: moves && ((e) => moves.get(e.host ? e.host.id : e.id)),
+    motionName: animExport ? 'Animación' : 'Armado'
+  });
 }
 
 if (exportGlbBtn) exportGlbBtn.addEventListener('click', () => exportToGLB());
@@ -14730,6 +14733,36 @@ function stickerSkinForExport(entry) {
   return { ...stickerSkinCache.get(entry.mesh), rig: skin.rig, matrix: skin.matrix };
 }
 
+// Al reproducir la animacion, como en un editor de video: se baja la nitidez
+// lo que haga falta para que no vaya a saltos. Al parar vuelve entera.
+const PREVIEW = [1, 0.75, 0.55];
+const preview = { on: false, level: 0, last: 0, sum: 0, n: 0 };
+function setViewRatio(ratio) {
+  if (renderer.getPixelRatio() === ratio) return;
+  renderer.setPixelRatio(ratio);
+  renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+}
+function previewQuality() {
+  const playing = !!animation?.playing(), now = performance.now();
+  if (!playing) {
+    if (preview.on) { preview.on = false; setViewRatio(Math.min(window.devicePixelRatio, 2)); }
+    return;
+  }
+  if (!preview.on) Object.assign(preview, { on: true, last: now, sum: 0, n: -4 }); // los primeros cuadros no cuentan
+  else {
+    if (preview.n >= 0) preview.sum += now - preview.last;
+    preview.n++;
+    // menos de unos 28 cuadros por segundo: un escalon mas abajo (se recuerda)
+    if (preview.n === 8) {
+      if (preview.sum / 8 > 36 && preview.level < PREVIEW.length - 1) preview.level++;
+      preview.sum = 0;
+      preview.n = 0;
+    }
+    preview.last = now;
+  }
+  setViewRatio(Math.min(window.devicePixelRatio, PREVIEW[preview.level]));
+}
+
 function animate() {
   requestAnimationFrame(animate);
   if (realRender.isOpen() || videoOut.busy()) return; // la tarjeta grafica queda libre para el render
@@ -14737,6 +14770,7 @@ function animate() {
   orbit.update();
   tickRig();
   animation?.tick();
+  previewQuality();
   if (sculptDragging) sculptStep();
   if (hairDragging && pendingHairPoint) {
     const p = nextHairPoint(pendingHairPoint.clientX, pendingHairPoint.clientY);
@@ -14824,7 +14858,9 @@ function animate() {
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = !moving;
-  if (!tourCam && !walkCam) pickPaint?.show();
+  if (!tourCam && !walkCam && !preview.on) pickPaint?.show();
+  const unseen = preview.on ? [transformHelper, handleGroup].filter(o => o.visible) : [];
+  unseen.forEach(o => { o.visible = false; });
   if (tourCam || walkCam) {
     renderTour(tourCam || walkCam);
   } else if (fourViewMode) {
@@ -14837,6 +14873,7 @@ function animate() {
   }
   renderer.shadowMap.autoUpdate = true; // los demas dibujos (fotos, export) como siempre
   pickPaint?.hide(); // solo se ve en el visor: nunca en videos ni exportados
+  unseen.forEach(o => { o.visible = true; });
   partFX.restoreSpin();
   assembly.restore();
   restoreXray();
@@ -15286,6 +15323,7 @@ scene.onAfterRender = () => { hardware.hideHoles(); openings.hideHoles(); };
 const looks = initLooks({
   wrap, scene, renderer, ground, sceneObjects,
   lights: { sun: dirLight, fill: fillLight, hemi: hemiLight, ambient: ambientLight },
+  lookChosen: () => partFX?.lookChosen(),
   applyStudio(preset, intensity, turnDeg) {
     if (currentEnvRenderTarget) clearHDRI();
     if (studioEnvSelect) studioEnvSelect.value = preset;
@@ -15370,6 +15408,7 @@ const lightBounce = createLightBounce(renderer); // rebote de luz en vivo
 lightBounce.mount(looks.photoButton);
 partFX = initPartFX({
   bounce: lightBounce,
+  look: () => looks.current().id,
   THREE, scene, renderer, sceneObjects, isLightKind: isLampKind,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   after: document.getElementById('matSection'),
@@ -15617,6 +15656,8 @@ const realRender = initRealRender({
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   scene, sceneObjects, boxTile, boxUV,
   viewCamera: () => cameras.fix(perspCam.clone()),
+  // El modelo quieto, para mostrarlo girando en ControlCasa mientras se renderiza
+  modelGLB: () => openings.withHoles(() => hardware.withHoles(() => packGLB(sceneObjects).bytes)),
   // Los efectos (rayos, particulas, humo, glow...) encima de la imagen calculada.
   // Con fixed = { t, dt } avanzan, para el video. Devuelve el lienzo con todo.
   drawEffects(camera, image, width, height, fixed) {

@@ -334,7 +334,7 @@ export function createAnimator(app) {
 
   function pose() {
     unwind();
-    refreshPaths();
+    if (!playing) refreshPaths(); // reproduciendo la curva no cambia
     const list = roots();
     // primero los huesos (con la figura quieta) y despues se mueve entera
     list.forEach((root) => {
@@ -1208,6 +1208,7 @@ export function createAnimator(app) {
       goto(Math.min(time, len));
       sync();
     },
+    playing: () => playing,
     // cada cuadro, antes de dibujar
     tick() {
       if (!open) return;

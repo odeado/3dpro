@@ -277,6 +277,7 @@ export function initLooks(ctx) {
     card.addEventListener('click', () => {
       state = { id: a.id, bright: 0, warm: 0, turn: null };
       save(); apply(); syncAmbUI();
+      ctx.lookChosen?.();
     });
     ambGrid.appendChild(card);
     return card;

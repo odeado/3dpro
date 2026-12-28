@@ -306,9 +306,13 @@ def load_scene(body):
     tree.links.new(env.outputs[0], back.inputs[0])
     back.inputs[1].default_value = sky['power']
     last = back
-    if sky.get('back'):
+    if sky.get('back') or sky.get('see', 1) != sky['power']:
         flat, mix, path = tree.nodes.new('ShaderNodeBackground'), tree.nodes.new('ShaderNodeMixShader'), tree.nodes.new('ShaderNodeLightPath')
-        flat.inputs[0].default_value = (*sky['back'], 1)
+        if sky.get('back'):
+            flat.inputs[0].default_value = (*sky['back'], 1)
+        else:  # el cielo se ve mas apagado de lo que alumbra
+            tree.links.new(env.outputs[0], flat.inputs[0])
+            flat.inputs[1].default_value = sky['see']
         tree.links.new(path.outputs['Is Camera Ray'], mix.inputs[0])
         tree.links.new(back.outputs[0], mix.inputs[1])
         tree.links.new(flat.outputs[0], mix.inputs[2])
