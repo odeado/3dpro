@@ -1,5 +1,6 @@
 // "Mi pack": una carpeta del computador con objetos (.obj), ambientes 360 y
-// destellos (PNG sobre negro). Se lee desde el PC; nada se copia a la app.
+// destellos (PNG sobre negro). Se lee desde el PC y se guarda una copia en este
+// navegador, para no pedir la carpeta cada vez. No va en el codigo ni se publica.
 import { textureFor } from './ModelImport.js';
 
 const IMG = /\.(png|jpe?g|webp)$/i;
@@ -44,8 +45,7 @@ function sortPack(files) {
 const nice = (name) => name.replace(/\.[^.]+$/, '').replace(/_/g, ' ');
 
 export function initMyPack(ctx) {
-  let pack = null, handle = null, tab = 'obj';
-  const urls = [];
+  let pack = null, tab = 'obj';
   const box = document.createElement('div');
   box.id = 'myPack';
   box.innerHTML = `<style>
@@ -118,7 +118,7 @@ export function initMyPack(ctx) {
     box.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     grid.textContent = '';
     if (!pack) {
-      hint.textContent = handle ? 'Toca "Elegir carpeta" para volver a abrir tu pack.' : 'Toca "Elegir carpeta" y busca tu carpeta VideoCopilot.';
+      hint.textContent = 'Toca "Elegir carpeta" y busca tu carpeta VideoCopilot. Es una sola vez.';
       return;
     }
     hint.textContent = pack[tab].length ? HINTS[tab] : 'En esa carpeta no encontré nada de esto.';
@@ -140,29 +140,40 @@ export function initMyPack(ctx) {
     }
   }
 
-  async function use(dir) {
-    hint.textContent = 'Leyendo la carpeta…';
-    pack = sortPack(await walk(dir, dir.name + '/', []));
+  // Muestra la carpeta recien elegida y deja guardado solo lo que se usa
+  async function keep(files) {
+    pack = sortPack(files);
     draw();
+    const used = new Map([...pack.obj, ...pack.obj.flatMap(o => o.maps), ...pack.env, ...pack.flare].map(f => [f.path, f]));
+    if (!used.size) return;
+    try {
+      const copy = [];
+      for (const f of used.values()) copy.push({ path: f.path, name: f.name, file: await f.get() });
+      await store('readwrite', s => s.put(copy, 'files'));
+      navigator.storage?.persist?.().catch(() => {});
+      ctx.toast('Tu pack quedó guardado: no hay que elegir la carpeta otra vez.', 'success');
+    } catch (err) {
+      console.error('Mi pack:', err);
+      ctx.toast('No pude guardar el pack (¿poco espacio?): habrá que elegir la carpeta otra vez.', 'error');
+    }
   }
 
   async function pick() {
     if (!window.showDirectoryPicker) return input.click();
     try {
-      // si ya la habia elegido, basta con dar permiso otra vez
-      if (handle && !pack && await handle.requestPermission({ mode: 'read' }) === 'granted') return use(handle);
-      handle = await window.showDirectoryPicker({ id: 'mipack' });
-      await store('readwrite', s => s.put(handle, 'dir')).catch(() => {});
-      await use(handle);
+      const dir = await window.showDirectoryPicker({ id: 'mipack' });
+      hint.textContent = 'Leyendo la carpeta…';
+      await keep(await walk(dir, dir.name + '/', []));
     } catch (err) {
       if (err.name !== 'AbortError') { console.error(err); input.click(); }
     }
   }
 
   input.addEventListener('change', () => {
-    pack = sortPack([...input.files].map(f => ({ path: f.webkitRelativePath || f.name, name: f.name, get: async () => f })));
+    const files = [...input.files].filter(f => /\.obj$/i.test(f.name) || IMG.test(f.name))
+      .map(f => ({ path: f.webkitRelativePath || f.name, name: f.name, get: async () => f }));
     input.value = '';
-    draw();
+    keep(files);
   });
   box.querySelector('[data-pick]').addEventListener('click', pick);
   box.querySelector('[data-close]').addEventListener('click', close);
@@ -172,9 +183,9 @@ export function initMyPack(ctx) {
   return {
     async open() {
       box.style.display = 'flex';
-      if (!pack && window.showDirectoryPicker) {
-        handle = handle || await store('readonly', s => s.get('dir')).catch(() => null);
-        if (handle && await handle.queryPermission({ mode: 'read' }) === 'granted') return use(handle);
+      if (!pack) {
+        const saved = await store('readonly', s => s.get('files')).catch(() => null);
+        if (saved) pack = sortPack(saved.map(f => ({ path: f.path, name: f.name, get: async () => f.file })));
       }
       draw();
     }
