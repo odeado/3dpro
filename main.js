@@ -21,6 +21,7 @@ import { HDRLoader } from './vendor/three-addons/loaders/HDRLoader.js';
 import { exportSceneToFBXBinary } from './vendor/FBXExporter.js';
 import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import * as SplinePath from './vendor/SplinePath.js';
+import { smartSnap } from './vendor/PenGuides.js';
 import { buildWallGeometry, wallPieces, wallRange, planeAxis } from './vendor/WallSweep.js';
 import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX, updateBoxSize, boxTile, boxUV } from './vendor/MaterialFX.js';
@@ -10189,6 +10190,8 @@ function pushSplineDraftHistory() {
   updateHistoryButtons();
 }
 function setSplineDraft(state) {
+  splineSmart = null;
+  splineHover = null;
   splinePoints = state ? state.points.map(p => p.clone()) : [];
   splineDraftHandles = state ? SplinePath.cloneHandles(state.handles) : [];
   splineDraftClosed = state ? state.closed : false;
@@ -10245,6 +10248,8 @@ function startSplinePointEdit(id) {
 }
 
 function stopSplinePointEdit() {
+  splineSmart = null;
+  splineHover = null;
   splineEditingId = null;
   activeSplinePointIndex = -1;
   splineGesture = null;
@@ -10378,7 +10383,7 @@ function splineDraftAt(anchor, clientX, clientY) {
 // --- Iman y guias, como en InDesign. Se usan los mismos botones de las piezas:
 // "Guias" alinea con otros puntos y piezas; "Iman" + "Paso" cae en la grilla. ---
 const AXIS_NAMES = ['x', 'y', 'z'];
-let splineGuides = []; // lineas magenta: pares de puntos del mundo
+let splineSmart = null; // guias magenta, cuadrito de 90 y cartel (en el mundo)
 
 // Con que se puede alinear: el origen, los otros puntos y las piezas
 function splineTargets(entry, skip) {
@@ -10396,36 +10401,94 @@ function splineTargets(entry, skip) {
   return list;
 }
 
-// Ajusta p (mundo) en los ejes "free". Las guias mandan sobre la grilla.
-function snapSplinePoint(p, free, targets, e) {
-  splineGuides = [];
+// Ajusta p (mundo) como la pluma de InDesign (ver vendor/PenGuides.js).
+// "k" es el punto que se pone o se mueve dentro de "pts" (coordenadas del mundo).
+function splineSnap(p, { pts, k, closed, axes, free, targets, e }) {
   const { rect, cam } = getPointerRayContext(e.clientX, e.clientY);
   const px = cam.isPerspectiveCamera
     ? 2 * cam.position.distanceTo(p) * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) / (cam.zoom * rect.height)
     : (cam.top - cam.bottom) / (cam.zoom * rect.height);
-  const reach = (e.pointerType === 'mouse' ? 8 : 14) * px;
-  const found = [];
-  free.forEach(a => {
-    let best = null;
-    if (guidesOn) targets.forEach(t => {
-      const d = Math.abs(t[a] - p[a]);
-      if (d <= reach && (!best || d < best.d - 0.01 || (d < best.d + 0.01 && t.distanceTo(p) < best.t.distanceTo(p)))) best = { d, t };
-    });
-    if (best) { p[a] = best.t[a]; found.push({ a, t: best.t }); }
-    else if (snapEnabled && snapGridStep > 0) p[a] = Math.round(p[a] / snapGridStep) * snapGridStep;
+  const n = pts.length;
+  const loop = closed && k < n;
+  const at = i => loop ? pts[((i % n) + n) % n] : (i >= 0 && i < n ? pts[i] : null);
+  const prev = at(k - 1), before = at(k - 2), next = k < n ? at(k + 1) : null;
+  const mids = [], lengths = [];
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const a = pts[i], b = pts[(i + 1) % n];
+    if (i === k || (i + 1) % n === k) continue;
+    mids.push(a.clone().lerp(b, 0.5));
+    lengths.push(Math.hypot(a[axes[0]] - b[axes[0]], a[axes[1]] - b[axes[1]]));
+  }
+  const smart = smartSnap(p, {
+    axes, free, prev, before: before === p ? null : before, next, mids, lengths, targets,
+    fixed: AXIS_NAMES.filter(a => !axes.includes(a)),
+    points: pts.filter((_, i) => i !== k && i !== 0),
+    first: k !== 0 && n > 1 ? pts[0] : null,
+    reach: (e.pointerType === 'mouse' ? 8 : 14) * px,
+    guides: guidesOn, shift: !!e.shiftKey,
+    grid: snapEnabled && snapGridStep > 0 ? snapGridStep : 0,
+    unit: displayUnit === 'cm' ? 10 : 1, unitName: displayUnit
   });
-  found.forEach(f => { const from = f.t.clone(); from[f.a] = p[f.a]; splineGuides.push([from, p.clone()]); });
-  return p;
+  // Sobre la punta de la linea ya terminada no hay nada que "cerrar"
+  if (smart.text.startsWith('Cerrar') && (closed || n < 3)) smart.text = smart.text.replace('Cerrar', 'Punto');
+  smart.at = smart.point;
+  splineSmart = smart;
+  return smart.point.clone();
 }
 
-// Punto de una figura (coordenadas locales): se ajusta en el mundo y vuelve
-function snapSplineLocal(entry, plane, local, start, targets, e) {
-  const world = local.clone().applyMatrix4(entry.mesh.matrixWorld);
-  const from = start.clone().applyMatrix4(entry.mesh.matrixWorld);
-  snapSplinePoint(world, AXIS_NAMES.filter(a => Math.abs(world[a] - from[a]) > 1e-4), targets, e);
-  entry.mesh.worldToLocal(world);
-  if (plane) world[plane.axis] = start[plane.axis];
-  return world;
+// El punto nuevo de un trazo que se esta dibujando
+function snapDraftNew(clientX, clientY, e) {
+  return splineSnap(nextSplineDraftPoint(clientX, clientY), {
+    pts: splinePoints, k: splinePoints.length, closed: false, axes: splineDraftAxes(e),
+    targets: splineTargets(null, -1), e
+  });
+}
+
+// Los dos ejes del mundo en los que esta acostada una figura
+function splineEntryAxes(entry, plane, e) {
+  if (!plane) return splineDraftAxes(e);
+  const normal = new THREE.Vector3();
+  normal[plane.axis] = 1;
+  normal.applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion()));
+  const flat = AXIS_NAMES.slice().sort((a, b) => Math.abs(normal[b]) - Math.abs(normal[a]))[0];
+  return AXIS_NAMES.filter(a => a !== flat);
+}
+
+// Punto de una figura (coordenadas locales): se ajusta en el mundo y vuelve.
+// Si "k" es un punto nuevo (al principio o al final), va con su vecino.
+function snapSplineLocal(entry, plane, local, start, targets, e, k, atStart) {
+  entry.mesh.updateWorldMatrix(true, false);
+  const toWorld = v => v.clone().applyMatrix4(entry.mesh.matrixWorld);
+  let pts = entry.splinePoints.map(toWorld);
+  let closed = isClosedCurve(entry);
+  if (atStart) { pts = pts.reverse(); closed = false; }
+  if (k == null) k = pts.length;
+  const world = toWorld(local), from = toWorld(start);
+  const axes = splineEntryAxes(entry, plane, e);
+  const free = k < pts.length ? axes.filter(a => Math.abs(world[a] - from[a]) > 1e-4) : axes;
+  const out = splineSnap(world, { pts, k, closed, axes, free, targets, e });
+  entry.mesh.worldToLocal(out);
+  if (plane) out[plane.axis] = start[plane.axis];
+  return out;
+}
+
+// Vista previa antes de tocar (mouse, o lapiz flotando encima)
+function updateSplineHover(e) {
+  splineHover = null;
+  splineSmart = null;
+  if (e.target !== renderer.domElement || e.buttons || e.pointerType === 'touch') return;
+  const entry = editedSplineEntry();
+  if (!entry) {
+    if (splinePoints.length) splineHover = { point: snapDraftNew(e.clientX, e.clientY, e), from: splinePoints.length - 1 };
+    return;
+  }
+  const n = entry.splinePoints.length, k = activeSplinePointIndex;
+  if (isClosedCurve(entry) || isLocked(entry) || (k !== n - 1 && k !== 0) || splineHit(e)) return;
+  const atStart = k === 0 && n > 1;
+  const ref = entry.splinePoints[atStart ? 0 : n - 1];
+  const plane = splinePlaneOf(entry);
+  const q = splineLocalAt(entry, plane, ref, e.clientX, e.clientY);
+  if (q) splineHover = { point: snapSplineLocal(entry, plane, q, ref, splineTargets(entry, -1), e, null, atStart), from: atStart ? 0 : n - 1 };
 }
 
 // Los dos ejes que se ven al dibujar (el tercero es la profundidad)
@@ -10445,8 +10508,8 @@ function snapSplineHandle(v, e) {
   const angle = Math.atan2(v[w], v[u]);
   const step = Math.PI / 4;
   const near = Math.round(angle / step) * step;
-  if (e.shiftKey || (guidesOn && Math.abs(angle - Math.round(angle / (step * 2)) * step * 2) < 0.07)) {
-    const a = e.shiftKey ? near : Math.round(angle / (step * 2)) * step * 2;
+  if (e.shiftKey || (guidesOn && Math.abs(angle - near) < 0.07)) {
+    const a = near;
     const flat = Math.hypot(v[u], v[w]);
     v[u] = Math.cos(a) * flat;
     v[w] = Math.sin(a) * flat;
@@ -10513,7 +10576,7 @@ wrap.addEventListener('pointerdown', (e) => {
       g.mode = 'draftHandle'; g.index = hit.index; g.side = hit.side;
       g.smooth = SplinePath.isSmooth(splineDraftHandles[hit.index]);
     } else {
-      splinePoints.push(snapSplinePoint(nextSplineDraftPoint(e.clientX, e.clientY), splineDraftAxes(e), splineTargets(null, -1), e));
+      splinePoints.push(snapDraftNew(e.clientX, e.clientY, e));
       splineDraftHandles.push(SplinePath.zeroHandle());
       g.index = splinePoints.length - 1;
     }
@@ -10545,17 +10608,19 @@ wrap.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   orbit.enabled = false;
   splineGesture = g;
+  splineHover = null;
+  if (g.mode !== 'draw' || g.closing) splineSmart = null;
 }, { capture: true });
 
 window.addEventListener('pointermove', (e) => {
   if (toolMode !== 'spline') return;
   const g = splineGesture;
-  if (!g) { splineHover = e.pointerType === 'mouse' && e.target === renderer.domElement ? { x: e.clientX, y: e.clientY } : null; return; }
+  if (!g) { updateSplineHover(e); return; }
   if (e.pointerId !== g.id) return;
   if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.limit) return;
   g.moved = true;
   const entry = editedSplineEntry();
-  splineGuides = [];
+  splineSmart = null;
   if ((g.mode === 'point' || g.mode === 'draftPoint') && !g.targets) g.targets = splineTargets(entry, g.index);
   if (g.mode === 'draw') { // arrastrar al poner el punto saca los tiradores
     const p = splinePoints[g.index];
@@ -10568,7 +10633,11 @@ window.addEventListener('pointermove', (e) => {
     const q = splineDraftAt(g.start, e.clientX, e.clientY);
     if (q) {
       const to = q.sub(g.grab).add(g.start);
-      splinePoints[g.index].copy(snapSplinePoint(to, AXIS_NAMES.filter(a => Math.abs(to[a] - g.start[a]) > 1e-4), g.targets, e));
+      const axes = splineDraftAxes(e);
+      splinePoints[g.index].copy(splineSnap(to, {
+        pts: splinePoints.slice(), k: g.index, closed: splineDraftClosed, axes,
+        free: axes.filter(a => Math.abs(to[a] - g.start[a]) > 1e-4), targets: g.targets, e
+      }));
     }
   } else if (g.mode === 'draftHandle') {
     const p = splinePoints[g.index];
@@ -10579,7 +10648,7 @@ window.addEventListener('pointermove', (e) => {
     if (!q) return;
     ensureHandles(entry);
     const to = q.sub(g.grab).add(g.start);
-    entry.splinePoints[g.index].copy(snapSplineLocal(entry, g.plane, to, g.start, g.targets, e));
+    entry.splinePoints[g.index].copy(snapSplineLocal(entry, g.plane, to, g.start, g.targets, e, g.index));
     regenerateEntryFromPoints(entry);
     updateSplineBar();
   } else if (entry && g.mode === 'handle') {
@@ -10604,7 +10673,8 @@ function endSplineGesture(e) {
   const g = splineGesture;
   if (!g || e.pointerId !== g.id) return;
   splineGesture = null;
-  splineGuides = [];
+  // Con lapiz no hay vista previa: el cartel queda a la vista despues de poner el punto
+  if (g.mode !== 'draw' && g.mode !== 'extend') splineSmart = null;
   orbit.enabled = true;
   if (toolMode !== 'spline') return;
   const entry = editedSplineEntry();
@@ -10621,8 +10691,8 @@ function endSplineGesture(e) {
     const plane = splinePlaneOf(entry);
     let p = splineLocalAt(entry, plane, ref, e.clientX, e.clientY);
     if (!p) return;
-    p = snapSplineLocal(entry, plane, p, ref, splineTargets(entry, -1), e);
-    splineGuides = [];
+    p = snapSplineLocal(entry, plane, p, ref, splineTargets(entry, -1), e, null, atStart);
+    splineHover = null;
     const handles = ensureHandles(entry);
     if (atStart) { entry.splinePoints.unshift(p); handles.unshift(SplinePath.zeroHandle()); }
     else { entry.splinePoints.push(p); handles.push(SplinePath.zeroHandle()); }
@@ -10653,6 +10723,7 @@ function setSplinePointType(smooth, index = activeSplinePointIndex) {
 }
 
 function deleteSplinePoint() {
+  splineSmart = null;
   const k = activeSplinePointIndex;
   const entry = editedSplineEntry();
   const points = entry ? entry.splinePoints : splinePoints;
@@ -10789,20 +10860,14 @@ function splineOverlayView(rect, wrapRect) {
     d += s.straight ? 'L' + xy(px(s.p3)) : 'C' + xy(px(s.c1)) + ' ' + xy(px(s.c2)) + ' ' + xy(px(s.p3));
   });
   let out = `<path d="${d}" class="sp-line"/>`;
-  // Guia desde el ultimo punto al cursor, como la pluma de InDesign
-  if (!view.entry && !splineGesture && splineHover) {
-    out += `<path d="M${xy(px(view.points[view.points.length - 1]))}L${xy(splineHover)}" class="sp-guide"/>`;
+  // Linea punteada hasta donde quedaria el punto nuevo, como la pluma de InDesign
+  if (!splineGesture && splineHover && view.points[splineHover.from]) {
+    const to = px(splineHover.point);
+    out += `<path d="M${xy(px(view.points[splineHover.from]))}L${xy(to)}" class="sp-guide"/>` +
+      `<circle cx="${(to.x - rect.left).toFixed(1)}" cy="${(to.y - rect.top).toFixed(1)}" r="4" class="sp-next"/>`;
   }
-  // Guias magenta mientras se arrastra (van en coordenadas del mundo)
-  splineGuides.forEach(([a, b]) => {
-    const s = [a, b].map(w => {
-      const v = w.clone().project(cam);
-      return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height };
-    });
-    const dx = s[1].x - s[0].x, dy = s[1].y - s[0].y, len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len * 30, uy = dy / len * 30;
-    out += `<path d="M${xy({ x: s[0].x - ux, y: s[0].y - uy })}L${xy({ x: s[1].x + ux, y: s[1].y + uy })}" class="sp-snap"/>`;
-  });
+  const smartSvg = splineSmart ? splineSmartSvg(rect, view, xy) : { under: '', over: '' };
+  out += smartSvg.under;
   const k = activeSplinePointIndex;
   if (k >= 0 && k < view.points.length) {
     ['i', 'o'].forEach(side => {
@@ -10818,7 +10883,43 @@ function splineOverlayView(rect, wrapRect) {
     const cls = 'sp-point' + (i === k ? ' on' : '') + (i === 0 && !view.closed ? ' first' : '');
     out += `<rect x="${(q.x - rect.left - 6).toFixed(1)}" y="${(q.y - rect.top - 6).toFixed(1)}" width="12" height="12" class="${cls}"/>`;
   });
+  out += smartSvg.over;
   return `<svg x="${rect.left - wrapRect.left}" y="${rect.top - wrapRect.top}" width="${rect.width}" height="${rect.height}">${out}</svg>`;
+}
+
+// Guias magenta, cuadrito de 90, circulo al pegarse y cartel con angulo y largo
+function splineSmartSvg(rect, view, xy) {
+  const px = w => view.toPx(view.entry ? view.entry.mesh.worldToLocal(w.clone()) : w);
+  const rel = q => ({ x: q.x - rect.left, y: q.y - rect.top });
+  const sm = splineSmart;
+  let under = '', over = '';
+  sm.lines.forEach(([a, b, extra]) => {
+    const s = [px(a), px(b)];
+    const dx = s[1].x - s[0].x, dy = s[1].y - s[0].y, len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len * 30 * extra, uy = dy / len * 30 * extra;
+    under += `<path d="M${xy({ x: s[0].x - ux, y: s[0].y - uy })}L${xy({ x: s[1].x + ux, y: s[1].y + uy })}" class="sp-snap"/>`;
+  });
+  if (sm.square) {
+    const { at, d1, d2 } = sm.square;
+    const o = px(at);
+    const side = d => {
+      const q = px(at.clone().add(d)), l = Math.hypot(q.x - o.x, q.y - o.y) || 1;
+      return { x: (q.x - o.x) / l * 16, y: (q.y - o.y) / l * 16 };
+    };
+    const a = side(d1), b = side(d2);
+    under += `<path d="M${xy({ x: o.x + a.x, y: o.y + a.y })}L${xy({ x: o.x + a.x + b.x, y: o.y + a.y + b.y })}L${xy({ x: o.x + b.x, y: o.y + b.y })}" class="sp-right"/>`;
+  }
+  if (sm.ring) {
+    const q = rel(px(sm.ring));
+    over += `<circle cx="${q.x.toFixed(1)}" cy="${q.y.toFixed(1)}" r="12" class="sp-ring"/>`;
+  }
+  if (sm.text) {
+    const q = rel(px(sm.at));
+    const x = Math.max(4, Math.min(q.x + 18, rect.width - sm.text.length * 7.5 - 4));
+    const y = q.y - 20 > 16 ? q.y - 20 : q.y + 32;
+    over += `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" class="sp-label">${sm.text}</text>`;
+  }
+  return { under, over };
 }
 
 // Cada cuadro
