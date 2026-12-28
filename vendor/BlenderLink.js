@@ -21,6 +21,8 @@ export async function blenderState(wait = 1500) {
 
 // Abre el motor (funciona despues de haber usado MotorBlender.bat una vez)
 export function openBlender() {
+  // dentro de ExploradorR lo abre el mismo, sin permiso del navegador
+  if (window.__TAURI_INTERNALS__ && window.api && window.api.openPath) { window.api.openPath('motor3dpro://abrir').catch(() => {}); return; }
   const frame = document.createElement('iframe');
   frame.style.display = 'none';
   frame.src = 'motor3dpro://abrir';
@@ -122,6 +124,9 @@ export function stopBlender() {
   return ask('/parar', '{}', AbortSignal.timeout(3000)).catch(() => {});
 }
 export const blenderRestarting = () => performance.now() - stoppedAt < 15000;
+
+// Deja una copia del render en Imagenes/3DPro: sale en la ventanita junto al reloj
+export const saveRender = (blob, name) => ask(`/guardar?nombre=${encodeURIComponent(name)}`, blob).then(() => true, () => false);
 
 export const sendScene = async (built, options) => { await ask('/escena', await pack(built, options)); };
 

@@ -157,7 +157,7 @@ function mirrorQuickAdd() {
 function groupFileMenu() {
   const menu = document.querySelector('#fileMenu .dropdown-content');
   if (!menu) return;
-  const items = ['exportBtn', 'exportObjBtn', 'exportFbxBtn', 'exportGlbBtn']
+  const items = ['exportBtn', 'exportObjBtn', 'exportFbxBtn', 'exportSelFbxBtn', 'exportGlbBtn']
     .map(id => document.getElementById(id)).filter(Boolean);
   if (!items.length) return;
   const mark = document.createComment('exportar');

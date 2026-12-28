@@ -1209,6 +1209,8 @@ export function createAnimator(app) {
       sync();
     },
     playing: () => playing,
+    // la escena esta puesta en otro segundo (lo que se ve no es la figura quieta)
+    posing: () => fromVideo || playing || (open && time > 1e-6),
     // cada cuadro, antes de dibujar
     tick() {
       if (!open) return;

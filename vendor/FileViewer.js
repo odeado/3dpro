@@ -2,7 +2,7 @@
 // selector de ExploradorR (carpetas, atras/adelante, direccion, accesos, vista
 // previa). Un navegador solo ve las carpetas que se le dan: esas son los accesos.
 
-const PROJECT_RE = /\.3dpro$/i, MODEL_RE = /\.(glb|gltf|fbx)$/i, EXTRA_RE = /\.(bin|png|jpe?g|webp)$/i;
+const PROJECT_RE = /\.3dpro$/i, MODEL_RE = /\.(glb|gltf|fbx|obj)$/i, EXTRA_RE = /\.(bin|png|jpe?g|webp)$/i;
 const MAX_THUMB = 60 * 1024 * 1024, MAX_VIEW = 250 * 1024 * 1024;
 
 const CSS = `
@@ -577,7 +577,7 @@ export function createFileViewer(app) {
         <select data-filter>${TYPES.map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select>
         <div><span data-location></span><button type="button" data-cancel>Cancelar</button><button type="button" data-also hidden>Importar aquí</button><button type="button" data-ok class="primary"></button></div>
       </footer>
-      <input type="file" data-files multiple accept=".3dpro,.glb,.gltf,.fbx,.bin,.png,.jpg,.jpeg,.webp" hidden>`;
+      <input type="file" data-files multiple accept=".3dpro,.glb,.gltf,.fbx,.obj,.bin,.png,.jpg,.jpeg,.webp" hidden>`;
     const q = s => dialog.querySelector(s);
     ui = {
       dialog, nav: q('nav'), list: q('.fp-list'), view: q('.fp-preview-media'), note: q('.fp-preview-media .fp-preview-empty'), anim: q('.fp-anim'),

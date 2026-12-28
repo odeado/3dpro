@@ -2,7 +2,7 @@
 // En el navegador normal no se usa (ver FileViewer.js).
 export const insideExplorer = () => !!(window.__TAURI_INTERNALS__ && window.api && window.__xrUrl);
 
-const PROJECT_RE = /\.(3dpro|json)$/i, MODEL_RE = /\.(glb|gltf|fbx)$/i, EXTRA_RE = /\.(bin|png|jpe?g|webp)$/i;
+const PROJECT_RE = /\.(3dpro|json)$/i, MODEL_RE = /\.(glb|gltf|fbx|obj)$/i, EXTRA_RE = /\.(bin|png|jpe?g|webp)$/i;
 let frame = null, loading = null, busy = false;
 
 // El selector vive en su propio marco: asi se ve igual que en ExploradorR y sus estilos y teclas no se mezclan con 3DPro.
@@ -28,7 +28,7 @@ async function toFile(path) {
 
 // Un .gltf o .fbx puede traer sus imagenes y .bin al lado
 async function extrasOf(path) {
-  if (!/\.(gltf|fbx)$/i.test(path)) return [];
+  if (!/\.(gltf|fbx|obj)$/i.test(path)) return [];
   const dir = path.replace(/[\\/][^\\/]*$/, '');
   const list = await window.api.readDir(/:$/.test(dir) ? dir + '\\' : dir);
   if (!list || !list.ok) return [];
@@ -48,9 +48,9 @@ export async function pickWithExplorer(mode, app) {
       buttonLabel: opening ? 'Abrir' : 'Importar aquí',
       properties: opening ? ['openFile'] : ['openFile', 'multiSelections'],
       filters: [
-        { name: '3DPro, GLB y FBX', extensions: ['3dpro', 'glb', 'gltf', 'fbx'] },
+        { name: '3DPro, GLB y FBX', extensions: ['3dpro', 'glb', 'gltf', 'fbx', 'obj'] },
         { name: 'Proyectos (.3dpro, .json)', extensions: ['3dpro', 'json'] },
-        { name: 'Modelos (GLB, GLTF, FBX)', extensions: ['glb', 'gltf', 'fbx'] }
+        { name: 'Modelos (GLB, GLTF, FBX)', extensions: ['glb', 'gltf', 'fbx', 'obj'] }
       ]
     });
     frame.style.visibility = 'hidden';

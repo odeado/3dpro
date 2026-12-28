@@ -20,7 +20,22 @@ const select = (k, label, options, def) => ({ t: 'select', k, label, options, de
 const check = (k, label, def = false) => ({ t: 'check', k, label, def });
 // el "calor": centro casi blanco que pasa al color en el borde
 const heat = (def, temp = 0, k = 'heat') => [range(k, 'Calor del centro (%)', 0, 100, def), range('temp', 'Temperatura del núcleo (frío − / cálido +)', -100, 100, temp)];
-const FLARES = () => [['', 'Ninguno'], ...(globalThis.Flares ? globalThis.Flares.names().map(n => [n, n]) : [])];
+// Destellos traidos de "Mi pack": imagenes guardadas en el navegador
+const PACK_KEY = '3dpro-destellos';
+const packFlares = (() => { try { return JSON.parse(localStorage.getItem(PACK_KEY)) || {}; } catch { return {}; } })();
+const flareOptions = [['', 'Ninguno'], ...(globalThis.Flares ? globalThis.Flares.names().map(n => [n, n]) : []),
+  ...Object.keys(packFlares).map(n => ['pack:' + n, 'Mi pack: ' + n])];
+const FLARES = () => flareOptions;
+export function addPackFlare(name, image) {
+  const fresh = !packFlares[name];
+  packFlares[name] = image;
+  try { localStorage.setItem(PACK_KEY, JSON.stringify(packFlares)); } catch { if (fresh) delete packFlares[name]; return null; }
+  if (fresh) {
+    flareOptions.push(['pack:' + name, 'Mi pack: ' + name]);
+    document.querySelectorAll('#fxSection [data-k="glry"] select').forEach(s => s.add(new Option('Mi pack: ' + name, 'pack:' + name)));
+  }
+  return 'pack:' + name;
+}
 const music = () => [select('mm', 'Con música', MODES), select('mb', 'Qué parte de la música', BANDS)];
 
 // Lo que se le puede poner a una pieza
@@ -366,6 +381,16 @@ export function initPartFX(app) {
 
   const flareMaps = new Map();
   function flareMap(name, tint) {
+    if (name.startsWith('pack:')) { // una foto: conserva sus propios colores
+      const image = packFlares[name.slice(5)];
+      if (!image) return null;
+      if (!flareMaps.has(name)) {
+        const tex = new THREE.TextureLoader().load(image);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        flareMaps.set(name, tex);
+      }
+      return flareMaps.get(name);
+    }
     const key = name + tint;
     if (!flareMaps.has(key)) {
       const canvas = globalThis.Flares && globalThis.Flares.sprite(name, tint, 256);

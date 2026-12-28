@@ -1,5 +1,7 @@
 import * as THREE from './three.module.js';
 import { GLTFLoader } from './three-addons/loaders/GLTFLoader.js';
+import { OBJLoader } from './three-addons/loaders/OBJLoader.js';
+import { mergeGeometries, mergeVertices } from './three-addons/utils/BufferGeometryUtils.js';
 import { FBXLoader } from './three-addons/loaders/FBXLoader.js';
 import { DRACOLoader } from './three-addons/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from './three-addons/libs/meshopt_decoder.module.js';
@@ -11,13 +13,74 @@ import { HUMAN_BONES, fitHumanoid } from './RigMode.js';
 
 const SIZE = 200;          // medida mayor del modelo al entrar (mm)
 const TEXTURE_MAX = 1024;
-const MODEL_RE = /\.(glb|gltf|fbx)$/i;
+const MODEL_RE = /\.(glb|gltf|fbx|obj)$/i;
+
+// Un .obj suele venir sin su archivo de materiales: la imagen de cada material
+// se busca por el nombre (reloj_diffuse.jpg va con reloj.obj).
+const plain = (s) => String(s).toLowerCase().replace(/\.[^.]+$/, '').replace(/[^a-z0-9]/g, '');
+const ALIAS = { watch: 'seiko', chessboard: 'chessboard', grasspatch: 'grass' };
+export function textureFor(names, material, objName) {
+  const maps = names.map(n => ({ n, key: (/^(.*?)[ _-](diffuse|diffusion|albedo|color|basecolor)\.[a-z]+$/i.exec(n) || [])[1] }))
+    .filter(x => x.key).map(x => ({ n: x.n, key: plain(x.key + '.x') }));
+  const mat = plain(material + '.x'), obj = plain(objName);
+  const hit = maps.find(x => x.key === mat) || maps.find(x => x.key === obj) || maps.find(x => x.key === ALIAS[obj]) ||
+    // soda_can usa soda_diffuse (pero la rueda no le presta la llanta al neumatico)
+    maps.find(x => obj.startsWith(x.key));
+  return hit ? hit.n : null;
+}
+
+async function loadObj(main, files, manager) {
+  const source = new OBJLoader(manager).parse(await main.text());
+  // Todo lo del mismo material en una sola pieza (hay objetos con cientos de partes)
+  const byMat = new Map();
+  source.traverse(o => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const groups = o.geometry.groups.length ? o.geometry.groups : [{ start: 0, count: o.geometry.attributes.position.count, materialIndex: 0 }];
+    groups.forEach(g => {
+      const geo = new THREE.BufferGeometry();
+      for (const [name, size] of [['position', 3], ['normal', 3], ['uv', 2]]) {
+        const a = o.geometry.attributes[name];
+        const data = a ? a.array.slice(g.start * size, (g.start + g.count) * size) : new Float32Array(g.count * size);
+        geo.setAttribute(name, new THREE.BufferAttribute(data, size));
+      }
+      if (!o.geometry.attributes.normal) geo.computeVertexNormals();
+      const key = (mats[g.materialIndex] || mats[0]).name || o.name;
+      (byMat.get(key) || byMat.set(key, []).get(key)).push(geo);
+    });
+  });
+  const images = files.filter(f => f !== main);
+  const names = images.map(f => f.name);
+  const loaded = new Map();
+  const root = new THREE.Group();
+  for (const [key, list] of byMat) {
+    const glass = /glass|vidrio/i.test(key);
+    const material = new THREE.MeshStandardMaterial({ color: /trophy/i.test(main.name) ? 0xd4a63c : 0xb8b8b8, roughness: 0.45, metalness: /trophy/i.test(main.name) ? 0.8 : 0.1 });
+    const texture = !glass && textureFor(names, key, main.name);
+    if (texture) {
+      if (!loaded.has(texture)) {
+        const url = URL.createObjectURL(images[names.indexOf(texture)]);
+        const map = await new THREE.TextureLoader().loadAsync(url);
+        map.colorSpace = THREE.SRGBColorSpace;
+        loaded.set(texture, map);
+        URL.revokeObjectURL(url);
+      }
+      material.map = loaded.get(texture);
+      material.color.set(0xffffff);
+    }
+    if (glass) { material.color.set(0xdfefff); material.transparent = true; material.opacity = 0.25; material.roughness = 0.05; }
+    const mesh = new THREE.Mesh(mergeVertices(mergeGeometries(list)), material);
+    mesh.name = byMat.size > 1 ? key : '';
+    root.add(mesh);
+  }
+  return root;
+}
 
 const baseOf = (url) => decodeURIComponent(String(url)).split(/[\\/]/).pop().toLowerCase();
 
 export async function loadScene(files) {
   const main = files.find(f => MODEL_RE.test(f.name));
-  if (!main) throw new Error('Elige un archivo .glb, .gltf o .fbx.');
+  if (!main) throw new Error('Elige un archivo .glb, .gltf, .fbx u .obj.');
   const blobs = new Map(files.filter(f => f !== main).map(f => [f.name.toLowerCase(), URL.createObjectURL(f)]));
   const manager = new THREE.LoadingManager();
   const missing = new Set();
@@ -29,7 +92,8 @@ export async function loadScene(files) {
   try {
     const data = await main.arrayBuffer();
     let root;
-    if (/\.fbx$/i.test(main.name)) root = new FBXLoader(manager).parse(data, '');
+    if (/\.obj$/i.test(main.name)) root = await loadObj(main, files, manager);
+    else if (/\.fbx$/i.test(main.name)) root = new FBXLoader(manager).parse(data, '');
     else {
       const loader = new GLTFLoader(manager).setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder);
       const gltf = await loader.parseAsync(data, '');

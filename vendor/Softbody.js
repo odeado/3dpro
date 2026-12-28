@@ -4,6 +4,8 @@
 //
 // Simulacion: puntos unidos por distancias (Verlet), en mm y en el mundo.
 
+import { makeFall } from './Drop.js';
+
 const G = 9810;           // mm/s2
 const SUB = 8;            // sub-pasos por cuadro
 const DT = 1 / 60 / SUB;
@@ -154,77 +156,112 @@ function solveSelf(b) {
   }
 }
 
+// saca el punto p (que venia de s) de los triangulos; devuelve la normal si toco
+function pushOut(col, s, p, th) {
+  const T = col.tris;
+  let normal = null;
+  query(col,
+    Math.min(p[0], s[0]) - th, Math.min(p[1], s[1]) - th, Math.min(p[2], s[2]) - th,
+    Math.max(p[0], s[0]) + th, Math.max(p[1], s[1]) + th, Math.max(p[2], s[2]) + th,
+    o => {
+      const ux = T[o + 3] - T[o], uy = T[o + 4] - T[o + 1], uz = T[o + 5] - T[o + 2];
+      const vx = T[o + 6] - T[o], vy = T[o + 7] - T[o + 1], vz = T[o + 8] - T[o + 2];
+      let fx = uy * vz - uz * vy, fy = uz * vx - ux * vz, fz = ux * vy - uy * vx;
+      const len = Math.hypot(fx, fy, fz);
+      if (len < 1e-9) return;
+      fx /= len; fy /= len; fz /= len;
+      const d0 = (s[0] - T[o]) * fx + (s[1] - T[o + 1]) * fy + (s[2] - T[o + 2]) * fz;
+      const d1 = (p[0] - T[o]) * fx + (p[1] - T[o + 1]) * fy + (p[2] - T[o + 2]) * fz;
+      const side = d0 >= 0 ? 1 : -1;
+      // lo atraveso en este paso: vuelve al lado de donde venia
+      if (d0 * d1 < 0) {
+        const t = d0 / (d0 - d1);
+        const hx = s[0] + (p[0] - s[0]) * t, hy = s[1] + (p[1] - s[1]) * t, hz = s[2] + (p[2] - s[2]) * t;
+        closest(T, o, hx, hy, hz);
+        if (Math.hypot(cp[0] - hx, cp[1] - hy, cp[2] - hz) < 0.05) {
+          const push = side * th - d1;
+          p[0] += fx * push; p[1] += fy * push; p[2] += fz * push;
+          normal = [fx * side, fy * side, fz * side];
+          return;
+        }
+      }
+      closest(T, o, p[0], p[1], p[2]);
+      let ex = p[0] - cp[0], ey = p[1] - cp[1], ez = p[2] - cp[2];
+      const d = Math.hypot(ex, ey, ez);
+      if (d >= th) return;
+      if (d > 1e-5) { ex /= d; ey /= d; ez /= d; } else { ex = fx * side; ey = fy * side; ez = fz * side; }
+      p[0] = cp[0] + ex * th; p[1] = cp[1] + ey * th; p[2] = cp[2] + ez * th;
+      normal = [ex, ey, ez];
+    });
+  return normal;
+}
+
 function collide(b) {
-  const P = b.pos, S = b.start, O = b.old, th = b.th, col = b.collider, T = col.tris;
+  const P = b.pos, S = b.start, O = b.old, th = b.th;
+  const s = [0, 0, 0], p = [0, 0, 0];
   for (let i = 0; i < b.n; i++) {
     if (b.pins.has(i)) continue;
     const a = i * 3;
-    let nx = 0, ny = 0, nz = 0, hit = false;
-    query(col,
-      Math.min(P[a], S[a]) - th, Math.min(P[a + 1], S[a + 1]) - th, Math.min(P[a + 2], S[a + 2]) - th,
-      Math.max(P[a], S[a]) + th, Math.max(P[a + 1], S[a + 1]) + th, Math.max(P[a + 2], S[a + 2]) + th,
-      o => {
-        const ux = T[o + 3] - T[o], uy = T[o + 4] - T[o + 1], uz = T[o + 5] - T[o + 2];
-        const vx = T[o + 6] - T[o], vy = T[o + 7] - T[o + 1], vz = T[o + 8] - T[o + 2];
-        let fx = uy * vz - uz * vy, fy = uz * vx - ux * vz, fz = ux * vy - uy * vx;
-        const len = Math.hypot(fx, fy, fz);
-        if (len < 1e-9) return;
-        fx /= len; fy /= len; fz /= len;
-        const d0 = (S[a] - T[o]) * fx + (S[a + 1] - T[o + 1]) * fy + (S[a + 2] - T[o + 2]) * fz;
-        const d1 = (P[a] - T[o]) * fx + (P[a + 1] - T[o + 1]) * fy + (P[a + 2] - T[o + 2]) * fz;
-        const side = d0 >= 0 ? 1 : -1;
-        // lo atraveso en este paso: vuelve al lado de donde venia
-        if (d0 * d1 < 0) {
-          const t = d0 / (d0 - d1);
-          const hx = S[a] + (P[a] - S[a]) * t, hy = S[a + 1] + (P[a + 1] - S[a + 1]) * t, hz = S[a + 2] + (P[a + 2] - S[a + 2]) * t;
-          closest(T, o, hx, hy, hz);
-          if (Math.hypot(cp[0] - hx, cp[1] - hy, cp[2] - hz) < 0.05) {
-            const push = side * th - d1;
-            P[a] += fx * push; P[a + 1] += fy * push; P[a + 2] += fz * push;
-            nx = fx * side; ny = fy * side; nz = fz * side; hit = true;
-            return;
-          }
-        }
-        closest(T, o, P[a], P[a + 1], P[a + 2]);
-        let ex = P[a] - cp[0], ey = P[a + 1] - cp[1], ez = P[a + 2] - cp[2];
-        const d = Math.hypot(ex, ey, ez);
-        if (d >= th) return;
-        if (d > 1e-5) { ex /= d; ey /= d; ez /= d; } else { ex = fx * side; ey = fy * side; ez = fz * side; }
-        P[a] = cp[0] + ex * th; P[a + 1] = cp[1] + ey * th; P[a + 2] = cp[2] + ez * th;
-        nx = ex; ny = ey; nz = ez; hit = true;
-      });
-    if (P[a + 1] < b.floorY + th) { P[a + 1] = b.floorY + th; nx = 0; ny = 1; nz = 0; hit = true; }
-    if (hit) { // apoyado: se le quita la velocidad hacia la pieza y se frena (roce)
-      let vx = P[a] - O[a], vy = P[a + 1] - O[a + 1], vz = P[a + 2] - O[a + 2];
-      const vn = vx * nx + vy * ny + vz * nz;
-      vx -= nx * vn; vy -= ny * vn; vz -= nz * vn;
-      const keep = 1 - b.friction;
-      O[a] = P[a] - vx * keep; O[a + 1] = P[a + 1] - vy * keep; O[a + 2] = P[a + 2] - vz * keep;
-    }
+    for (let k = 0; k < 3; k++) { s[k] = S[a + k]; p[k] = P[a + k]; }
+    let n = pushOut(b.collider, s, p, th);
+    if (p[1] < b.floorY + th) { p[1] = b.floorY + th; n = [0, 1, 0]; }
+    if (!n) continue;
+    P[a] = p[0]; P[a + 1] = p[1]; P[a + 2] = p[2];
+    // apoyado: se le quita la velocidad hacia la pieza y se frena (roce)
+    let vx = p[0] - O[a], vy = p[1] - O[a + 1], vz = p[2] - O[a + 2];
+    const vn = vx * n[0] + vy * n[1] + vz * n[2];
+    vx -= n[0] * vn; vy -= n[1] * vn; vz -= n[2] * vn;
+    const keep = 1 - b.friction;
+    O[a] = p[0] - vx * keep; O[a + 1] = p[1] - vy * keep; O[a + 2] = p[2] - vz * keep;
   }
 }
 
-export function stepBody(b) { // un cuadro; devuelve cuanto se movio el punto mas rapido (mm)
+function subStep(b, f, from, aim) {
   const P = b.pos, S = b.start, O = b.old;
-  const before = Float32Array.from(P);
-  for (let s = 0; s < SUB; s++) {
-    for (let i = 0; i < b.n; i++) {
-      const a = i * 3, pin = b.pins.get(i);
-      S[a] = P[a]; S[a + 1] = P[a + 1]; S[a + 2] = P[a + 2];
-      if (pin) { P[a] = O[a] = pin[0]; P[a + 1] = O[a + 1] = pin[1]; P[a + 2] = O[a + 2] = pin[2]; continue; }
-      const vx = (P[a] - O[a]) * b.damp, vy = (P[a + 1] - O[a + 1]) * b.damp, vz = (P[a + 2] - O[a + 2]) * b.damp;
-      O[a] = P[a]; O[a + 1] = P[a + 1]; O[a + 2] = P[a + 2];
-      P[a] += vx; P[a + 1] += vy - G * DT * DT; P[a + 2] += vz;
-    }
-    for (let it = 0; it < 2; it++) solveLinks(b);
-    solveTethers(b);
-    if (b.tick++ % 4 === 0) solveSelf(b);
-    collide(b);
+  // los alfileres que se mueven avanzan de a poco, sin saltos
+  for (const [i, to] of aim) {
+    const at = from.get(i), last = b.last && b.last.get(i) || at;
+    b.pins.set(i, [last[0] + (to[0] - last[0]) * f, last[1] + (to[1] - last[1]) * f, last[2] + (to[2] - last[2]) * f]);
   }
-  let max = 0;
-  for (let i = 0; i < P.length; i += 3) max = Math.max(max, Math.abs(P[i] - before[i]) + Math.abs(P[i + 1] - before[i + 1]) + Math.abs(P[i + 2] - before[i + 2]));
-  return max;
+  for (let i = 0; i < b.n; i++) {
+    const a = i * 3, pin = b.pins.get(i);
+    S[a] = P[a]; S[a + 1] = P[a + 1]; S[a + 2] = P[a + 2];
+    if (pin) { P[a] = O[a] = pin[0]; P[a + 1] = O[a + 1] = pin[1]; P[a + 2] = O[a + 2] = pin[2]; continue; }
+    const vx = (P[a] - O[a]) * b.damp, vy = (P[a + 1] - O[a + 1]) * b.damp, vz = (P[a + 2] - O[a + 2]) * b.damp;
+    O[a] = P[a]; O[a + 1] = P[a + 1]; O[a + 2] = P[a + 2];
+    P[a] += vx; P[a + 1] += vy - G * DT * DT; P[a + 2] += vz;
+  }
+  for (let it = 0; it < 2; it++) solveLinks(b);
+  solveTethers(b);
+  if (b.tick++ % 4 === 0) solveSelf(b);
+  collide(b);
 }
+
+// Un cuadro de varias telas y piezas que caen, todas a la vez. Devuelve cuanto
+// se movio cada tela (mm).
+export function stepWorld(cloths, falls) {
+  const jobs = cloths.map(b => ({ b, before: Float32Array.from(b.pos), from: new Map(b.pins), aim: new Map(b.pins) }));
+  for (let s = 0; s < SUB; s++) {
+    for (const j of jobs) subStep(j.b, (s + 1) / SUB, j.from, j.aim);
+    for (const r of falls) r.integrate(DT);
+    for (const r of falls) {
+      r.contactStatic();
+      for (const other of falls) if (other !== r) r.contactBody(other);
+      for (const j of jobs) r.contactCloth(j.b);
+    }
+    for (const r of falls) r.velocities(DT);
+  }
+  return jobs.map(({ b, before, aim }) => {
+    b.pins = aim;
+    b.last = new Map(aim);
+    const P = b.pos;
+    let max = 0;
+    for (let i = 0; i < P.length; i += 3) max = Math.max(max, Math.abs(P[i] - before[i]) + Math.abs(P[i + 1] - before[i + 1]) + Math.abs(P[i + 2] - before[i + 2]));
+    return max;
+  });
+}
+
+export function stepBody(b) { return stepWorld([b], [])[0]; }
 
 // ---------- la tela y la cuerda como piezas ----------
 export function clothGridSize(sim) {
@@ -353,7 +390,9 @@ export function ropeGeometry(THREE, points, radius) {
 export function createSoftbody(app) {
   const { THREE, wrap, sceneObjects } = app;
   const isSoft = e => !!(e && e.sim && (e.kind === 'cloth' || e.kind === 'rope'));
-  let run = null;       // simulacion en marcha
+  const runs = new Map();   // entry -> simulacion en marcha
+  const seen = new WeakMap(); // entry -> donde estaba en el cuadro anterior
+  const rest = new Map();   // entry -> forma guardada mientras la animacion la mueve
   let pinning = false;  // "poner alfiler": el siguiente toque sobre la tela
   const v3 = a => new THREE.Vector3(a[0], a[1], a[2]);
   const toWorld = (entry, a) => v3(a).applyMatrix4(entry.mesh.matrixWorld);
@@ -361,7 +400,10 @@ export function createSoftbody(app) {
   // --- piezas contra las que choca ---
   function solids(self) {
     const list = [];
+    // lo que va cayendo choca aparte (se mueve y empuja la tela)
+    const moving = new Set(Array.from(falls.keys(), f => app.subtreeIds(f.id)).flat());
     sceneObjects.forEach(e => {
+      if (moving.has(e.id)) return;
       const m = e.mesh;
       if (e === self || !m.isMesh || !m.geometry || !m.geometry.attributes.position) return;
       if (!m.visible || app.isHidden(e) || e.kind === 'decal' || e.kind === 'hair') return;
@@ -397,18 +439,40 @@ export function createSoftbody(app) {
   }
 
   // --- arrancar, avanzar, parar ---
-  function start(entry, fromFlat) {
-    finish();
+  const centroidOf = geo => {
+    const p = geo.attributes.position.array, c = [0, 0, 0];
+    for (let i = 0; i < p.length; i += 3) { c[0] += p[i]; c[1] += p[i + 1]; c[2] += p[i + 2]; }
+    return new THREE.Vector3(c[0], c[1], c[2]).divideScalar(p.length / 3 || 1);
+  };
+  function remember(entry) {
     entry.mesh.updateWorldMatrix(true, false);
-    const sim = entry.sim, m = entry.mesh.matrixWorld;
+    const local = centroidOf(entry.mesh.geometry);
+    seen.set(entry, { matrix: entry.mesh.matrixWorld.clone(), local, world: local.clone().applyMatrix4(entry.mesh.matrixWorld) });
+  }
+  const worldPoints = (local, m) => {
+    const out = new Float32Array(local.length), p = new THREE.Vector3();
+    for (let i = 0; i < local.length; i += 3) { p.set(local[i], local[i + 1], local[i + 2]).applyMatrix4(m); out[i] = p.x; out[i + 1] = p.y; out[i + 2] = p.z; }
+    return out;
+  };
+  // huella de donde estan las piezas contra las que choca
+  function solidStamp(self) {
+    let sum = 0;
+    for (const e of solids(self)) if (!isSoft(e)) {
+      e.mesh.updateWorldMatrix(true, false);
+      const m = e.mesh.matrixWorld.elements;
+      for (let i = 0; i < 16; i++) sum += m[i] * (i + 1.37);
+      sum += e.id;
+    }
+    return sum;
+  }
+
+  // matrix: donde esta (o estaba, si la acaban de mover) la forma actual
+  function build(entry, fromFlat, matrix) {
+    const sim = entry.sim, m = matrix;
     const scale = new THREE.Vector3().setFromMatrixScale(m);
     const { collider, floorY } = colliderFor(entry);
     const fabric = FABRIC[sim.fabric] || FABRIC.algodon;
-    const world = local => {
-      const out = new Float32Array(local.length), p = new THREE.Vector3();
-      for (let i = 0; i < local.length; i += 3) { p.set(local[i], local[i + 1], local[i + 2]).applyMatrix4(m); out[i] = p.x; out[i + 1] = p.y; out[i + 2] = p.z; }
-      return out;
-    };
+    const at = a => v3(a).applyMatrix4(m);
     let body, pinList;
     if (entry.kind === 'cloth') {
       const g = clothLinks(sim, scale.x, sim.hold === 'cortina' ? scale.y : scale.z);
@@ -416,12 +480,12 @@ export function createSoftbody(app) {
       const keep = !fromFlat && current && current.count === (g.nu + 1) * (g.nv + 1);
       const spacing = Math.min(g.du, g.dv);
       body = makeBody({
-        pos: world(keep ? current.array : clothLayout(sim)), links: g.links, collider, floorY,
+        pos: worldPoints(keep ? current.array : clothLayout(sim), m), links: g.links, collider, floorY,
         th: Math.max(2.5, Math.min(8, spacing * 0.5)), damp: fabric.damp, friction: fabric.friction,
         grid: { cols: g.cols, self: spacing * 0.75 }
       });
       if (!keep) entry.mesh.geometry.dispose(), entry.mesh.geometry = clothGeometry(THREE, sim, clothLayout(sim));
-      pinList = sim.pins.map(([u, v, ...at]) => [Math.round(v * g.nv) * g.cols + Math.round(u * g.nu), at]);
+      pinList = sim.pins.map(([u, v, ...p]) => [Math.round(v * g.nv) * g.cols + Math.round(u * g.nu), p]);
       // largo maximo desde cada alfiler mas cercano
       for (let i = 0; i < body.n; i++) {
         const iu = i % g.cols, iv = (i / g.cols) | 0;
@@ -432,13 +496,14 @@ export function createSoftbody(app) {
         }
         if (best != null && best !== i) body.tethers.push([i, best, far * 1.04 + 1]);
       }
+      body.shape = { cols: g.cols, nu: g.nu, nv: g.nv, du: g.du, dv: g.dv };
     } else {
       const radius = sim.radius * (scale.x + scale.y + scale.z) / 3;
-      const a = toWorld(entry, sim.a), b = toWorld(entry, sim.b);
+      const a = at(sim.a), b = at(sim.b);
       const length = Math.max(20, a.distanceTo(b) * (1 + sim.slack / 100));
       const n = ropeSegments(length, radius) + 1, seg = length / (n - 1);
       let pos;
-      if (!fromFlat && sim.path && sim.path.length >= 6) pos = world(resample(sim.path, n));
+      if (!fromFlat && sim.path && sim.path.length >= 6) pos = worldPoints(resample(sim.path, n), m);
       else {
         pos = new Float32Array(n * 3);
         const p = new THREE.Vector3();
@@ -453,24 +518,33 @@ export function createSoftbody(app) {
       for (let i = 0; i < n - 2; i++) links.push(i, i + 2, seg * 2, 0.04);
       body = makeBody({ pos, links: Float32Array.from(links), collider, floorY, th: radius + 0.3, damp: 0.996, friction: 0.5, grid: null });
       body.radius = radius;
+      body.seg = seg;
       pinList = [];
       if (sim.pinA) pinList.push([0, sim.a]);
       if (sim.pinB) pinList.push([n - 1, sim.b]);
       for (const [pin] of pinList) for (let i = 0; i < n; i++) if (i !== pin) body.tethers.push([i, pin, Math.abs(i - pin) * seg * 1.01]);
     }
-    for (const [i, local] of pinList) body.pins.set(i, toWorld(entry, local).toArray());
-    run = { entry, body, frames: 0, still: 0, matrix: m.clone(), inverse: m.clone().invert(), held: false };
-    write();
-    renderPanel();
+    for (const [i, local] of pinList) body.pins.set(i, at(local).toArray());
+    const run = { entry, body, pinList, frames: 0, still: 0, held: false, grip: null, gripFrames: 0, scale, stamp: solidStamp(entry) };
+    runs.set(entry, run);
+    return run;
   }
 
-  function write() {
-    const { entry, body, inverse } = run;
-    const local = new Float32Array(body.pos.length), p = new THREE.Vector3();
-    for (let i = 0; i < local.length; i += 3) {
-      p.set(body.pos[i], body.pos[i + 1], body.pos[i + 2]).applyMatrix4(inverse);
-      local[i] = p.x; local[i + 1] = p.y; local[i + 2] = p.z;
-    }
+  function start(entry, fromFlat) {
+    if (app.posing()) { app.toast('Vuelve al segundo 0 de la línea de tiempo para cambiar la tela', 'info'); return null; }
+    finish(entry);
+    entry.mesh.updateWorldMatrix(true, false);
+    const run = build(entry, fromFlat, entry.mesh.matrixWorld.clone());
+    write(run);
+    remember(entry);
+    renderPanel();
+    return run;
+  }
+
+  function write(run) {
+    const { entry, body } = run;
+    entry.mesh.updateWorldMatrix(true, false);
+    const local = worldPoints(body.pos, entry.mesh.matrixWorld.clone().invert());
     const geo = entry.mesh.geometry;
     if (entry.kind === 'cloth') {
       geo.attributes.position.array.set(local);
@@ -485,7 +559,7 @@ export function createSoftbody(app) {
     }
   }
 
-  const alive = () => run && sceneObjects.get(run.entry.id) === run.entry;
+  const alive = entry => sceneObjects.get(entry.id) === entry;
 
   // deja el centro de la pieza en el centro de la forma (para que el gizmo quede encima)
   function recenter(entry) {
@@ -498,38 +572,301 @@ export function createSoftbody(app) {
     geo.computeBoundingSphere();
     entry.mesh.position.add(d.clone().multiply(entry.mesh.scale).applyQuaternion(entry.mesh.quaternion));
     entry.mesh.updateWorldMatrix(true, false);
-    const move = a => [a[0] - d.x, a[1] - d.y, a[2] - d.z];
-    const sim = entry.sim;
+    shiftSim(entry.sim, d.negate());
+  }
+  function shiftSim(sim, d) {
+    const move = a => [a[0] + d.x, a[1] + d.y, a[2] + d.z];
     if (sim.c) sim.c = move(sim.c);
     if (sim.pins) sim.pins = sim.pins.map(([u, v, ...at]) => [u, v, ...move(at)]);
     if (sim.a) { sim.a = move(sim.a); sim.b = move(sim.b); }
-    if (sim.path) sim.path = sim.path.map((x, i) => x - d.getComponent(i % 3));
+    if (sim.path) sim.path = sim.path.map((x, i) => x + d.getComponent(i % 3));
   }
 
-  function finish() {
-    if (!run) return;
-    const { entry } = run, ok = alive();
-    run = null;
-    if (!ok) return;
+  // amend: viene de moverla, el asentarse va en el mismo paso de Deshacer
+  function end(run, amend) {
+    const { entry } = run;
+    runs.delete(entry);
+    if (!alive(entry) || rest.has(entry) || app.posing()) return;
     recenter(entry);
-    app.changed(entry);
+    remember(entry);
+    app.changed(entry, amend);
+    renderPanel();
+  }
+  function finish(only) {
+    if (!only) endFalls(!app.posing());
+    for (const run of Array.from(runs.values())) if (!only || run.entry === only) end(run, run.follow);
+  }
+
+  // --- dejar caer una pieza (rigida): contra las piezas, el piso y las telas ---
+  const falls = new Map();   // entry -> caida en marcha
+  const dropOpts = { weight: 'normal', bounce: 'poco' };
+  let lastDrop = null;       // como estaba antes de la ultima caida (para el video)
+  const WEIGHT = { liviana: 150, normal: 600, pesada: 1800 };
+  const BOUNCE = { nada: 0, poco: 0.35, mucho: 0.7 };
+  const canDrop = e => !!(e && !isSoft(e) && !app.isCopy(e) && !app.isLight(e) && e.kind !== 'spline' && e.kind !== 'hair' && meshesOf(e).length);
+  function meshesOf(entry) {
+    return app.subtreeIds(entry.id).map(id => sceneObjects.get(id))
+      .filter(e => e && e.mesh.isMesh && e.mesh.geometry && e.mesh.geometry.attributes.position && !app.isHidden(e) && e.kind !== 'hair' && e.kind !== 'decal' && !isSoft(e));
+  }
+  function trianglesOf(list) {
+    const tris = [], p = new THREE.Vector3();
+    for (const e of list) {
+      e.mesh.updateWorldMatrix(true, false);
+      const pos = e.mesh.geometry.attributes.position, idx = e.mesh.geometry.index, count = idx ? idx.count : pos.count;
+      if (count > 150000) continue;
+      for (let i = 0; i + 2 < count; i += 3) for (let k = 0; k < 3; k++) {
+        p.fromBufferAttribute(pos, idx ? idx.getX(i + k) : i + k).applyMatrix4(e.mesh.matrixWorld);
+        tris.push(p.x, p.y, p.z);
+      }
+    }
+    return tris;
+  }
+
+  function drop(entries) {
+    finish();
+    if (app.posing()) return app.toast('Vuelve al segundo 0 de la línea de tiempo para dejar caer', 'info');
+    const list = entries.filter(canDrop);
+    if (!list.length) return app.toast('Toca la pieza que quieres dejar caer', 'info');
+    const moving = new Set(list.flatMap(e => app.subtreeIds(e.id)));
+    const still = [];
+    sceneObjects.forEach(e => {
+      if (moving.has(e.id) || isSoft(e) || !e.mesh.isMesh || !e.mesh.geometry || !e.mesh.geometry.attributes.position) return;
+      if (!e.mesh.visible || app.isHidden(e) || e.kind === 'decal' || e.kind === 'hair') return;
+      still.push(e);
+    });
+    const tris = Float32Array.from(trianglesOf(still));
+    let floorY = 0;
+    for (let i = 1; i < tris.length; i += 3) floorY = Math.min(floorY, tris[i]);
+    const collider = buildCollider(tris);
+    lastDrop = { items: [], cloths: [], frames: 0 };
+    for (const entry of list) {
+      entry.mesh.updateWorldMatrix(true, false);
+      const fall = makeFall({
+        THREE, tris: trianglesOf(meshesOf(entry)), collider, floorY, mass: WEIGHT[dropOpts.weight], bounce: BOUNCE[dropOpts.bounce],
+        buildCollider, pushOut
+      });
+      if (!fall) continue;
+      fall.entry = entry;
+      fall.matrix0 = entry.mesh.matrixWorld.clone();
+      fall.written = entry.mesh.matrixWorld.clone();
+      fall.frames = 0;
+      fall.quiet = 0;
+      falls.set(entry, fall);
+      lastDrop.items.push({ entry, position: entry.mesh.position.clone(), quaternion: entry.mesh.quaternion.clone() });
+    }
     renderPanel();
   }
 
-  function tick() {
-    if (run && !alive()) run = null;
-    if (run) {
-      const { entry, body } = run;
+  function place(fall) {
+    const { entry } = fall;
+    const world = fall.matrix().multiply(fall.matrix0);
+    const parent = entry.mesh.parent;
+    parent.updateWorldMatrix(true, false);
+    const local = parent.matrixWorld.clone().invert().multiply(world);
+    const scale = new THREE.Vector3();
+    local.decompose(entry.mesh.position, entry.mesh.quaternion, scale);
+    entry.mesh.updateWorldMatrix(true, true);
+    fall.written.copy(entry.mesh.matrixWorld);
+  }
+
+  // las telas que la caida va a tocar despiertan
+  function wakeCloths(fall) {
+    const reach = fall.box(0.1);
+    sceneObjects.forEach(e => {
+      if (!isSoft(e) || app.isCopy(e) || app.isHidden(e)) return;
+      let run = runs.get(e);
+      if (!run) {
+        e.mesh.updateWorldMatrix(true, false);
+        if (!new THREE.Box3().setFromObject(e.mesh).intersectsBox(reach)) return;
+        if (lastDrop && !lastDrop.cloths.some(c => c.entry === e)) lastDrop.cloths.push({ entry: e, geo: e.mesh.geometry.clone(), path: e.sim.path && e.sim.path.slice() });
+        run = build(e, false, e.mesh.matrixWorld.clone());
+      }
+      run.coupled = true;
+    });
+  }
+
+  function endFalls(push) {
+    if (!falls.size) return;
+    const done = Array.from(falls.values());
+    falls.clear();
+    for (const run of Array.from(runs.values())) if (run.coupled) { runs.delete(run.entry); if (alive(run.entry)) { recenter(run.entry); remember(run.entry); } }
+    if (push) for (const f of done) if (alive(f.entry)) app.changed(f.entry);
+    renderPanel();
+  }
+
+  // grabar la caida: todo vuelve a como estaba y cae de nuevo mientras se graba
+  function filmDrop() {
+    finish();
+    const d = lastDrop;
+    if (!d || !d.items.every(i => alive(i.entry))) return app.toast('Primero usa ⬇️ Dejar caer', 'info');
+    const seconds = Math.min(10, Math.max(3, d.frames / 60 + 1));
+    for (const i of d.items) { i.entry.mesh.position.copy(i.position); i.entry.mesh.quaternion.copy(i.quaternion); }
+    for (const k of d.cloths) if (alive(k.entry)) {
+      k.entry.mesh.geometry.dispose();
+      k.entry.mesh.geometry = k.geo.clone();
+      if (k.path) k.entry.sim.path = k.path.slice();
+      remember(k.entry);
+    }
+    drop(d.items.map(i => i.entry));
+    lastDrop = d;
+    app.saveVideo({ seconds });
+  }
+
+  // --- moverla: sigue el movimiento y la gravedad hace el resto ---
+  function release(run) {
+    if (!run.grip) return;
+    for (const i of run.grip.keys()) run.body.pins.delete(i);
+    run.body.last = null;
+    run.body.tethers = run.body.tethers.filter(t => !run.grip.has(t[1]));
+    run.grip = null;
+  }
+
+  // una tela o cuerda sin alfileres se toma del medio mientras se mueve
+  function gripMiddle(run) {
+    const { body, entry } = run;
+    const mid = [];
+    if (entry.kind === 'cloth') {
+      const { cols, nu, nv } = body.shape, ci = nu >> 1, cj = nv >> 1;
+      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) mid.push((cj + dj) * cols + ci + di);
+    } else mid.push(body.n >> 1);
+    run.grip = new Map();
+    for (const i of mid) {
+      const at = [body.pos[i * 3], body.pos[i * 3 + 1], body.pos[i * 3 + 2]];
+      run.grip.set(i, at);
+      body.pins.set(i, at);
+    }
+  }
+
+  function follow(entry, before) {
+    let run = runs.get(entry);
+    const now = entry.mesh.matrixWorld;
+    const scale = new THREE.Vector3().setFromMatrixScale(now);
+    if (run && scale.distanceTo(run.scale) > 0.001) { runs.delete(entry); run = null; before = now.clone(); }
+    if (!run) { run = build(entry, false, before); run.follow = true; if (entry.id === shown) queueMicrotask(renderPanel); }
+    const { body } = run;
+    if (!run.grip && !body.pins.size) gripMiddle(run);
+    const delta = now.clone().multiply(before.clone().invert());
+    const p = new THREE.Vector3();
+    // saltos grandes (escribir un numero): lo que sobra se traslada de una
+    const limit = 25;
+    for (let i = 0; i < body.n; i++) {
+      const a = i * 3;
+      p.set(body.pos[a], body.pos[a + 1], body.pos[a + 2]).applyMatrix4(delta);
+      const dx = p.x - body.pos[a], dy = p.y - body.pos[a + 1], dz = p.z - body.pos[a + 2];
+      const d = Math.hypot(dx, dy, dz);
+      if (d <= limit) continue;
+      const f = 1 - limit / d;
+      body.pos[a] += dx * f; body.pos[a + 1] += dy * f; body.pos[a + 2] += dz * f;
+      body.old[a] += dx * f; body.old[a + 1] += dy * f; body.old[a + 2] += dz * f;
+      body.last = null;
+    }
+    for (const [i, local] of run.pinList) body.pins.set(i, v3(local).applyMatrix4(now).toArray());
+    if (run.grip) {
+      for (const [i, at] of run.grip) {
+        const to = v3(at).applyMatrix4(delta).toArray();
+        run.grip.set(i, to);
+        body.pins.set(i, to);
+      }
+      run.gripFrames = 12;
+    }
+    run.follow = true;
+    run.frames = 0;
+    run.still = 0;
+  }
+
+  // mientras la linea de tiempo mueve la escena, la forma guardada no se toca
+  function stash(entry) {
+    if (rest.has(entry)) return;
+    rest.set(entry, { geo: entry.mesh.geometry.clone(), path: entry.sim.path ? entry.sim.path.slice() : null });
+    const run = runs.get(entry);
+    if (run) run.follow = true;
+  }
+  function restore(entry) {
+    const kept = rest.get(entry);
+    rest.delete(entry);
+    runs.delete(entry);
+    if (!alive(entry)) return;
+    entry.mesh.geometry.dispose();
+    entry.mesh.geometry = kept.geo;
+    if (kept.path) entry.sim.path = kept.path;
+    remember(entry);
+  }
+
+  // un cuadro de movimiento. dt en segundos (el video va a su propio paso)
+  function step(dt) {
+    const posing = app.posing();
+    for (const entry of Array.from(rest.keys())) if (!posing || !alive(entry)) restore(entry);
+    for (const entry of Array.from(runs.keys())) if (!alive(entry)) runs.delete(entry);
+    sceneObjects.forEach(entry => {
+      if (!isSoft(entry) || app.isCopy(entry)) return;
       entry.mesh.updateWorldMatrix(true, false);
-      if (!entry.mesh.matrixWorld.equals(run.matrix) || app.isHidden(entry)) finish(); // la movieron: queda como esta
-      else {
-        const moved = stepBody(body);
-        write();
-        run.frames++;
-        run.still = moved < 0.25 ? run.still + 1 : 0;
-        if (!run.held && ((run.frames > 60 && run.still > 20) || run.frames > 600)) finish();
+      const was = seen.get(entry);
+      if (!was || app.isHidden(entry)) { remember(entry); return; }
+      if (entry.mesh.matrixWorld.equals(was.matrix)) return;
+      const local = centroidOf(entry.mesh.geometry);
+      const moved = local.clone().applyMatrix4(entry.mesh.matrixWorld).distanceTo(was.world);
+      // cambiar el punto de giro corre la malla y la pieza al reves: no se movio
+      if (moved < 0.05 && local.distanceTo(was.local) > 0.05) { shiftSim(entry.sim, local.clone().sub(was.local)); remember(entry); return; }
+      const before = was.matrix;
+      remember(entry);
+      if (entry.sim.live === false) return;
+      if (posing) stash(entry);
+      follow(entry, before);
+    });
+    const times = Math.max(1, Math.min(3, Math.round(dt * 60)));
+    for (const [entry, fall] of Array.from(falls)) {
+      if (!alive(entry)) { falls.delete(entry); continue; }
+      entry.mesh.updateWorldMatrix(true, false);
+      if (!entry.mesh.matrixWorld.equals(fall.written)) { falls.delete(entry); continue; } // la movieron a mano
+      wakeCloths(fall);
+    }
+    const awake = Array.from(runs.values()).filter(run => !app.isHidden(run.entry));
+    for (const run of Array.from(runs.values())) if (app.isHidden(run.entry)) end(run, run.follow);
+    for (const run of awake) {
+      const { entry, body } = run;
+      if (run.grip && !app.dragging() && (run.gripFrames -= times) <= 0) release(run);
+      const stamp = solidStamp(entry);
+      if (stamp !== run.stamp) {
+        run.stamp = stamp;
+        const fresh = colliderFor(entry);
+        body.collider = fresh.collider; body.floorY = fresh.floorY;
       }
     }
+    if (!awake.length && !falls.size) return;
+    let moved = [];
+    for (let i = 0; i < times; i++) moved = stepWorld(awake.map(r => r.body), Array.from(falls.values()));
+    for (const fall of falls.values()) {
+      place(fall);
+      fall.frames += times;
+      fall.quiet = fall.speed() < 12 ? fall.quiet + times : 0;
+    }
+    if (falls.size && lastDrop) lastDrop.frames = Math.max(...Array.from(falls.values(), f => f.frames));
+    awake.forEach((run, i) => {
+      const { entry } = run;
+      write(run);
+      remember(entry);
+      run.frames += times;
+      run.still = moved[i] < 0.25 ? run.still + 1 : 0;
+      if (!run.coupled && !run.held && !run.grip && !(run.follow && app.dragging()) && ((run.frames > 60 && run.still > 20) || run.frames > 600)) end(run, run.follow);
+    });
+    const list = Array.from(falls.values());
+    if (list.length && !posing && list.every(f => (f.frames > 60 && f.quiet > 40) || f.frames > 720)) endFalls(true);
+  }
+
+  function resample(path, n) { // la misma forma con otra cantidad de puntos
+    const m = path.length / 3, out = new Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1) * (m - 1), k = Math.min(m - 2, Math.floor(t)), f = t - k;
+      for (let c = 0; c < 3; c++) out[i * 3 + c] = path[k * 3 + c] * (1 - f) + path[(k + 1) * 3 + c] * f;
+    }
+    return out;
+  }
+
+  let lastTime = 0;
+  function tick() {
+    const now = performance.now();
+    step(lastTime ? (now - lastTime) / 1000 : 1 / 60);
+    lastTime = now;
     tickDots();
   }
 
@@ -547,6 +884,7 @@ export function createSoftbody(app) {
 
   function addCloth(mode) {
     finish();
+    if (app.posing()) return app.toast('Vuelve al segundo 0 para agregar una tela', 'info');
     const under = chosenSolids();
     const sim = { w: 600, l: 600, detail: 'media', fabric: 'algodon', hold: 'nada', folds: 80, c: [0, 0, 0], pins: [] };
     let at;
@@ -573,6 +911,7 @@ export function createSoftbody(app) {
 
   function addRope() {
     finish();
+    if (app.posing()) return app.toast('Vuelve al segundo 0 para agregar una cuerda', 'info');
     const picked = app.selectedIds().map(id => sceneObjects.get(id)).filter(e => e && !isSoft(e));
     const two = picked.slice(0, 2).map(e => boxOf(app.subtreeIds(e.id).map(id => sceneObjects.get(id)).filter(x => x && x.mesh.isMesh))).filter(b => !b.isEmpty());
     const radius = 6;
@@ -644,26 +983,45 @@ export function createSoftbody(app) {
 
   // cambia un ajuste y vuelve a simular. flat: desde estirada otra vez
   function change(entry, patch, flat) {
-    finish();
+    finish(entry);
     Object.assign(entry.sim, patch);
     start(entry, flat);
   }
 
   function renderPanel() {
     const entry = shown != null ? sceneObjects.get(shown) : null;
-    section.style.display = isSoft(entry) ? 'flex' : 'none';
+    const rigid = canDrop(entry);
+    section.style.display = isSoft(entry) || rigid ? 'flex' : 'none';
     body.innerHTML = '';
+    if (rigid) {
+      title.textContent = 'Gravedad';
+      const falling = falls.size > 0;
+      const go = el('div', 'soft-btns');
+      go.append(falling ? button('⏹ Dejar así', () => finish()) : button('⬇️ Dejar caer', () => drop(app.selectedIds().map(id => sceneObjects.get(id)).filter(Boolean))));
+      go.append(button('🎬 Video', filmDrop));
+      body.append(go,
+        select('Peso', dropOpts.weight, [['liviana', 'Liviana'], ['normal', 'Normal'], ['pesada', 'Pesada']], v => { dropOpts.weight = v; }),
+        select('Rebote', dropOpts.bounce, [['nada', 'Nada'], ['poco', 'Poco'], ['mucho', 'Mucho']], v => { dropOpts.bounce = v; }),
+        el('div', 'soft-note', 'Cae sobre las telas, el piso y las otras piezas. Con Deshacer vuelve arriba.'));
+      return;
+    }
     if (!isSoft(entry)) return;
-    const sim = entry.sim, running = !!run && run.entry === entry;
+    const sim = entry.sim, running = runs.has(entry);
     const btns = el('div', 'soft-btns');
     btns.append(
-      running ? button('⏹ Dejar así', () => finish()) : button('▶ Seguir', () => start(entry, false)),
-      button('↺ Soltar de nuevo', () => { finish(); start(entry, true); }));
+      running ? button('⏹ Dejar así', () => finish(entry)) : button('▶ Seguir', () => start(entry, false)),
+      button('↺ Soltar de nuevo', () => start(entry, true)));
     body.append(btns);
+    const live = el('div', 'prop-row-inline'), box = el('input');
+    box.type = 'checkbox';
+    box.checked = sim.live !== false;
+    box.addEventListener('change', () => { finish(entry); sim.live = box.checked; app.changed(entry); });
+    live.append(el('label', '', '🌬️ Gravedad al moverla'), box);
+    body.append(live);
     if (entry.kind === 'cloth') {
       title.textContent = 'Tela';
       // otro largo/ancho/sujecion: los alfileres vuelven a su lugar de fabrica
-      const reshape = patch => { finish(); Object.assign(sim, patch); sim.pins = clothDefaultPins(sim); start(entry, true); };
+      const reshape = patch => { finish(entry); Object.assign(sim, patch); sim.pins = clothDefaultPins(sim); start(entry, true); };
       body.append(
         select('Tipo', sim.fabric, [['seda', 'Seda (suave)'], ['algodon', 'Algodón'], ['lona', 'Lona / cuero (firme)']], v => change(entry, { fabric: v }, true)),
         select('Sujeta', sim.hold, [['nada', 'Suelta (cae)'], ['cuatro', '4 esquinas'], ['dos', '2 esquinas (colgada)'], ['cortina', 'Cortina (por arriba)']], v => reshape({ hold: v })),
@@ -719,7 +1077,7 @@ export function createSoftbody(app) {
 
   function tickDots() {
     const entry = shown != null ? sceneObjects.get(shown) : null;
-    const visible = isSoft(entry) && app.objectMode() && !app.isHidden(entry) && !app.dragging() && !app.locked(entry);
+    const visible = isSoft(entry) && app.objectMode() && !app.isHidden(entry) && !app.dragging() && !app.locked(entry) && !app.posing();
     const list = visible ? handles(entry) : [];
     for (const dot of Array.from(dots.children)) if (!list.some(h => h.key === dot.dataset.key)) dot.remove();
     if (!visible) return;
@@ -783,28 +1141,30 @@ export function createSoftbody(app) {
       drag.moved = true;
       // se agarra: queda como alfiler donde esta y la tela sigue el puntero
       entry.mesh.updateWorldMatrix(true, false);
-      finish();
+      finish(entry);
       entry.mesh.updateWorldMatrix(true, false);
       setPin(entry, h, drag.at.clone().applyMatrix4(entry.mesh.matrixWorld.clone().invert()).toArray());
-      start(entry, false);
-      run.held = true;
+      const started = start(entry, false);
+      if (started) started.held = true;
       drag.plane = new THREE.Plane().setFromNormalAndCoplanarPoint(app.view().cam.getWorldDirection(new THREE.Vector3()), drag.at);
       drag.targets = solids(entry).map(e => e.mesh);
     }
-    if (!run || run.entry !== entry) return;
+    const run = runs.get(entry);
+    if (!run) return;
     const { ray } = rayAt(ev.clientX, ev.clientY);
     const hit = ray.intersectObjects(drag.targets, false)[0];
     const to = new THREE.Vector3();
     if (hit) {
       to.copy(hit.point).addScaledVector(ray.ray.direction, -(run.body.th + 1));
     } else if (!ray.ray.intersectPlane(drag.plane, to)) return;
-    const local = to.clone().applyMatrix4(run.inverse).toArray();
+    const local = to.clone().applyMatrix4(entry.mesh.matrixWorld.clone().invert()).toArray();
     setPin(entry, h, local);
     const { body } = run;
     let index;
     if (entry.kind === 'rope') index = h.key === 'a' ? 0 : body.n - 1;
     else { const { nu, nv } = clothGridSize(entry.sim); index = Math.round(h.v * nv) * (nu + 1) + Math.round(h.u * nu); }
     body.pins.set(index, to.toArray());
+    run.pinList = run.pinList.filter(p => p[0] !== index).concat([[index, local]]);
     body.tethers = body.tethers.filter(t => t[1] !== index); // al tirar, la tela viene detras
     run.frames = 0;
   }
@@ -814,11 +1174,11 @@ export function createSoftbody(app) {
     const { entry, h, moved } = drag;
     drag = null;
     if (moved) {
-      if (run && run.entry === entry) { finish(); start(entry, false); }
+      if (runs.has(entry)) start(entry, false);
       return;
     }
     // un toque: fijar o soltar (finish puede correr el centro de la pieza)
-    finish();
+    finish(entry);
     const now = handles(entry).find(x => x.key === h.key) || h;
     setPin(entry, h, h.on ? null : freeEndLocal(entry, now).slice());
     start(entry, false);
@@ -838,7 +1198,7 @@ export function createSoftbody(app) {
       const hit = ray.intersectObject(entry.mesh, false)[0];
       if (!hit) return false;
       pinning = false;
-      finish();
+      finish(entry);
       entry.mesh.updateWorldMatrix(true, false);
       const pos = entry.mesh.geometry.attributes.position, p = new THREE.Vector3();
       let best = 0, far = Infinity;
@@ -858,7 +1218,11 @@ export function createSoftbody(app) {
       shown = id;
       renderPanel();
     },
-    running: () => !!run,
-    finish
+    finish: () => finish(),
+    // para el video: un cuadro de t segundos
+    step,
+    drop,
+    // lo que hay que guardar de una pieza que la linea de tiempo esta moviendo
+    rest: entry => rest.get(entry) || null
   };
 }

@@ -3,7 +3,7 @@
 // tocar la escena de trabajo. main.js entrega lo que necesita en initRealRender().
 import * as THREE from './three.module.js';
 import { createCleaner } from './CleanRender.js';
-import { blenderState, openBlender, sendScene, blenderFrame, stopBlender, blenderRestarting } from './BlenderLink.js';
+import { blenderState, openBlender, sendScene, blenderFrame, stopBlender, blenderRestarting, saveRender } from './BlenderLink.js';
 
 const PREF_KEY = '3dpro-render';
 const FPS = 30;
@@ -335,6 +335,21 @@ export function initRealRender(ctx) {
     return engine;
   }
 
+  // La foto 360 que el usuario puso de ambiente
+  function photoSky(lib, photo) {
+    const sky = new lib.ProceduralEquirectTexture(photo.width, photo.height);
+    const dir = new THREE.Vector3();
+    sky.generationCallback = (polar, uv, coord, color) => {
+      dir.setFromSpherical(polar);
+      const x = Math.min(photo.width - 1, Math.floor((Math.atan2(dir.z, dir.x) / (2 * Math.PI) + 0.5) * photo.width));
+      const y = Math.min(photo.height - 1, Math.floor((0.5 - Math.asin(THREE.MathUtils.clamp(dir.y, -1, 1)) / Math.PI) * photo.height));
+      const i = (y * photo.width + x) * 4;
+      color.setRGB(photo.data[i] / 255, photo.data[i + 1] / 255, photo.data[i + 2] / 255, THREE.SRGBColorSpace);
+    };
+    sky.update();
+    return sky;
+  }
+
   function makeSky(lib, top, horizon, ground, panels, overhead) {
     const sky = new lib.ProceduralEquirectTexture(256, 128);
     const dir = new THREE.Vector3(), a = new THREE.Color(top), b = new THREE.Color(horizon), c = new THREE.Color(ground);
@@ -452,6 +467,13 @@ export function initRealRender(ctx) {
     scene.environmentIntensity = state.skyPower * mood.env;
     scene.background = state.sky && mood.dark <= 0.7 ? scene.environment : new THREE.Color(state.sky ? 0x000000 : 0x2b2f33).lerp(mood.night, 1 - (1 - mood.dark) ** 2);
     scene.backgroundIntensity = state.sky ? (1 - mood.dark) ** 2 : 1;
+    const photo = ctx.ownSky && ctx.ownSky();
+    if (photo) {
+      scene.environment.dispose();
+      scene.environment = scene.background = photoSky(lib, photo);
+      scene.environmentIntensity = photo.intensity * mood.env;
+      scene.backgroundIntensity = 1;
+    }
 
     if (prefs.floor) {
       const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
@@ -489,11 +511,10 @@ export function initRealRender(ctx) {
       state = await blenderState();
     }
     if (state || task.stop) return task.stop ? null : state;
-    const used = localStorage.getItem(BLENDER_USED);
-    if (used) openBlender();
+    openBlender();
     const since = performance.now();
     while (!task.stop) {
-      status(used && performance.now() - since < 25000 ? 'Abriendo el motor de Blender… Si el navegador pregunta, toca “Abrir” o “Permitir”.'
+      status(performance.now() - since < 25000 ? 'Abriendo el motor de Blender… Si el navegador pregunta, toca “Abrir” o “Permitir”.'
         : 'Falta abrir el motor: en la carpeta de 3DPro haz doble clic en MotorBlender.bat. Cuando esté listo sigo solo. Si el navegador pregunta, toca “Permitir”.');
       // da tiempo a contestar el permiso del navegador; si esta cerrado falla al tiro
       state = await blenderState(60000);
@@ -667,6 +688,7 @@ export function initRealRender(ctx) {
           hasImage = true;
           took = (performance.now() - started) / 1000;
           status(`Lista en ${clockText(took)}. Toca “Guardar imagen”.`);
+          keepRender(tour ? null : `render-${stamp()}.png`);
           progress(1);
         } else status('Parado.');
         if (job === task) job = null;
@@ -687,7 +709,10 @@ export function initRealRender(ctx) {
         if (!task.stop) took = (performance.now() - started) / 1000;
         status(task.stop ? 'Parado. La imagen quedó como se ve; puedes guardarla.'
           : `Lista en ${clockText((performance.now() - started) / 1000)}. Toca “Guardar imagen”.`);
-        if (!task.stop) progress(1);
+        if (!task.stop) {
+          progress(1);
+          keepRender(tour ? null : `render-${stamp()}.png`);
+        }
       }
     } catch (err) {
       fail(err);
@@ -760,7 +785,9 @@ export function initRealRender(ctx) {
       if (frames && !task.discard) {
         await encoder.flush();
         muxer.finalize();
-        download(new Blob([muxer.target.buffer], { type: 'video/mp4' }), `recorrido-realista-${Date.now()}.mp4`);
+        const video = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+        download(video, `recorrido-realista-${Date.now()}.mp4`);
+        keepVideo(video);
         status(frames === total ? `Video listo en Descargas (${clockText((performance.now() - started) / 1000)}).`
           : `Guardé en Descargas los ${(frames / FPS).toFixed(1)} segundos de video que alcanzaron a salir.`);
       } else if (!task.discard) status('Parado antes del primer cuadro: no hay video.');
@@ -783,6 +810,27 @@ export function initRealRender(ctx) {
   }
 
   // ---------------------------------------------------------- Ventana
+  // ---- Galeria del motor (icono junto al reloj) ----
+  let keepName = null, keepTimer = 0;
+  const stamp = () => {
+    const d = new Date(), two = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
+  };
+  const hasGallery = () => canBlender && !!localStorage.getItem(BLENDER_USED);
+  function keepRender(name = keepName, wait = 0) {
+    keepName = name;
+    clearTimeout(keepTimer);
+    if (!name || !hasGallery()) return;
+    keepTimer = setTimeout(() => { if (engine) engine.out.toBlob(b => { if (b) saveRender(b, name); }, 'image/png'); }, wait);
+  }
+  async function keepVideo(blob) {
+    if (!hasGallery()) return;
+    const name = `recorrido-${stamp()}.mp4`;
+    const cover = await new Promise(done => engine.out.toBlob(done, 'image/png'));
+    if (cover) await saveRender(cover, `${name}.png`);
+    saveRender(blob, name);
+  }
+
   function buttons() {
     const busy = !!job, video = !!tour;
     $('go').textContent = video ? '🎬 Crear el video' : '✨ Renderizar de nuevo';
@@ -808,6 +856,7 @@ export function initRealRender(ctx) {
     hasImage = false;
     sceneDirty = true;
     houseModel = null;
+    keepName = null;
     root.classList.add('open');
     baseExposure = ctx.lightState().exposure;
     $('title').textContent = tour ? '🎬 Video realista' : '✨ Render';
@@ -880,12 +929,12 @@ export function initRealRender(ctx) {
     prefs.bright = Number(e.target.value);
     savePrefs();
     expose();
-    if (engine && hasImage && !job) engine.show(prefs.smooth);
+    if (engine && hasImage && !job) { engine.show(prefs.smooth); keepRender(keepName, 1200); }
   });
   $('lamps').addEventListener('change', e => { prefs.lamps = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
   $('fill').addEventListener('change', e => { prefs.fill = Number(e.target.value); savePrefs(); if (!tour && hasImage) photoNow(); });
-  $('smooth').addEventListener('change', e => { prefs.smooth = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
-  $('effects').addEventListener('change', e => { prefs.effects = e.target.checked; savePrefs(); if (engine && hasImage && !job) engine.show(prefs.smooth); });
+  $('smooth').addEventListener('change', e => { prefs.smooth = e.target.checked; savePrefs(); if (engine && hasImage && !job) { engine.show(prefs.smooth); keepRender(keepName, 1200); } });
+  $('effects').addEventListener('change', e => { prefs.effects = e.target.checked; savePrefs(); if (engine && hasImage && !job) { engine.show(prefs.smooth); keepRender(keepName, 1200); } });
   $('floor').addEventListener('change', e => { prefs.floor = e.target.checked; sceneDirty = true; savePrefs(); });
   $('fast').addEventListener('change', e => { prefs.fast = e.target.checked; savePrefs(); });
   // con la ventana abierta, las teclas no deben mover ni borrar piezas

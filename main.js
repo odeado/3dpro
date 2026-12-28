@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three-addons/OrbitControls.js';
 import { createSmoothNav } from './vendor/SmoothNav.js';
-import { initPartFX } from './vendor/PartFX.js';
+import { initPartFX, addPackFlare } from './vendor/PartFX.js';
 import { createSoftbody } from './vendor/Softbody.js';
 import { initVideoOut } from './vendor/VideoOut.js';
 import { createFur, buildLockGeometry } from './vendor/Fur.js';
@@ -6927,7 +6927,9 @@ if (studioEnvRotInput) {
 // Activate default studio PBR reflections on startup so metals, chrome, gold and glass never render black
 applyStudioEnv('studio');
 
+let ownSky = null; // ambiente puesto desde una foto: tambien lo usa el Render
 function clearHDRI() {
+  ownSky = null;
   scene.background = null; // vuelve al color de fondo de siempre
   if (currentEnvRenderTarget) {
     currentEnvRenderTarget.dispose();
@@ -6941,7 +6943,17 @@ async function loadHDRIFile(file) {
   hdriLoadingMsg.style.display = 'block';
   const url = URL.createObjectURL(file);
   try {
-    const texture = await hdriLoader.loadAsync(url);
+    const photo = !/\.hdr$/i.test(file.name);
+    const texture = photo ? await new THREE.TextureLoader().loadAsync(url) : await hdriLoader.loadAsync(url);
+    if (photo) {
+      texture.colorSpace = THREE.SRGBColorSpace;
+      const c = document.createElement('canvas');
+      c.width = 1024; c.height = 512;
+      const g = c.getContext('2d');
+      g.drawImage(texture.image, 0, 0, 1024, 512);
+      ownSky = { data: g.getImageData(0, 0, 1024, 512).data, width: 1024, height: 512 };
+      hdriBackgroundCheck.checked = true;
+    } else ownSky = null;
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const renderTarget = pmremGenerator.fromEquirectangular(texture);
     texture.dispose();
@@ -7238,6 +7250,7 @@ function openOutlinerContextMenu(x, y, id) {
   addItem('Renombrar', 'F2', () => startInlineRename(id));
   addItem('Duplicar', 'Shift+D', duplicateSelection);
   addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
+  addItem('Exportar selección en FBX', '', exportSelectionToFBX);
   addSep();
   addItem('Agrupar', 'Ctrl+G', groupSelection);
   if (isGenerator(entry) || entry.boolOp) {
@@ -7833,7 +7846,9 @@ function snapshotScene() {
 function snapshotEntry(e) {
     dropStaleCorners(e);
     // Con esqueleto se guarda la malla sin doblar: la doblada se recalcula.
-    const geometry = e._rig ? e._rig.base : e.mesh.geometry;
+    // La tela que la linea de tiempo esta balanceando se guarda como estaba.
+    const calm = softbody?.rest(e);
+    const geometry = e._rig ? e._rig.base : calm ? calm.geo : e.mesh.geometry;
     const s = {
       locked: !!e.locked,
       bevelType: e.bevelType || null,
@@ -7842,7 +7857,7 @@ function snapshotEntry(e) {
       sideLook: e.sideLook ? { ...e.sideLook } : null,
       asm: e.asm ? { ...e.asm } : null,
       anim: e.anim ? JSON.parse(JSON.stringify(e.anim)) : null,
-      sim: e.sim ? JSON.parse(JSON.stringify(e.sim)) : null,
+      sim: e.sim ? JSON.parse(JSON.stringify(calm && calm.path ? { ...e.sim, path: calm.path } : e.sim)) : null,
       tour: e.tour ? { ...e.tour } : null,
       cam: e.cam ? { ...e.cam } : null,
       xray: e.xray != null ? e.xray : null,
@@ -9144,6 +9159,51 @@ function exportToFBXDrilled() {
 
 if (exportFbxBtn) exportFbxBtn.addEventListener('click', exportToFBX);
 
+// --- Exportar en FBX solo lo seleccionado (con todo lo que tiene adentro) ---
+function exportSelectionToFBX() { return openings.withHoles(() => hardware.withHoles(exportSelectionToFBXDrilled)); }
+function exportSelectionToFBXDrilled() {
+  // La original de un Clonador/Simetria sale con sus copias; una pieza de un Booleano, con el Booleano entero.
+  const whole = wholeUnits(selectionIds()).map(id => {
+    let e = sceneObjects.get(id);
+    while (e && isBoolOperand(e)) e = sceneObjects.get(e.parentId);
+    return e?.id;
+  });
+  const roots = dropNested(Array.from(new Set(whole)).filter(id => id != null));
+  if (!roots.length) { showToast('Primero selecciona lo que quieres exportar.', 'info'); return; }
+  const picked = new Map();
+  roots.forEach(rootId => getSubtreeIds(rootId).forEach(id => {
+    const e = sceneObjects.get(id);
+    if (e && !isBoolOperand(e) && e.kind !== 'camera') picked.set(id, e);
+  }));
+  // Las piezas de arriba salen sueltas, asi que llevan su posicion real en la escena.
+  roots.forEach(id => {
+    const e = picked.get(id);
+    if (!e) return;
+    e.mesh.updateWorldMatrix(true, false);
+    const position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+    e.mesh.matrixWorld.decompose(position, quaternion, scale);
+    const { geometry, material, userData } = e.mesh;
+    picked.set(id, { ...e, parentId: null, mesh: { geometry, material, userData, position, quaternion, scale } });
+  });
+  const { bytes, exportedCount } = exportSceneToFBXBinary(picked, {
+    getLabel: (e) => getOutlinerDisplayName(sceneObjects.get(e.id)),
+    isLightKind
+  });
+  if (!exportedCount) { showToast('Lo seleccionado está oculto o no se puede exportar.', 'info'); return; }
+  const name = roots.length === 1 ? getOutlinerDisplayName(sceneObjects.get(roots[0])) : 'seleccion';
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${name.replace(/[<>:"/\\|?*]+/g, '-').trim() || 'seleccion'}.fbx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`FBX de lo seleccionado exportado (${formatByteSize(bytes.byteLength)}, ${exportedCount} obj).`, 'success');
+}
+document.getElementById('exportSelFbxBtn')?.addEventListener('click', exportSelectionToFBX);
+document.getElementById('multiFbxBtn')?.addEventListener('click', exportSelectionToFBX);
+
 function exportToGLB(...args) { return openings.withHoles(() => hardware.withHoles(() => exportToGLBDrilled(...args))); }
 function exportToGLBDrilled(objects = sceneObjects, fileName = `mi-modelo-3d-${Date.now()}`, motions = null) {
   stopRigPlay();
@@ -9361,10 +9421,10 @@ function addProject(parsed, name) {
 
 // Lo que llega del boton Importar o arrastrado: proyectos y modelos, mezclados.
 async function importFiles(files) {
-  const isProject = f => /\.(3dpro|json)$/i.test(f.name), isModel = f => /\.(glb|gltf|fbx)$/i.test(f.name);
+  const isProject = f => /\.(3dpro|json)$/i.test(f.name), isModel = f => /\.(glb|gltf|fbx|obj)$/i.test(f.name);
   const projects = files.filter(isProject), models = files.filter(isModel);
   const extras = files.filter(f => !isProject(f) && !isModel(f)); // imagenes y .bin de los modelos
-  if (!projects.length && !models.length) { showToast('Elige un archivo .3dpro, .glb, .gltf o .fbx.', 'info'); return; }
+  if (!projects.length && !models.length) { showToast('Elige un archivo .3dpro, .glb, .gltf, .fbx u .obj.', 'info'); return; }
   for (const f of projects) {
     let parsed = null;
     try { parsed = JSON.parse(await f.text()); } catch (err) { console.error(err); }
@@ -9446,6 +9506,29 @@ async function importModelFiles(files) {
   }
 }
 
+// --- Mi pack: objetos, ambientes y destellos desde una carpeta del PC ---
+let myPack = null;
+document.getElementById('myPackBtn').addEventListener('click', async () => {
+  if (!myPack) {
+    const { initMyPack } = await import('./vendor/MyPack.js');
+    myPack = initMyPack({
+      importFiles, loadEnv: loadHDRIFile, toast: showToast,
+      addFlare(name, image) {
+        const entry = sceneObjects.get(selectedId);
+        if (!entry || !entry.mesh) { showToast('Primero elige una pieza de la escena.', 'info'); return; }
+        const id = addPackFlare(name, image);
+        if (!id) { showToast('No hay espacio para guardar más destellos.', 'error'); return; }
+        const old = entry.fx && entry.fx.light;
+        entry.fx = { ...entry.fx, light: { int: 0, flare: 0, glh: 0, heat: 0, glri: 35, ...(old && old.on ? old : {}), on: true, glry: id } };
+        partFX.syncUI();
+        pushHistory();
+        showToast(`Destello "${name}" puesto. Ajusta su tamaño en ✨ Resplandor.`, 'success');
+      }
+    });
+  }
+  myPack.open();
+});
+
 const importModelInput = document.getElementById('importModelInput');
 document.getElementById('importModelBtn').addEventListener('click', () => showFiles('import'));
 importModelInput.addEventListener('change', () => {
@@ -9459,7 +9542,7 @@ window.addEventListener('drop', (e) => {
   const files = Array.from(e.dataTransfer ? e.dataTransfer.files : []);
   if (!files.length) return;
   e.preventDefault();
-  if (files.some(f => /\.(3dpro|json|glb|gltf|fbx)$/i.test(f.name))) importFiles(files);
+  if (files.some(f => /\.(3dpro|json|glb|gltf|fbx|obj)$/i.test(f.name))) importFiles(files);
 });
 
 // --- Separar piezas sueltas ---
@@ -15364,6 +15447,14 @@ softbody = createSoftbody({
   locked: isLocked,
   dragging: () => transform.dragging,
   objectMode: () => ['translate', 'rotate', 'scale'].includes(toolMode),
+  posing: () => !!animation?.posing(),
+  isCopy: e => generatorOfCopy(e.id) != null,
+  isLight: e => isLightKind(e.kind) || e.kind === 'camera',
+  saveVideo({ seconds }) {
+    selectMany([]);
+    const view = perspCam.clone();
+    saveVideo({ seconds, newCamera: () => view, cameraAt() {} });
+  },
   nextPlace: nextPlacement,
   selectedIds: selectionIds,
   subtreeIds: getSubtreeIds,
@@ -15382,10 +15473,14 @@ softbody = createSoftbody({
     selectObject(id);
     return entry;
   },
-  changed(entry) {
+  changed(entry, amend) {
     if (entry.id === selectedId) { updateTransformInputs(); updateHandles(entry.id); }
     refreshDependentCloners(entry.id);
-    pushHistory();
+    // lo que se asienta despues de moverla no cuenta como otro paso de Deshacer
+    if (amend && historyIndex > 0 && historyIndex === history.length - 1) {
+      history[historyIndex] = snapshotScene();
+      scheduleAutosave();
+    } else pushHistory();
   }
 });
 
@@ -15638,6 +15733,7 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
     frame(t, dt) {
       cameraAt(t, camera);
       animation?.videoFrame(t);
+      softbody.step(dt || 1 / 30); // telas y cuerdas se balancean tambien en el video
       looks.tick();
       assembly.apply();
       fur.update();
@@ -15653,6 +15749,7 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
 
 // Render realista: imagen y video (vendor/RealRender.js)
 const realRender = initRealRender({
+  ownSky: () => ownSky && { ...ownSky, intensity: parseFloat(hdriIntensityInput.value) || 1 },
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   scene, sceneObjects, boxTile, boxUV,
   viewCamera: () => cameras.fix(perspCam.clone()),

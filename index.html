@@ -1040,11 +1040,13 @@
           <input id="importJsonInput" type="file" accept=".json,.3dpro" style="display:none;">
           <div class="dropdown-divider"></div>
           <button id="importModelBtn">📦 Importar aquí (.3dpro, GLB, FBX)</button>
-          <input id="importModelInput" type="file" multiple accept=".3dpro,.json,.glb,.gltf,.fbx,.bin,.png,.jpg,.jpeg,.webp" style="display:none;">
+          <input id="importModelInput" type="file" multiple accept=".3dpro,.json,.glb,.gltf,.fbx,.obj,.bin,.png,.jpg,.jpeg,.webp" style="display:none;">
+          <button id="myPackBtn">🎁 Mi pack (objetos, ambientes, destellos)</button>
           <div class="dropdown-divider"></div>
           <button id="exportBtn">🖼️ PNG sin fondo / calcomanía</button>
           <button id="exportObjBtn">📦 Exportar 3D (.OBJ)</button>
           <button id="exportFbxBtn">🧊 Exportar FBX (.FBX)</button>
+          <button id="exportSelFbxBtn">🧊 Solo lo seleccionado (.FBX)</button>
           <button id="exportGlbBtn">📦 Exportar GLB (.GLB)</button>
           <button id="partsListBtn">📋 Lista de Piezas</button>
         </div>
@@ -1519,6 +1521,7 @@
         <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
           <button id="multiBoolSubBtn" style="display:none; background:#6d2d2d; color:#fff; border:none; border-radius:3px; padding:3px 7px; font-size:10.5px; font-weight:600; cursor:pointer;" title="Restar segundo objeto al primero (Booleano A - B)">Restar (Bool)</button>
           <button id="multiLoftBtn" style="display:none; background:#255c4a; color:#fff; border:none; border-radius:3px; padding:3px 7px; font-size:10.5px; font-weight:600; cursor:pointer;" title="Crear superficie Loft entre las curvas seleccionadas">Loft</button>
+          <button id="multiFbxBtn" style="background:#2b3f63; color:#fff; border:none; border-radius:3px; padding:3px 7px; font-size:10.5px; font-weight:600; cursor:pointer;" title="Exportar lo seleccionado en FBX">FBX</button>
           <button id="groupSelectedBtn">Agrupar</button>
           <button id="clearMultiSelectBtn">Cancelar</button>
         </div>
@@ -2175,12 +2178,12 @@
           <div class="prop-group">
             <h3 style="margin-top:0;">Mapa de Entorno (.HDR externo)</h3>
             <div class="prop-row">
-              <label style="font-size:11px; color:#9a9a9a; font-weight:normal;">Iluminación y reflejos realistas a partir de una panorámica .hdr.</label>
+              <label style="font-size:11px; color:#9a9a9a; font-weight:normal;">Iluminación y reflejos realistas a partir de una panorámica 360°.</label>
             </div>
             <div class="prop-row">
               <label class="context-btn" style="justify-content:center; cursor:pointer;">
-                Cargar HDRI (.hdr)...
-                <input id="hdriFileInput" type="file" accept=".hdr" style="display:none;">
+                Cargar ambiente (.hdr, .jpg, .png)...
+                <input id="hdriFileInput" type="file" accept=".hdr,.jpg,.jpeg,.png" style="display:none;">
               </label>
             </div>
             <div id="hdriControlsRow" style="display:none;">

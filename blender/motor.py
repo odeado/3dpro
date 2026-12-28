@@ -4,15 +4,20 @@
 # acepta pedidos de otros equipos.
 import json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 import bpy
 import numpy as np
 
 PORT = int(os.environ.get('MOTOR3DPRO_PUERTO', '3917'))
 IDLE = 45 * 60  # sin pedidos por este rato, se cierra solo
-VERSION = 1
+VERSION = 2
+# lo pone el icono junto al reloj (blender/Bandeja.cs)
+GALLERY = os.environ.get('MOTOR3DPRO_CARPETA') or os.path.join(os.path.expanduser('~'), 'Pictures', '3DPro')
+LOG = os.environ.get('MOTOR3DPRO_REGISTRO')
+NAME = re.compile(r'^[\w-]{1,80}\.(png|mp4|mp4\.png)$', re.ASCII)
 MAX_BODY = 2_000_000_000
 # paginas que pueden usarlo: 3DPro publicado o abierto en este mismo equipo
-ORIGIN = re.compile(r'^https://3dpro\.[a-z0-9-]+\.workers\.dev$|^http://(localhost|127\.0\.0\.1)(:\d+)?$')
+ORIGIN = re.compile(r'^https://3dpro\.[a-z0-9-]+\.workers\.dev$|^http://(localhost|xr\.localhost|127\.0\.0\.1)(:\d+)?$')
 
 jobs = queue.Queue()
 state = {'text': '', 'part': 0.0, 'gpu': '', 'busy': False, 'last': time.time()}
@@ -405,15 +410,30 @@ class Door(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def keep(self, name, body):
+        # un render terminado, para verlo despues junto al reloj
+        kind = b'\x89PNG' == body[:4] if name.endswith('.png') else b'ftyp' == body[4:8]
+        if not NAME.match(name) or not kind:
+            return self.answer(400)
+        folder = os.path.join(GALLERY, '.mini') if name.endswith('.mp4.png') else GALLERY
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path + '.parte', 'wb') as f:
+            f.write(body)
+        os.replace(path + '.parte', path)
+        self.answer(200, b'{}')
+
     def do_OPTIONS(self):
         self.answer(204 if self.allowed() else 403)
 
     def do_GET(self):
         if not self.allowed():
             return self.answer(403)
-        if self.path != '/estado':
+        path, _, ask = self.path.partition('?')
+        if path != '/estado':
             return self.answer(404)
-        state['last'] = time.time()
+        if ask != 'bandeja':  # que el icono mire no cuenta como uso
+            state['last'] = time.time()
         self.answer(200, json.dumps({'motor': '3dpro', 'version': VERSION, 'blender': bpy.app.version_string,
                                      **{k: state[k] for k in ('text', 'part', 'gpu', 'busy')}}).encode())
 
@@ -424,10 +444,18 @@ class Door(BaseHTTPRequestHandler):
             if state['busy']:
                 restart(self.server)
             return
-        if not self.allowed() or self.path not in ('/escena', '/cuadro') or size > MAX_BODY:
+        if self.allowed() and self.path == '/salir':
+            self.answer(200, b'{}')
+            clean()
+            os._exit(0)
+        path, _, ask = self.path.partition('?')
+        if not self.allowed() or path not in ('/escena', '/cuadro', '/guardar') or size > MAX_BODY:
             self.close_connection = True
             return self.answer(403)
         body = self.rfile.read(size)
+        state['last'] = time.time()
+        if path == '/guardar':
+            return self.keep(parse_qs(ask).get('nombre', [''])[0], body)
         done = {'event': threading.Event()}
         jobs.put((self.path, body, done))
         done['event'].wait()
@@ -488,6 +516,9 @@ def main():
         except Exception as err:  # el motor sigue vivo y 3DPro muestra que paso
             import traceback
             traceback.print_exc()
+            if LOG:
+                with open(LOG, 'a', encoding='utf-8') as f:
+                    f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + traceback.format_exc() + '\n')
             done['error'] = str(err)
         state.update(busy=False, last=time.time())
         done['event'].set()
