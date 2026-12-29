@@ -8837,9 +8837,85 @@ function saveProjectsMap(map) {
   }
 }
 
+function getEnvExtras() {
+  const nt = (typeof neonTunnel !== 'undefined' && neonTunnel) ? neonTunnel : null;
+  const fogOn = !!document.getElementById('envFogToggle')?.checked;
+  const mirrorOn = !!document.getElementById('envFloorMirrorToggle')?.checked;
+  const loopOn = !!document.getElementById('envLoopToggle')?.checked;
+  return {
+    neonTunnel: nt ? { active: nt.isActive(), params: nt.getParams() } : null,
+    atmosphere: {
+      fogEnabled: fogOn,
+      fogColor: document.getElementById('envFogColor')?.value || '#1c3140',
+      fogDensity: parseFloat(document.getElementById('envFogDensity')?.value) || 0.0008,
+      mirrorEnabled: mirrorOn,
+      mirrorTint: parseFloat(document.getElementById('envFloorMirrorTint')?.value) || 45
+    },
+    loop: {
+      enabled: loopOn,
+      axis: document.getElementById('envLoopAxis')?.value || '-z',
+      span: parseFloat(document.getElementById('envLoopSpan')?.value) || 360,
+      speed: parseFloat(document.getElementById('envLoopSpeed')?.value) || 140
+    }
+  };
+}
+
+function applyEnvExtras(ext) {
+  const e = ext && typeof ext === 'object' ? ext : null;
+  // Restaurar Niebla y Piso Espejo
+  const atm = e?.atmosphere;
+  const fogT = document.getElementById('envFogToggle');
+  const fogC = document.getElementById('envFogColor');
+  const fogD = document.getElementById('envFogDensity');
+  const mirT = document.getElementById('envFloorMirrorToggle');
+  const mirTint = document.getElementById('envFloorMirrorTint');
+  if (fogT) fogT.checked = !!atm?.fogEnabled;
+  if (fogC && atm?.fogColor) fogC.value = atm.fogColor;
+  if (fogD && Number.isFinite(atm?.fogDensity)) fogD.value = String(atm.fogDensity);
+  if (mirT) mirT.checked = !!atm?.mirrorEnabled;
+  if (mirTint && Number.isFinite(atm?.mirrorTint)) mirTint.value = String(atm.mirrorTint);
+  if (typeof syncAtmosphereUI === 'function') syncAtmosphereUI();
+
+  // Restaurar Camino Infinito (Loop)
+  const lp = e?.loop;
+  const loopT = document.getElementById('envLoopToggle');
+  const loopA = document.getElementById('envLoopAxis');
+  const loopSpan = document.getElementById('envLoopSpan');
+  const loopSpd = document.getElementById('envLoopSpeed');
+  if (loopT) loopT.checked = !!lp?.enabled;
+  if (loopA && lp?.axis) loopA.value = lp.axis;
+  if (loopSpan && Number.isFinite(lp?.span)) loopSpan.value = String(lp.span);
+  if (loopSpd && Number.isFinite(lp?.speed)) loopSpd.value = String(lp.speed);
+  if (typeof syncLoopUI === 'function') syncLoopUI();
+
+  // Restaurar Túnel Neón + sliders
+  const nt = (typeof neonTunnel !== 'undefined' && neonTunnel) ? neonTunnel : null;
+  const ntData = e?.neonTunnel;
+  if (nt) {
+    if (ntData && ntData.params) {
+      const p = ntData.params;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el && Number.isFinite(v)) el.value = String(v); };
+      const flyEl = document.getElementById('neonTunnelFlyCheck');
+      if (flyEl && typeof p.fly === 'boolean') flyEl.checked = p.fly;
+      if (Number.isFinite(p.glow)) setVal('ntGlowInput', Math.round(p.glow * 100));
+      if (Number.isFinite(p.fog)) setVal('ntFogInput', Math.round(p.fog * 100));
+      if (Number.isFinite(p.arcThickness)) setVal('ntArcThickInput', p.arcThickness);
+      if (Number.isFinite(p.arcIntensity)) setVal('ntArcIntInput', Math.round(p.arcIntensity * 100));
+      if (Number.isFinite(p.flySpeed)) setVal('ntSpeedInput', Math.round(p.flySpeed));
+      if (Number.isFinite(p.floorOpacity)) setVal('ntFloorInput', Math.round(p.floorOpacity * 100));
+      if (typeof syncNeonTunnelParams === 'function') syncNeonTunnelParams();
+    }
+    if (ntData && ntData.active) {
+      nt.start(false);
+    } else if (nt.isActive()) {
+      nt.stop();
+    }
+  }
+}
+
 function saveProjectAs(name) {
   const map = loadProjectsMap();
-  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() };
+  map[name] = { savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv(), envExtras: getEnvExtras() };
   return saveProjectsMap(map);
 }
 
@@ -8852,13 +8928,13 @@ let openedProjectName = null;
 // para saber si "Nuevo proyecto" tiene que avisar antes de limpiar.
 let savedSignature = null;
 function projectSignature() {
-  return JSON.stringify([snapshotScene(), Array.from(panelEdgeBands), Array.from(panelPicks), partFX?.getEnv()]);
+  return JSON.stringify([snapshotScene(), Array.from(panelEdgeBands), Array.from(panelPicks), partFX?.getEnv(), getEnvExtras()]);
 }
 
 // Carga un diseño ya leido (navegador, archivo o autoguardado) y arranca un
 // historial de deshacer nuevo -- no tendria sentido "deshacer" hasta el
 // diseño anterior, que no tiene nada que ver con este.
-function loadProjectData(name, data, edgeBands, planchaPicks, fxEnv) {
+function loadProjectData(name, data, edgeBands, planchaPicks, fxEnv, envExtras) {
   partFX?.setEnv(fxEnv);
   rebuildSceneFrom(data);
   setCurrentProjectName(name);
@@ -8866,20 +8942,24 @@ function loadProjectData(name, data, edgeBands, planchaPicks, fxEnv) {
   if (Array.isArray(planchaPicks)) planchaPicks.forEach(([k, v]) => panelPicks.set(k, v));
   panelEdgeBands.clear();
   if (Array.isArray(edgeBands)) edgeBands.forEach(([k, v]) => panelEdgeBands.set(k, v));
+  applyEnvExtras(envExtras);
   history = [snapshotScene()];
   historyIndex = 0;
   updateHistoryButtons();
-  frameScene();
+  const hasTunnel = !!(envExtras && envExtras.neonTunnel && envExtras.neonTunnel.active);
+  if (!hasTunnel || (Array.isArray(data) && data.length > 0)) {
+    if (!hasTunnel) frameScene();
+  }
   savedSignature = projectSignature();
 }
 
 // Deja la escena como recien abierta la app. No toca los diseños guardados.
 function newProject() {
-  const hasContent = sceneObjects.size > 0;
+  const hasContent = sceneObjects.size > 0 || (typeof neonTunnel !== 'undefined' && neonTunnel && neonTunnel.isActive());
   if (hasContent && projectSignature() !== savedSignature &&
       !confirm('Hay cambios sin guardar y se van a perder. ¿Empezar un proyecto nuevo?')) return;
   setMode('translate');
-  loadProjectData('Mi diseño', [], [], []);
+  loadProjectData('Mi diseño', [], [], [], undefined, null);
   openedProjectName = null;
   if (!fourViewMode) switchCameraPreset('perspective');
   // Con la escena ya vacia no se borra el autoguardado: puede ser el trabajo
@@ -8917,8 +8997,9 @@ function writeAutosave() {
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
   const data = history[historyIndex];
-  if (!data || !data.length) return; // no pisar lo ultimo con una escena vacia
-  const rec = { name: currentProjectName, savedAt: Date.now(), data, edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() };
+  const hasTunnel = (typeof neonTunnel !== 'undefined' && neonTunnel && neonTunnel.isActive());
+  if ((!data || !data.length) && !hasTunnel) return; // no pisar lo ultimo con una escena vacia
+  const rec = { name: currentProjectName, savedAt: Date.now(), data: data || [], edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv(), envExtras: getEnvExtras() };
   autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
 }
 
@@ -8942,14 +9023,14 @@ document.addEventListener('visibilitychange', () => {
 function offerAutosaveRecovery() {
   autosaveStore('readonly', st => st.get('last')).then(rec => {
     const bar = document.getElementById('recoverBar');
-    if (!rec || !Array.isArray(rec.data) || !rec.data.length || !bar) return;
+    if (!rec || !Array.isArray(rec.data) || (!rec.data.length && !rec.envExtras?.neonTunnel?.active) || !bar) return;
     if (rec.savedAt <= Number(localStorage.getItem('editor3d_autosave_done') || 0)) return; // ya guardado o descartado
     const when = new Date(rec.savedAt).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' });
     document.getElementById('recoverText').textContent = `Hay cambios sin guardar de "${rec.name}" (${when}).`;
     bar.classList.add('show');
     document.getElementById('recoverYesBtn').onclick = () => {
       if (sceneObjects.size && !confirm('Esto reemplaza lo que hay ahora en pantalla. ¿Recuperar?')) return;
-      loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks, rec.fxEnv);
+      loadProjectData(rec.name, rec.data, rec.edgeBands, rec.planchaPicks, rec.fxEnv, rec.envExtras);
       savedSignature = null; // lo recuperado todavia no esta guardado
       openedProjectName = loadProjectsMap()[rec.name] ? rec.name : null;
       scheduleAutosave();
@@ -8981,7 +9062,7 @@ function renderProjectListModal() {
     openRowBtn.textContent = '📂';
     openRowBtn.title = 'Abrir';
     openRowBtn.addEventListener('click', () => {
-      loadProjectData(name, map[name].data, map[name].edgeBands, map[name].planchaPicks, map[name].fxEnv);
+      loadProjectData(name, map[name].data, map[name].edgeBands, map[name].planchaPicks, map[name].fxEnv, map[name].envExtras);
       openedProjectName = name;
       clearAutosave();
       openModal.classList.remove('show');
@@ -9286,7 +9367,7 @@ exportJsonBtn.addEventListener('click', () => {
   if (raw == null) return;
   const clean = setCurrentProjectName(raw);
   const safeFile = clean.replace(/[<>:"/\\|?*]+/g, '-');
-  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv() }, null, 2);
+  const jsonStr = JSON.stringify({ version: '3dpro-1.0', name: clean, savedAt: Date.now(), data: snapshotScene(), edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv(), envExtras: getEnvExtras() }, null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -9310,7 +9391,7 @@ function openProjectFile(file) {
       const data = parsed.data || parsed;
       if (Array.isArray(data)) {
         const baseName = parsed.name || file.name.replace(/\.(3dpro|json)$/i, '');
-        loadProjectData(baseName, data, parsed.edgeBands, parsed.planchaPicks, parsed.fxEnv);
+        loadProjectData(baseName, data, parsed.edgeBands, parsed.planchaPicks, parsed.fxEnv, parsed.envExtras);
         openedProjectName = null;
         showToast(`¡Proyecto "${currentProjectName}" cargado!`, 'success');
       } else {
