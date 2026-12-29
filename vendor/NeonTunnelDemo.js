@@ -86,16 +86,17 @@ function makeLaserBeam(p1, p2, coreR, haloR, coreCol, haloCol, haloList) {
   return grp;
 }
 
-const _segGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1);
+const _segGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1);
+const _jointGeo = new THREE.SphereGeometry(1, 10, 8);
 const _upY = new THREE.Vector3(0, 1, 0);
 
 function createPlasmaArc(xLeft, xRight, y, z, segments = 14) {
   const grp = new THREE.Group();
-  const coreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.96 });
+  const coreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.98 });
   const glowMat = new THREE.MeshBasicMaterial({
     color: 0x5aefff,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.28,
     blending: THREE.AdditiveBlending,
     depthWrite: false
   });
@@ -107,6 +108,15 @@ function createPlasmaArc(xLeft, xRight, y, z, segments = 14) {
     grp.add(glow);
     grp.add(core);
     segs.push({ core, glow });
+  }
+
+  const joints = [];
+  for (let i = 0; i <= segments; i++) {
+    const jc = new THREE.Mesh(_jointGeo, coreMat);
+    const jg = new THREE.Mesh(_jointGeo, glowMat);
+    grp.add(jg);
+    grp.add(jc);
+    joints.push({ core: jc, glow: jg });
   }
 
   const sparkMat = new THREE.MeshBasicMaterial({
@@ -125,13 +135,13 @@ function createPlasmaArc(xLeft, xRight, y, z, segments = 14) {
   const pts = [];
   for (let i = 0; i <= segments; i++) pts.push(new THREE.Vector3());
 
-  return { grp, segs, pts, coreMat, glowMat, xLeft, xRight, y, z, segments, phase: Math.random() * 100 };
+  return { grp, segs, joints, pts, coreMat, glowMat, xLeft, xRight, y, z, segments, phase: Math.random() * 100 };
 }
 
 function updatePlasmaArc(arc, t, thickness, intensity) {
   const span = arc.xRight - arc.xLeft;
   const rCore = Math.max(0.6, thickness * 0.52);
-  const rGlow = Math.max(2.0, thickness * 2.4);
+  const rGlow = Math.max(1.8, thickness * 1.65);
   const amp = 26 * (0.45 + 0.55 * intensity);
 
   for (let i = 0; i <= arc.segments; i++) {
@@ -140,6 +150,12 @@ function updatePlasmaArc(arc, t, thickness, intensity) {
     const j1 = (Math.sin(t * 28 + i * 2.3 + arc.phase) * 0.45 + (Math.random() - 0.5) * 1.1) * amp * env;
     const j2 = (Math.cos(t * 21 + i * 1.8 + arc.phase) * 0.45 + (Math.random() - 0.5) * 0.9) * (amp * 0.55) * env;
     arc.pts[i].set(arc.xLeft + span * u, arc.y + j1, arc.z + j2);
+    if (arc.joints && arc.joints[i]) {
+      arc.joints[i].core.position.copy(arc.pts[i]);
+      arc.joints[i].core.scale.setScalar(rCore);
+      arc.joints[i].glow.position.copy(arc.pts[i]);
+      arc.joints[i].glow.scale.setScalar(rGlow);
+    }
   }
 
   const dir = new THREE.Vector3();
@@ -159,8 +175,8 @@ function updatePlasmaArc(arc, t, thickness, intensity) {
     s.glow.quaternion.copy(s.core.quaternion);
   }
 
-  arc.coreMat.opacity = Math.min(1, intensity * 0.96);
-  arc.glowMat.opacity = Math.min(0.85, intensity * 0.34);
+  arc.coreMat.opacity = Math.min(1, intensity * 0.98);
+  arc.glowMat.opacity = Math.min(0.75, intensity * 0.28);
   arc.grp.visible = intensity > 0.02;
 }
 
@@ -177,6 +193,14 @@ function copyPlasmaArc(dst, src) {
     ds.glow.position.copy(ss.glow.position);
     ds.glow.scale.copy(ss.glow.scale);
     ds.glow.quaternion.copy(ss.glow.quaternion);
+  }
+  if (src.joints && dst.joints) {
+    for (let i = 0; i < src.joints.length; i++) {
+      dst.joints[i].core.position.copy(src.joints[i].core.position);
+      dst.joints[i].core.scale.copy(src.joints[i].core.scale);
+      dst.joints[i].glow.position.copy(src.joints[i].glow.position);
+      dst.joints[i].glow.scale.copy(src.joints[i].glow.scale);
+    }
   }
 }
 

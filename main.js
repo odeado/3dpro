@@ -16103,8 +16103,213 @@ const neonTunnel = initNeonTunnelDemo(scene, activeCamera, orbit, {
 window.neonTunnel = neonTunnel;
 const neonTunnelStartBtn = document.getElementById('neonTunnelStartBtn');
 const neonTunnelStepsBtn = document.getElementById('neonTunnelStepsBtn');
+const neonTunnelBuildRealBtn = document.getElementById('neonTunnelBuildRealBtn');
 const neonTunnelStopBtn = document.getElementById('neonTunnelStopBtn');
 const neonTunnelFlyCheck = document.getElementById('neonTunnelFlyCheck');
+
+function buildRealNeonTunnel() {
+  ensureObjectModeForInsert();
+  if (neonTunnel.isActive()) neonTunnel.stop();
+
+  const makeGroup = (name, parentId, px = 0, py = 0, pz = 0, collapsed = false) => {
+    const built = buildObject('null', undefined, {});
+    const pNode = parentNodeOf(parentId);
+    built.node.position.set(px, py, pz);
+    pNode.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    sceneObjects.set(id, {
+      id, kind: 'null', mesh: built.node, pickMesh: built.pickMesh,
+      visible: true, parentId, sculpted: false, name, collapsed
+    });
+    return id;
+  };
+
+  const makeBox = (name, parentId, w, h, d, px, py, pz, color, opts = {}) => {
+    const primParams = { segX: 1, segY: 1, segZ: 1 };
+    const built = buildObject('cube', color, { primParams });
+    built.node.scale.set(w / 66, h / 66, d / 66);
+    built.node.position.set(px, py, pz);
+    const mat = built.node.material;
+    if (mat) {
+      if (opts.roughness != null) mat.roughness = opts.roughness;
+      if (opts.metalness != null) mat.metalness = opts.metalness;
+      if (opts.emissive != null) {
+        mat.emissive = new THREE.Color(opts.emissive);
+        mat.emissiveIntensity = opts.emissiveIntensity ?? 1.5;
+      }
+    }
+    const pNode = parentNodeOf(parentId);
+    pNode.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    sceneObjects.set(id, {
+      id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh,
+      visible: true, parentId, sculpted: false, name, collapsed: false, primParams
+    });
+    return id;
+  };
+
+  const makeCyl = (name, parentId, rTop, rBot, h, px, py, pz, color, opts = {}) => {
+    const primParams = { radiusTop: rTop, radiusBottom: rBot, height: h, radialSegs: opts.seg || 20, heightSegs: 1, openEnded: false };
+    const built = buildObject('cylinder', color, { primParams });
+    built.node.position.set(px, py, pz);
+    if (opts.rx) built.node.rotation.x = opts.rx;
+    if (opts.ry) built.node.rotation.y = opts.ry;
+    if (opts.rz) built.node.rotation.z = opts.rz;
+    const mat = built.node.material;
+    if (mat) {
+      if (opts.roughness != null) mat.roughness = opts.roughness;
+      if (opts.metalness != null) mat.metalness = opts.metalness;
+      if (opts.emissive != null) {
+        mat.emissive = new THREE.Color(opts.emissive);
+        mat.emissiveIntensity = opts.emissiveIntensity ?? 1.8;
+      }
+    }
+    const pNode = parentNodeOf(parentId);
+    pNode.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    sceneObjects.set(id, {
+      id, kind: 'cylinder', mesh: built.node, pickMesh: built.pickMesh,
+      visible: true, parentId, sculpted: false, name, collapsed: false, primParams
+    });
+    return id;
+  };
+
+  const makeBeam = (name, parentId, p1, p2, r, color, emissive, intensity = 2.2) => {
+    const dir = new THREE.Vector3().subVectors(p2, p1);
+    const len = dir.length();
+    const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
+    const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+    const id = makeCyl(name, parentId, r, r, len, mid.x, mid.y, mid.z, color, {
+      seg: 12, roughness: 0.15, metalness: 0, emissive, emissiveIntensity: intensity
+    });
+    const entry = sceneObjects.get(id);
+    if (entry) entry.mesh.quaternion.copy(quat);
+    return id;
+  };
+
+  const makeBolt = (name, parentId, px, py, pz, len = 340) => {
+    const built = buildLightningObject(0x52ecff, len, 18);
+    built.node.position.set(px, py, pz);
+    const pNode = parentNodeOf(parentId);
+    pNode.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    sceneObjects.set(id, {
+      id, kind: 'lightning', mesh: built.node, pickMesh: built.pickMesh,
+      visible: true, parentId, sculpted: false, name, collapsed: false
+    });
+    return id;
+  };
+
+  const makeCorridorLight = (name, parentId, px, py, pz, colorHex, intensity = 160, distance = 900) => {
+    const defaults = { lightColor: colorHex, lightIntensity: intensity, lightDistance: distance, lightDecay: 1.5, lightCastShadow: false };
+    const built = buildObject('light-point', undefined, defaults);
+    built.node.position.set(px, py, pz);
+    const pNode = parentNodeOf(parentId);
+    pNode.add(built.node);
+    const id = objIdCounter++;
+    built.pickMesh.userData.ownerId = id;
+    sceneObjects.set(id, {
+      id, kind: 'light-point', mesh: built.node, pickMesh: built.pickMesh,
+      visible: true, parentId, sculpted: false, name, collapsed: false, ...defaults
+    });
+    return id;
+  };
+
+  const bays = 6;
+  const baySpacing = 260;
+  const halfW = 190;
+  const height = 310;
+  const totalLen = bays * baySpacing + 420;
+  const zMid = -totalLen * 0.5 + 160;
+
+  const rootId = makeGroup('Túnel Neón', null, 0, 0, 0, false);
+
+  // 1) Estructura (Piso, Techo, Paredes, Fondo)
+  const structId = makeGroup('Estructura', rootId, 0, 0, 0, true);
+  makeBox('Piso corredor', structId, 480, 12, totalLen, 0, -6, zMid, 0x0f1822, { roughness: 0.12, metalness: 0.78 });
+  makeBox('Techo', structId, 480, 16, totalLen, 0, height + 8, zMid, 0x18212b, { roughness: 0.55, metalness: 0.45 });
+  makeBox('Pared Izquierda', structId, 16, height, totalLen, -248, height * 0.5, zMid, 0x182530, { roughness: 0.42, metalness: 0.55 });
+  makeBox('Pared Derecha', structId, 16, height, totalLen, 248, height * 0.5, zMid, 0x182530, { roughness: 0.42, metalness: 0.55 });
+  makeBox('Fondo luminoso', structId, 480, height, 10, 0, height * 0.5, -totalLen + 165, 0x8ef3ff, {
+    roughness: 0.2, metalness: 0, emissive: 0x5be8ff, emissiveIntensity: 1.4
+  });
+
+  // 2) Tramos editables (columnas dobles, bases/topes cromados, láseres X y rayos)
+  for (let i = 0; i < bays; i++) {
+    const z = -i * baySpacing;
+    const bayId = makeGroup(`Tramo ${i + 1}`, rootId, 0, 0, 0, i > 0);
+    [-1, 1].forEach(side => {
+      const sLbl = side < 0 ? 'Izq' : 'Der';
+      const x = side * halfW;
+      makeCyl(`Base ${sLbl}`, bayId, 34, 48, 38, x, 19, z, 0x2a333c, { roughness: 0.18, metalness: 0.92 });
+      makeCyl(`Tope ${sLbl}`, bayId, 42, 30, 32, x, height - 16, z, 0x2a333c, { roughness: 0.18, metalness: 0.92 });
+      makeCyl(`Anillo Base ${sLbl}`, bayId, 36, 36, 4, x, 39, z, 0xcdfaff, { emissive: 0x4ae8ff, emissiveIntensity: 2.0 });
+      makeCyl(`Anillo Tope ${sLbl}`, bayId, 32, 32, 4, x, height - 33, z, 0xcdfaff, { emissive: 0x4ae8ff, emissiveIntensity: 2.0 });
+      makeCyl(`Columna ${sLbl} A`, bayId, 13, 13, height - 72, x - 11, height * 0.5 + 3, z, 0xe8fdff, { emissive: 0x7ef2ff, emissiveIntensity: 1.9 });
+      makeCyl(`Columna ${sLbl} B`, bayId, 13, 13, height - 72, x + 11, height * 0.5 + 3, z, 0xe8fdff, { emissive: 0x7ef2ff, emissiveIntensity: 1.9 });
+      // Láser lateral en pared
+      makeBeam(
+        `Láser Pared ${sLbl}`, bayId,
+        new THREE.Vector3(side * 234, height - 24, z - 10),
+        new THREE.Vector3(side * 234, 118, z - 115),
+        4.2, 0xffe6eb, 0xff496e, 2.2
+      );
+    });
+    // Láseres X en el techo
+    makeBeam(
+      `Láser X1`, bayId,
+      new THREE.Vector3(-halfW + 10, height - 20, z),
+      new THREE.Vector3(halfW - 10, height - 20, z - baySpacing * 0.96),
+      4.5, 0xffe6eb, 0xff496e, 2.4
+    );
+    makeBeam(
+      `Láser X2`, bayId,
+      new THREE.Vector3(halfW - 10, height - 20, z),
+      new THREE.Vector3(-halfW + 10, height - 20, z - baySpacing * 0.96),
+      4.5, 0xffe6eb, 0xff496e, 2.4
+    );
+    // Rayo eléctrico real animado entre columnas
+    makeBolt(`⚡ Rayo ${i + 1}`, bayId, 0, 108, z, halfW * 2 - 22);
+  }
+
+  // 3) Luces reales dentro del pasillo
+  const lightsId = makeGroup('Luces Túnel', rootId, 0, 0, 0, true);
+  for (let i = 0; i < 3; i++) {
+    const z = -i * baySpacing * 2 - 80;
+    makeCorridorLight(`Luz Cian ${i + 1}`, lightsId, 0, 115, z, 0x62eeff, 260, 950);
+    makeCorridorLight(`Luz Roja ${i + 1}`, lightsId, 0, height - 35, z - 120, 0xff4f70, 180, 800);
+  }
+
+  // Activar niebla y piso espejo reales para que luzca al instante
+  const fogT = document.getElementById('envFogToggle');
+  const fogC = document.getElementById('envFogColor');
+  const fogD = document.getElementById('envFogDensity');
+  const mirT = document.getElementById('envFloorMirrorToggle');
+  const mirTint = document.getElementById('envFloorMirrorTint');
+  if (fogT) fogT.checked = true;
+  if (fogC) fogC.value = '#162d3d';
+  if (fogD) fogD.value = '0.0009';
+  if (mirT) mirT.checked = true;
+  if (mirTint) mirTint.value = '45';
+  syncAtmosphereUI();
+
+  // Posicionar cámara dentro del corredor
+  if (activeCamera) activeCamera.position.set(0, 130, 260);
+  if (orbit) { orbit.target.set(0, 130, -350); orbit.update(); }
+
+  renderLayerList();
+  selectObject(rootId);
+  pushHistory();
+  showToast('¡Túnel Neón creado con piezas reales en Colección de Escena! Ya puedes editar, guardar y exportar.', 'success');
+}
+
+if (neonTunnelBuildRealBtn) {
+  neonTunnelBuildRealBtn.addEventListener('click', buildRealNeonTunnel);
+}
 const ntGlowInput = document.getElementById('ntGlowInput');
 const ntGlowVal = document.getElementById('ntGlowVal');
 const ntFogInput = document.getElementById('ntFogInput');

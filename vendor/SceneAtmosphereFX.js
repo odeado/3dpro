@@ -152,7 +152,8 @@ export function initInfiniteLoopController(getCamera, orbit) {
   };
 }
 
-const _plasmaSegGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1);
+const _plasmaSegGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1);
+const _plasmaJointGeo = new THREE.SphereGeometry(1, 10, 8);
 const _plasmaUpY = new THREE.Vector3(0, 1, 0);
 const _pA = new THREE.Vector3();
 const _pB = new THREE.Vector3();
@@ -161,7 +162,7 @@ const _pMid = new THREE.Vector3();
 
 /**
  * Crea un objeto Rayo Eléctrico animado seleccionable en la escena
- * usando segmentos cilíndricos de plasma (no líneas de 1 px).
+ * usando segmentos cilíndricos de plasma con uniones redondeadas.
  */
 export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments = 18) {
   const grp = new THREE.Group();
@@ -169,12 +170,12 @@ export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments
   const coreMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
-    opacity: 0.96
+    opacity: 0.98
   });
   const haloMat = new THREE.MeshBasicMaterial({
     color: colorHex,
     transparent: true,
-    opacity: 0.36,
+    opacity: 0.28,
     blending: THREE.AdditiveBlending,
     depthWrite: false
   });
@@ -186,6 +187,15 @@ export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments
     grp.add(glow);
     grp.add(core);
     segs.push({ core, glow });
+  }
+
+  const joints = [];
+  for (let i = 0; i <= segments; i++) {
+    const jg = new THREE.Mesh(_plasmaJointGeo, haloMat);
+    const jc = new THREE.Mesh(_plasmaJointGeo, coreMat);
+    grp.add(jg);
+    grp.add(jc);
+    joints.push({ core: jc, glow: jg });
   }
 
   // Esferas de chispa en los extremos
@@ -212,10 +222,11 @@ export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments
 
   grp.userData.lightning = {
     segs,
+    joints,
     length,
     segments,
-    coreRadius: 2.2,
-    haloRadius: 8.5,
+    coreRadius: 2.0,
+    haloRadius: 6.2,
     pts: new Float32Array((segments + 1) * 3),
     phase: Math.random() * 100
   };
@@ -229,6 +240,8 @@ export function jitterLightningNode(node, t) {
   if (!data || !data.segs) return;
   const pts = data.pts;
   const half = data.length * 0.5;
+  const cR = data.coreRadius || 2.0;
+  const hR = data.haloRadius || 6.2;
   for (let i = 0; i <= data.segments; i++) {
     const u = i / data.segments;
     const x = -half + data.length * u;
@@ -238,9 +251,13 @@ export function jitterLightningNode(node, t) {
     pts[i * 3] = x;
     pts[i * 3 + 1] = j1;
     pts[i * 3 + 2] = j2;
+    if (data.joints && data.joints[i]) {
+      data.joints[i].core.position.set(x, j1, j2);
+      data.joints[i].core.scale.setScalar(cR);
+      data.joints[i].glow.position.set(x, j1, j2);
+      data.joints[i].glow.scale.setScalar(hR);
+    }
   }
-  const cR = data.coreRadius || 2.2;
-  const hR = data.haloRadius || 8.5;
   for (let i = 0; i < data.segments; i++) {
     _pA.set(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]);
     _pB.set(pts[(i + 1) * 3], pts[(i + 1) * 3 + 1], pts[(i + 1) * 3 + 2]);
@@ -254,8 +271,8 @@ export function jitterLightningNode(node, t) {
     _pDir.multiplyScalar(1 / len);
     seg.core.quaternion.setFromUnitVectors(_plasmaUpY, _pDir);
     seg.glow.quaternion.copy(seg.core.quaternion);
-    seg.core.scale.set(cR, len * 1.03, cR);
-    seg.glow.scale.set(hR, len * 1.04, hR);
+    seg.core.scale.set(cR, len, cR);
+    seg.glow.scale.set(hR, len, hR);
   }
 }
 
