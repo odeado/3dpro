@@ -152,57 +152,71 @@ export function initInfiniteLoopController(getCamera, orbit) {
   };
 }
 
+const _plasmaSegGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1);
+const _plasmaUpY = new THREE.Vector3(0, 1, 0);
+const _pA = new THREE.Vector3();
+const _pB = new THREE.Vector3();
+const _pDir = new THREE.Vector3();
+const _pMid = new THREE.Vector3();
+
 /**
- * Crea un objeto Rayo Eléctrico animado seleccionable en la escena.
+ * Crea un objeto Rayo Eléctrico animado seleccionable en la escena
+ * usando segmentos cilíndricos de plasma (no líneas de 1 px).
  */
-export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments = 22) {
+export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments = 18) {
   const grp = new THREE.Group();
 
-  const makeAttr = () => new Float32Array((segments + 1) * 3);
-  const coreGeo = new THREE.BufferGeometry();
-  coreGeo.setAttribute('position', new THREE.BufferAttribute(makeAttr(), 3));
-  const coreLine = new THREE.Line(
-    coreGeo,
-    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.98 })
-  );
-  grp.add(coreLine);
-
-  const haloGeo = new THREE.BufferGeometry();
-  haloGeo.setAttribute('position', new THREE.BufferAttribute(makeAttr(), 3));
-  const haloMat = new THREE.LineBasicMaterial({
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.96
+  });
+  const haloMat = new THREE.MeshBasicMaterial({
     color: colorHex,
     transparent: true,
-    opacity: 0.72,
-    blending: THREE.AdditiveBlending
-  });
-  const haloLine = new THREE.Line(haloGeo, haloMat);
-  grp.add(haloLine);
-
-  // Esferas de chispa en los extremos
-  const sparkMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
+    opacity: 0.36,
     blending: THREE.AdditiveBlending,
     depthWrite: false
   });
-  const sL = new THREE.Mesh(new THREE.SphereGeometry(7, 10, 10), sparkMat);
+
+  const segs = [];
+  for (let i = 0; i < segments; i++) {
+    const glow = new THREE.Mesh(_plasmaSegGeo, haloMat);
+    const core = new THREE.Mesh(_plasmaSegGeo, coreMat);
+    grp.add(glow);
+    grp.add(core);
+    segs.push({ core, glow });
+  }
+
+  // Esferas de chispa en los extremos
+  const sparkMat = new THREE.MeshBasicMaterial({
+    color: 0xeaffff,
+    blending: THREE.AdditiveBlending,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false
+  });
+  const sL = new THREE.Mesh(new THREE.SphereGeometry(8, 10, 10), sparkMat);
   sL.position.set(-length * 0.5, 0, 0);
-  const sR = new THREE.Mesh(new THREE.SphereGeometry(7, 10, 10), sparkMat);
+  const sR = new THREE.Mesh(new THREE.SphereGeometry(8, 10, 10), sparkMat);
   sR.position.set(length * 0.5, 0, 0);
   grp.add(sL);
   grp.add(sR);
 
   // Cilindro invisible para seleccionar y arrastrar fácilmente con el mouse/dedo
-  const pickGeo = new THREE.CylinderGeometry(16, 16, length, 8);
+  const pickGeo = new THREE.CylinderGeometry(18, 18, length, 8);
   pickGeo.rotateZ(Math.PI / 2);
   const pickMat = new THREE.MeshBasicMaterial({ visible: false });
   const pickMesh = new THREE.Mesh(pickGeo, pickMat);
   grp.add(pickMesh);
 
   grp.userData.lightning = {
-    coreGeo,
-    haloGeo,
+    segs,
     length,
     segments,
+    coreRadius: 2.2,
+    haloRadius: 8.5,
+    pts: new Float32Array((segments + 1) * 3),
     phase: Math.random() * 100
   };
 
@@ -212,21 +226,37 @@ export function buildLightningObject(colorHex = 0x52ecff, length = 360, segments
 
 export function jitterLightningNode(node, t) {
   const data = node && node.userData && node.userData.lightning;
-  if (!data) return;
-  const cp = data.coreGeo.attributes.position.array;
-  const hp = data.haloGeo.attributes.position.array;
+  if (!data || !data.segs) return;
+  const pts = data.pts;
   const half = data.length * 0.5;
   for (let i = 0; i <= data.segments; i++) {
     const u = i / data.segments;
     const x = -half + data.length * u;
     const env = Math.sin(u * Math.PI);
-    const j1 = (Math.sin(t * 28 + i * 2.1 + data.phase) * 0.5 + (Math.random() - 0.5) * 0.9) * 32 * env;
-    const j2 = (Math.cos(t * 22 + i * 1.7 + data.phase) * 0.5 + (Math.random() - 0.5) * 0.8) * 18 * env;
-    cp[i * 3] = x; cp[i * 3 + 1] = j1; cp[i * 3 + 2] = j2;
-    hp[i * 3] = x; hp[i * 3 + 1] = j1 * 1.15 + (Math.random() - 0.5) * 6 * env; hp[i * 3 + 2] = j2 * 1.15;
+    const j1 = (Math.sin(t * 26 + i * 2.1 + data.phase) * 0.5 + (Math.random() - 0.5) * 0.9) * 30 * env;
+    const j2 = (Math.cos(t * 20 + i * 1.7 + data.phase) * 0.5 + (Math.random() - 0.5) * 0.8) * 16 * env;
+    pts[i * 3] = x;
+    pts[i * 3 + 1] = j1;
+    pts[i * 3 + 2] = j2;
   }
-  data.coreGeo.attributes.position.needsUpdate = true;
-  data.haloGeo.attributes.position.needsUpdate = true;
+  const cR = data.coreRadius || 2.2;
+  const hR = data.haloRadius || 8.5;
+  for (let i = 0; i < data.segments; i++) {
+    _pA.set(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]);
+    _pB.set(pts[(i + 1) * 3], pts[(i + 1) * 3 + 1], pts[(i + 1) * 3 + 2]);
+    _pDir.subVectors(_pB, _pA);
+    const len = _pDir.length();
+    if (len < 0.001) continue;
+    _pMid.addVectors(_pA, _pB).multiplyScalar(0.5);
+    const seg = data.segs[i];
+    seg.core.position.copy(_pMid);
+    seg.glow.position.copy(_pMid);
+    _pDir.multiplyScalar(1 / len);
+    seg.core.quaternion.setFromUnitVectors(_plasmaUpY, _pDir);
+    seg.glow.quaternion.copy(seg.core.quaternion);
+    seg.core.scale.set(cR, len * 1.03, cR);
+    seg.glow.scale.set(hR, len * 1.04, hR);
+  }
 }
 
 let _lastBoltTick = 0;

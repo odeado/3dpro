@@ -2276,6 +2276,32 @@
               <label style="margin:0;">Vuelo automático de cámara</label>
               <input id="neonTunnelFlyCheck" type="checkbox" checked>
             </div>
+            <div style="margin-top:8px; border-top:1px solid #353535; padding-top:8px; display:flex; flex-direction:column; gap:6px;">
+              <div class="prop-row">
+                <label>Brillo / Calor: <span id="ntGlowVal">135</span>%</label>
+                <input id="ntGlowInput" type="range" min="0" max="220" step="5" value="135">
+              </div>
+              <div class="prop-row">
+                <label>Niebla: <span id="ntFogVal">100</span>%</label>
+                <input id="ntFogInput" type="range" min="0" max="220" step="5" value="100">
+              </div>
+              <div class="prop-row">
+                <label>Grosor Rayos: <span id="ntArcThickVal">3.2</span></label>
+                <input id="ntArcThickInput" type="range" min="1" max="8" step="0.2" value="3.2">
+              </div>
+              <div class="prop-row">
+                <label>Intensidad Rayos: <span id="ntArcIntVal">110</span>%</label>
+                <input id="ntArcIntInput" type="range" min="0" max="200" step="5" value="110">
+              </div>
+              <div class="prop-row">
+                <label>Velocidad Vuelo: <span id="ntSpeedVal">145</span></label>
+                <input id="ntSpeedInput" type="range" min="0" max="400" step="10" value="145">
+              </div>
+              <div class="prop-row">
+                <label>Oscuridad Piso: <span id="ntFloorVal">48</span>%</label>
+                <input id="ntFloorInput" type="range" min="0" max="90" step="2" value="48">
+              </div>
+            </div>
           </div>
         </div>
       </div>

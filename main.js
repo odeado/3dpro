@@ -16024,16 +16024,58 @@ const neonTunnelStartBtn = document.getElementById('neonTunnelStartBtn');
 const neonTunnelStepsBtn = document.getElementById('neonTunnelStepsBtn');
 const neonTunnelStopBtn = document.getElementById('neonTunnelStopBtn');
 const neonTunnelFlyCheck = document.getElementById('neonTunnelFlyCheck');
+const ntGlowInput = document.getElementById('ntGlowInput');
+const ntGlowVal = document.getElementById('ntGlowVal');
+const ntFogInput = document.getElementById('ntFogInput');
+const ntFogVal = document.getElementById('ntFogVal');
+const ntArcThickInput = document.getElementById('ntArcThickInput');
+const ntArcThickVal = document.getElementById('ntArcThickVal');
+const ntArcIntInput = document.getElementById('ntArcIntInput');
+const ntArcIntVal = document.getElementById('ntArcIntVal');
+const ntSpeedInput = document.getElementById('ntSpeedInput');
+const ntSpeedVal = document.getElementById('ntSpeedVal');
+const ntFloorInput = document.getElementById('ntFloorInput');
+const ntFloorVal = document.getElementById('ntFloorVal');
+
+const syncNeonTunnelParams = () => {
+  const glow = ntGlowInput ? parseFloat(ntGlowInput.value) / 100 : 1.35;
+  const fog = ntFogInput ? parseFloat(ntFogInput.value) / 100 : 1.0;
+  const arcThickness = ntArcThickInput ? parseFloat(ntArcThickInput.value) : 3.2;
+  const arcIntensity = ntArcIntInput ? parseFloat(ntArcIntInput.value) / 100 : 1.1;
+  const flySpeed = ntSpeedInput ? parseFloat(ntSpeedInput.value) : 145;
+  const floorOpacity = ntFloorInput ? parseFloat(ntFloorInput.value) / 100 : 0.48;
+  if (ntGlowVal) ntGlowVal.textContent = String(Math.round(glow * 100));
+  if (ntFogVal) ntFogVal.textContent = String(Math.round(fog * 100));
+  if (ntArcThickVal) ntArcThickVal.textContent = arcThickness.toFixed(1);
+  if (ntArcIntVal) ntArcIntVal.textContent = String(Math.round(arcIntensity * 100));
+  if (ntSpeedVal) ntSpeedVal.textContent = String(Math.round(flySpeed));
+  if (ntFloorVal) ntFloorVal.textContent = String(Math.round(floorOpacity * 100));
+  neonTunnel.setParams({
+    fly: neonTunnelFlyCheck ? neonTunnelFlyCheck.checked : true,
+    glow,
+    fog,
+    arcThickness,
+    arcIntensity,
+    flySpeed,
+    floorOpacity
+  });
+};
+[ntGlowInput, ntFogInput, ntArcThickInput, ntArcIntInput, ntSpeedInput, ntFloorInput].forEach(el => {
+  if (!el) return;
+  el.addEventListener('input', syncNeonTunnelParams);
+  el.addEventListener('change', syncNeonTunnelParams);
+});
+
 if (neonTunnelStartBtn) {
   neonTunnelStartBtn.addEventListener('click', () => {
-    neonTunnel.setFly(neonTunnelFlyCheck ? neonTunnelFlyCheck.checked : true);
+    syncNeonTunnelParams();
     neonTunnel.start(false);
-    showToast('Túnel Neón activado (puedes orbitar o desactivar el vuelo en Entorno).', 'success');
+    showToast('Túnel Neón activado (ajusta los sliders en la pestaña Entorno).', 'success');
   });
 }
 if (neonTunnelStepsBtn) {
   neonTunnelStepsBtn.addEventListener('click', () => {
-    neonTunnel.setFly(neonTunnelFlyCheck ? neonTunnelFlyCheck.checked : true);
+    syncNeonTunnelParams();
     neonTunnel.start(true);
   });
 }
@@ -16044,7 +16086,7 @@ if (neonTunnelStopBtn) {
   });
 }
 if (neonTunnelFlyCheck) {
-  neonTunnelFlyCheck.addEventListener('change', () => neonTunnel.setFly(neonTunnelFlyCheck.checked));
+  neonTunnelFlyCheck.addEventListener('change', () => syncNeonTunnelParams());
 }
 const _demoParam = new URLSearchParams(location.search).get('demo');
 if (_demoParam === 'tunnel') {
