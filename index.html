@@ -1125,6 +1125,7 @@
           <div class="dropdown-divider"></div>
           <button class="abtn" data-add="light-point">💡 Luz Puntual</button>
           <button class="abtn" data-add="light-spot">🔦 Luz Foco</button>
+          <button class="abtn" data-add="lightning">⚡ Rayo eléctrico</button>
           <div class="dropdown-divider"></div>
           <button class="abtn" data-add="decal">🏷️ Calcomanía (PNG)</button>
           <input id="decalFileInput" type="file" accept=".png,image/png" style="display:none;">
@@ -2207,6 +2208,74 @@
               </div>
             </div>
             <div id="hdriLoadingMsg" style="display:none; font-size:11.5px; color:#9aa0a8;">Cargando HDRI...</div>
+          </div>
+          <div class="prop-group">
+            <h3 style="margin-top:0;">Niebla y Piso Espejo</h3>
+            <div class="prop-row-inline">
+              <label style="margin:0;">Niebla atmosférica (Fog)</label>
+              <input id="envFogToggle" type="checkbox">
+            </div>
+            <div id="envFogOpts" style="display:none; flex-direction:column; gap:6px; margin-top:6px;">
+              <div class="prop-row-inline">
+                <label style="margin:0;">Color de niebla</label>
+                <input id="envFogColor" type="color" value="#1c3140">
+              </div>
+              <div class="prop-row">
+                <label>Densidad: <span id="envFogDensityVal">0.0008</span></label>
+                <input id="envFogDensity" type="range" min="0.0001" max="0.004" step="0.0001" value="0.0008">
+              </div>
+            </div>
+            <div class="prop-row-inline" style="margin-top:8px;">
+              <label style="margin:0;">Piso espejo (reflejo real)</label>
+              <input id="envFloorMirrorToggle" type="checkbox">
+            </div>
+            <div id="envFloorMirrorOpts" style="display:none; margin-top:6px;">
+              <div class="prop-row">
+                <label>Oscuridad del vidrio: <span id="envFloorMirrorTintVal">45</span>%</label>
+                <input id="envFloorMirrorTint" type="range" min="0" max="90" step="5" value="45">
+              </div>
+            </div>
+            <div class="prop-row-inline" style="margin-top:10px; border-top:1px solid #353535; padding-top:8px;">
+              <label style="margin:0;">Camino Infinito (Loop)</label>
+              <input id="envLoopToggle" type="checkbox">
+            </div>
+            <div id="envLoopOpts" style="display:none; flex-direction:column; gap:6px; margin-top:6px;">
+              <div style="font-size:10.5px; color:#9a9a9a;">Usa el mismo largo de tramo que tu Clonador Lineal.</div>
+              <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:5px;">
+                <div>
+                  <label style="font-size:10px; display:block;">Eje</label>
+                  <select id="envLoopAxis" class="axis-input" style="background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:3px;">
+                    <option value="-z" selected>-Z</option>
+                    <option value="+z">+Z</option>
+                    <option value="-x">-X</option>
+                    <option value="+x">+X</option>
+                  </select>
+                </div>
+                <div>
+                  <label style="font-size:10px; display:block;">Tramo (mm)</label>
+                  <input id="envLoopSpan" class="axis-input" type="number" min="10" step="10" value="360" style="background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:3px;">
+                </div>
+                <div>
+                  <label style="font-size:10px; display:block;">Vel. (mm/s)</label>
+                  <input id="envLoopSpeed" class="axis-input" type="number" min="10" step="10" value="140" style="background:var(--bg-input); border:1px solid #3f3f3f; border-radius:4px; padding:3px;">
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="prop-group">
+            <h3 style="margin-top:0;">Escena Demo: Túnel Neón</h3>
+            <div class="prop-row">
+              <label style="font-size:11px; color:#9a9a9a; font-weight:normal;">Reproduce el corredor sci-fi con columnas luminosas, láseres X, rayos eléctricos, piso espejo y niebla.</label>
+            </div>
+            <div class="prop-btn-grid">
+              <button id="neonTunnelStartBtn" class="context-btn" style="justify-content:center; background:#1c313a; border-color:#2c7a8c; color:#8ef0ff;">⚡ Activar</button>
+              <button id="neonTunnelStepsBtn" class="context-btn" style="justify-content:center; background:#2b2f3f; border-color:#536685; color:#d8e6ff;">🎬 Paso a paso</button>
+            </div>
+            <button id="neonTunnelStopBtn" class="context-btn btn-danger" style="justify-content:center; width:100%; margin-top:4px;">✕ Quitar</button>
+            <div class="prop-row-inline" style="margin-top:6px;">
+              <label style="margin:0;">Vuelo automático de cámara</label>
+              <input id="neonTunnelFlyCheck" type="checkbox" checked>
+            </div>
           </div>
         </div>
       </div>

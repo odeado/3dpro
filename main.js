@@ -28,6 +28,8 @@ import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvText
 import { initRealRender } from './vendor/RealRender.js';
 import { initLooks } from './vendor/Looks.js';
 import { createLightBounce } from './vendor/LightBounce.js';
+import { initNeonTunnelDemo } from './vendor/NeonTunnelDemo.js';
+import { initSceneAtmosphereFX, initInfiniteLoopController, buildLightningObject, tickAllLightning } from './vendor/SceneAtmosphereFX.js';
 import { initValueSteppers } from './vendor/ValueStepper.js';
 import { computeMiter, buildMiterGeometry, miterAngle, miterLabel } from './vendor/Miter.js';
 import { buildRoundedBoardGeometry, mirrorCorners, fitRadii, boxOf, UNIT_BOX, FACE_AXES, CORNER_SIGNS } from './vendor/RoundedBoard.js';
@@ -1056,7 +1058,26 @@ function addBoardPreset(boardKey) {
   pushHistory();
 }
 
+function addLightning() {
+  ensureObjectModeForInsert();
+  const built = buildLightningObject(0x52ecff, 360, 22);
+  const pos = nextPlacement();
+  built.node.position.set(pos.x, 110, pos.z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  sceneObjects.set(id, {
+    id, kind: 'lightning', mesh: built.node, pickMesh: built.pickMesh,
+    visible: true, parentId: null, sculpted: false,
+    name: '⚡ Rayo eléctrico', collapsed: false
+  });
+  renderLayerList();
+  selectObject(id);
+  pushHistory();
+}
+
 function addPrimitive(kind) {
+  if (kind === 'lightning') { addLightning(); return; }
   if (kind === 'tela' || kind === 'cortina' || kind === 'cuerda') {
     ensureObjectModeForInsert();
     if (kind === 'tela') softbody.addCloth(); else if (kind === 'cortina') softbody.addCurtain(); else softbody.addRope();
@@ -15056,6 +15077,9 @@ function animate() {
   partFX.tick();
   partFX.applySpin(!!(tourCam || walkCam));
   fur.sync();
+  if (typeof neonTunnel !== 'undefined' && neonTunnel) neonTunnel.tick();
+  if (typeof infiniteLoop !== 'undefined' && infiniteLoop) infiniteLoop.tick();
+  tickAllLightning(sceneObjects, performance.now() * 0.001);
   // Las sombras no dependen de la camara: mientras solo se mueve, se reusan.
   // Quieta, se calculan una vez por cuadro (no una por cada vista).
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
@@ -15937,6 +15961,97 @@ const realRender = initRealRender({
       exposure: renderer.toneMappingExposure };
   }
 });
+
+const sceneAtmosphere = initSceneAtmosphereFX(scene, { grid });
+const envFogToggle = document.getElementById('envFogToggle');
+const envFogOpts = document.getElementById('envFogOpts');
+const envFogColor = document.getElementById('envFogColor');
+const envFogDensity = document.getElementById('envFogDensity');
+const envFogDensityVal = document.getElementById('envFogDensityVal');
+const envFloorMirrorToggle = document.getElementById('envFloorMirrorToggle');
+const envFloorMirrorOpts = document.getElementById('envFloorMirrorOpts');
+const envFloorMirrorTint = document.getElementById('envFloorMirrorTint');
+const envFloorMirrorTintVal = document.getElementById('envFloorMirrorTintVal');
+
+const syncAtmosphereUI = () => {
+  const on = !!(envFogToggle && envFogToggle.checked);
+  if (envFogOpts) envFogOpts.style.display = on ? 'flex' : 'none';
+  const d = envFogDensity ? parseFloat(envFogDensity.value) : 0.0008;
+  if (envFogDensityVal) envFogDensityVal.textContent = d.toFixed(4);
+  sceneAtmosphere.setFog(on, envFogColor ? envFogColor.value : '#1c3140', d);
+
+  const mOn = !!(envFloorMirrorToggle && envFloorMirrorToggle.checked);
+  if (envFloorMirrorOpts) envFloorMirrorOpts.style.display = mOn ? 'block' : 'none';
+  const tintPct = envFloorMirrorTint ? parseFloat(envFloorMirrorTint.value) : 45;
+  if (envFloorMirrorTintVal) envFloorMirrorTintVal.textContent = String(Math.round(tintPct));
+  sceneAtmosphere.setFloorMirror(mOn, tintPct / 100);
+};
+[envFogToggle, envFogColor, envFogDensity, envFloorMirrorToggle, envFloorMirrorTint].forEach(el => {
+  if (!el) return;
+  el.addEventListener('input', syncAtmosphereUI);
+  el.addEventListener('change', syncAtmosphereUI);
+});
+
+const infiniteLoop = initInfiniteLoopController(() => activeCamera, orbit);
+const envLoopToggle = document.getElementById('envLoopToggle');
+const envLoopOpts = document.getElementById('envLoopOpts');
+const envLoopAxis = document.getElementById('envLoopAxis');
+const envLoopSpan = document.getElementById('envLoopSpan');
+const envLoopSpeed = document.getElementById('envLoopSpeed');
+
+const syncLoopUI = () => {
+  const on = !!(envLoopToggle && envLoopToggle.checked);
+  if (envLoopOpts) envLoopOpts.style.display = on ? 'flex' : 'none';
+  infiniteLoop.setConfig({
+    enabled: on,
+    axis: envLoopAxis ? envLoopAxis.value : '-z',
+    span: envLoopSpan ? parseFloat(envLoopSpan.value) : 360,
+    speed: envLoopSpeed ? parseFloat(envLoopSpeed.value) : 140
+  });
+};
+[envLoopToggle, envLoopAxis, envLoopSpan, envLoopSpeed].forEach(el => {
+  if (!el) return;
+  el.addEventListener('input', syncLoopUI);
+  el.addEventListener('change', syncLoopUI);
+});
+
+const neonTunnel = initNeonTunnelDemo(scene, activeCamera, orbit, {
+  grid,
+  onStep: (msg) => showToast(msg, 'info')
+});
+window.neonTunnel = neonTunnel;
+const neonTunnelStartBtn = document.getElementById('neonTunnelStartBtn');
+const neonTunnelStepsBtn = document.getElementById('neonTunnelStepsBtn');
+const neonTunnelStopBtn = document.getElementById('neonTunnelStopBtn');
+const neonTunnelFlyCheck = document.getElementById('neonTunnelFlyCheck');
+if (neonTunnelStartBtn) {
+  neonTunnelStartBtn.addEventListener('click', () => {
+    neonTunnel.setFly(neonTunnelFlyCheck ? neonTunnelFlyCheck.checked : true);
+    neonTunnel.start(false);
+    showToast('Túnel Neón activado (puedes orbitar o desactivar el vuelo en Entorno).', 'success');
+  });
+}
+if (neonTunnelStepsBtn) {
+  neonTunnelStepsBtn.addEventListener('click', () => {
+    neonTunnel.setFly(neonTunnelFlyCheck ? neonTunnelFlyCheck.checked : true);
+    neonTunnel.start(true);
+  });
+}
+if (neonTunnelStopBtn) {
+  neonTunnelStopBtn.addEventListener('click', () => {
+    neonTunnel.stop();
+    showToast('Túnel Neón quitado.', 'info');
+  });
+}
+if (neonTunnelFlyCheck) {
+  neonTunnelFlyCheck.addEventListener('change', () => neonTunnel.setFly(neonTunnelFlyCheck.checked));
+}
+const _demoParam = new URLSearchParams(location.search).get('demo');
+if (_demoParam === 'tunnel') {
+  setTimeout(() => neonTunnel.start(false), 80);
+} else if (_demoParam === 'tunnel-steps') {
+  setTimeout(() => neonTunnel.start(true), 80);
+}
 
 animate();
 
