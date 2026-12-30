@@ -10,7 +10,8 @@ const pass = (uniforms, fragmentShader) => new THREE.ShaderMaterial({
   vertexShader: VS, fragmentShader, depthTest: false, depthWrite: false, toneMapped: false,
 });
 
-export function createCleaner(renderer) {
+// light = tablet: la misma limpieza gastando la mitad de memoria
+export function createCleaner(renderer, light = false) {
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
   quad.frustumCulled = false;
@@ -113,8 +114,8 @@ export function createCleaner(renderer) {
     if (T && T.w === w && T.h === h) return T;
     free();
     const make = (type, more) => new THREE.WebGLRenderTarget(w, h, { type, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false, ...more });
-    T = { w, h, shape: make(THREE.FloatType, { depthBuffer: true }), color: make(THREE.HalfFloatType, { depthBuffer: true, samples: 4 }),
-      a: make(THREE.FloatType), b: make(THREE.FloatType), out: make(THREE.HalfFloatType) };
+    T = { w, h, shape: make(THREE.FloatType, { depthBuffer: true }), color: make(THREE.HalfFloatType, { depthBuffer: true, samples: light ? 0 : 4 }),
+      a: make(light ? THREE.HalfFloatType : THREE.FloatType), b: make(light ? THREE.HalfFloatType : THREE.FloatType), out: make(THREE.HalfFloatType) };
     return T;
   }
   const draw = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(stage, camera); };

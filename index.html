@@ -250,6 +250,12 @@
   #brushRow .context-slider input[type="range"] { width: 66px; }
   /* dejar el dedo o el lapiz apretado no selecciona texto */
   button, label, .ws-tab, #canvasWrap { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  /* Radio y Fuerza: mas largas y altas para el lapiz, sin que la pantalla se corra al arrastrar */
+  #brushRow .context-slider input[type="range"] { width: 84px; height: 28px; touch-action: none; }
+  #brushRow [data-brush="paint"]:not(.active) + #paintColor { display: none; }
+  @media (pointer: coarse) { #contextBar .kbd-hint { display: none; } }
+  #brushRow .stepper-slider:has(> #brushSize) { display: none; }
+  #brushSizeValue { min-width: 48px; }
   /* las etiquetas de medidas no atajan el trazo */
   #canvasWrap.sculpting .hud-badge { pointer-events: none; }
   /* Brocha del Esculpir: se dibuja encima de la vista y nunca recibe toques */
@@ -1286,7 +1292,7 @@
         <input id="paintColor" type="color" value="#3a2320" title="Color para pintar" style="width:30px; height:26px; padding:0; border:none; background:none;">
         <button id="sculptOrbitBtn" class="context-btn" title="Encendido: arrastrar gira la vista en vez de esculpir">🔄 Girar</button>
         <button id="sculptMoreBtn" class="context-btn" title="Más brochas y opciones">Más ▾</button>
-        <label class="context-slider">Radio<input id="brushSize" type="range" min="3" max="80" step="0.5" value="24"><span id="brushSizeValue" class="context-slider-value">24 mm</span></label>
+        <label class="context-slider">Radio<input id="brushSizeBar" type="range" min="0" max="1000" step="1"><input id="brushSize" type="range" min="3" max="80" step="0.5" value="24"><span id="brushSizeValue" class="context-slider-value">24 mm</span></label>
         <label class="context-slider">Fuerza<input id="brushStrength" type="range" min="1" max="100" step="1" value="40"><span id="brushStrengthValue" class="context-slider-value">40%</span></label>
         <label class="context-slider" style="margin-left:2px;"><input id="symmetryX" type="checkbox" checked> Simetría X</label>
       </div>
@@ -1324,7 +1330,7 @@
     </div>
 
     <div class="context-right">
-      <button id="quickAddTriggerBtn" class="context-btn quick-add-btn" title="Agregar objeto rápido (Shift+A)"><svg aria-hidden="true"><use href="#i-plus"/></svg><span>Agregar (Shift+A)</span></button>
+      <button id="quickAddTriggerBtn" class="context-btn quick-add-btn" title="Agregar objeto rápido (Shift+A)"><svg aria-hidden="true"><use href="#i-plus"/></svg><span>Agregar<span class="kbd-hint"> (Shift+A)</span></span></button>
     </div>
   </div>
 

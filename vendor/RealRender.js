@@ -9,6 +9,7 @@ const PREF_KEY = '3dpro-render';
 const FPS = 30;
 // ControlCasa, en este mismo computador: muestra girando el modelo que se renderiza
 const HOUSE_URL = 'http://127.0.0.1:5009/render-modelo', HOUSE_MAX = 80 * 1024 * 1024;
+const LIGHT_SIZE = ['960x540', 'Liviano 960×540'];
 const SIZES = [['1280x720', 'HD 1280×720'], ['1920x1080', 'Full HD 1920×1080'], ['2560x1440', '2K 2560×1440'], ['3840x2160', '4K 3840×2160']];
 const QUALITY = {
   photo: [[30, 'Rápida (30 pasadas)'], [100, 'Buena (100 pasadas)'], [500, 'Máxima (500 pasadas)']],
@@ -256,7 +257,6 @@ export function initRealRender(ctx) {
   const view = root.querySelector('#rrView');
   const status = text => { root.querySelector('#rrStatus').textContent = text; };
   const progress = part => { root.querySelector('#rrBar i').style.width = `${Math.round(Math.min(1, part) * 100)}%`; };
-  SIZES.forEach(([v, label]) => $('size').add(new Option(label, v)));
 
   let prefs = { size: '1920x1080', photo: 100, fill: 40, video: 48, bright: 50, lamps: 150, smooth: true, effects: true, floor: true, fast: true, motor: 'web' };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY))); } catch { /* sin preferencia */ }
@@ -264,6 +264,11 @@ export function initRealRender(ctx) {
   // Blender corre en el computador: en la tablet no se ofrece
   const canBlender = !matchMedia('(pointer: coarse)').matches || matchMedia('(any-pointer: fine)').matches && /Windows/.test(navigator.userAgent);
   const withBlender = () => canBlender && prefs.motor === 'blender';
+  // En una tablet la tarjeta grafica es chica: si se le pide mucho de una vez, el navegador se la quita a 3DPro
+  const light = !canBlender;
+  const sizes = light ? [LIGHT_SIZE, ...SIZES] : SIZES;
+  sizes.forEach(([v, label]) => $('size').add(new Option(label, v)));
+  if (light && !prefs.tablet) Object.assign(prefs, { tablet: true, size: '1280x720' });
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* sin almacenamiento */ } };
 
   let open = false, job = null, engine = null, tour = null, hasImage = false, sceneDirty = true, baseExposure = 1;
@@ -280,7 +285,7 @@ export function initRealRender(ctx) {
     tracer.transmissiveBounces = 8;
     tracer.filterGlossyFactor = 0.5;
     calmSparks(tracer._pathTracer.material);
-    const cleaner = createCleaner(renderer);
+    const cleaner = createCleaner(renderer, light);
     const plain = new THREE.ShaderMaterial({
       uniforms: { map: { value: null } },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
@@ -301,16 +306,19 @@ export function initRealRender(ctx) {
     const image = new THREE.CanvasTexture(renderer.domElement);
     image.generateMipmaps = false;
     image.minFilter = THREE.LinearFilter;
-    engine = {
+    const mine = engine = {
+      broken: '',
       lib, renderer, tracer, cleaner, out, outside: null, camera: null, scene: null, lights: [], lost: false,
       // pasa lo calculado al lienzo (con claridad y, si se pide, sin grano)
-      show(smooth, fixed) {
+      // passing = todavia faltan pasadas: en la tablet los efectos se ponen solo al final
+      show(smooth, fixed, passing) {
         plain.uniforms.map.value = engine.outside || (smooth ? cleaner.clean(tracer.target.texture) : tracer.target.texture);
         renderer.setRenderTarget(null);
         renderer.render(quadScene, quadCamera);
         const { width, height } = renderer.domElement;
         let picture = renderer.domElement;
-        if (prefs.effects && engine.camera) {
+        const effects = prefs.effects && engine.camera && !ctx.viewLost() && !(light && (passing || !ctx.hasEffects(engine.camera)));
+        if (effects) {
           // una textura no puede cambiar de tamaño: se suelta y se sube de nuevo
           if (out.width !== width || out.height !== height) image.dispose();
           image.needsUpdate = true;
@@ -318,12 +326,17 @@ export function initRealRender(ctx) {
         }
         if (out.width !== width || out.height !== height) { out.width = width; out.height = height; }
         pen.drawImage(picture, 0, 0);
+        if (effects && light) ctx.restView();
       },
     };
     renderer.domElement.addEventListener('webglcontextlost', () => {
-      engine.lost = true;
-      if (job) job.stop = true;
+      mine.lost = true;
+      if (job && engine === mine) job.stop = true;
     });
+    renderer.debug.onShaderError = (gl, program, vs, fs) => {
+      mine.broken = (gl.getProgramInfoLog(program) || gl.getShaderInfoLog(fs) || gl.getShaderInfoLog(vs) || 'sin detalle').trim();
+      if (!gl.isContextLost()) console.error('Render: la tarjeta no acepto el calculo:', mine.broken);
+    };
     view.appendChild(out);
     // Que tarjeta eligio el navegador (queda tambien en el registro)
     const gl = renderer.getContext();
@@ -552,7 +565,7 @@ export function initRealRender(ctx) {
     const eng = await getEngine();
     await nextFrame(); await nextFrame(); // para que se lea el aviso
     eng.renderer.setSize(width, height, false);
-    const tiles = Math.max(2, Math.ceil(width / 640));
+    const tiles = Math.max(2, Math.ceil(width / (light ? 320 : 640)));
     eng.tracer.tiles.set(tiles, tiles);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
@@ -585,6 +598,7 @@ export function initRealRender(ctx) {
     }
     expose();
     fillUp();
+    if (light) ctx.restView();
     eng.cleaner.capture(eng.scene, camera, width, height);
     return eng;
   }
@@ -644,9 +658,21 @@ export function initRealRender(ctx) {
     engine.tracer._pathTracer.material.lights.updateFrom(engine.lights, []);
   }
 
+  // Espera a que la tarjeta termine de verdad lo que se le pidio. Sin esto, en la tablet
+  // se juntan cientos de pedidos en la fila y el navegador corta la tarjeta grafica.
+  async function settle(gl) {
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!sync) return;
+    gl.flush();
+    const until = performance.now() + 20000;
+    while (!gl.isContextLost() && performance.now() < until && gl.clientWaitSync(sync, 0, 0) === gl.TIMEOUT_EXPIRED) await new Promise(next => setTimeout(next, 4));
+    gl.deleteSync(sync);
+  }
+
   // Acumula pasadas sin trabar la ventana. Con la ventana oculta queda en pausa.
   async function accumulate(samples, task, onTick) {
-    const { tracer } = engine;
+    const { tracer } = engine, gl = engine.renderer.getContext();
+    const [quick, slow, pause] = light ? [35, 90, 2000] : [70, 140, 700];
     let perFrame = 1, sample = -1, last = performance.now(), shown = 0;
     while (!task.stop && tracer.samples < samples) {
       for (let i = 0; i < perFrame && tracer.samples < samples; i++) {
@@ -656,17 +682,27 @@ export function initRealRender(ctx) {
         }
         tracer.renderSample();
       }
+      if (light) await settle(gl);
       await nextFrame();
       const now = performance.now(), took = now - last;
       last = now;
-      if (took < 70) perFrame = Math.min(256, Math.ceil(perFrame * 1.3));
-      else if (took > 140) perFrame = Math.max(1, Math.floor(perFrame * 0.6));
-      if (now - shown > 700 && tracer.samples >= 1) {
+      if (took < quick) perFrame = Math.min(light ? 32 : 256, Math.ceil(perFrame * 1.3));
+      else if (took > slow) perFrame = Math.max(1, Math.floor(perFrame * 0.6));
+      if (now - shown > pause && tracer.samples >= 1) {
         shown = now;
-        engine.show(prefs.smooth);
+        engine.show(prefs.smooth, null, true);
+        if (light) { await settle(gl); last = performance.now(); }
         onTick(tracer.samples);
       }
     }
+  }
+
+  function isEmpty(canvas) {
+    const small = document.createElement('canvas');
+    small.width = small.height = 16;
+    const pen = small.getContext('2d');
+    pen.drawImage(canvas, 0, 0, 16, 16);
+    return pen.getImageData(0, 0, 16, 16).data.every((v, i) => i % 4 === 3 || v === 0);
   }
 
   // ---------------------------------------------------------- Imagen
@@ -702,9 +738,16 @@ export function initRealRender(ctx) {
       };
       status('Preparando la tarjeta gráfica (la primera vez tarda un poco)…');
       await accumulate(samples, task, tick);
-      if (engine.lost) throw new Error('lost');
+      const checkCard = () => {
+        if (engine.renderer.getContext().isContextLost()) engine.lost = true;
+        if (engine.lost) throw new Error('lost');
+        if (engine.broken) throw new Error(`la tarjeta gráfica de este equipo no aceptó el cálculo (${engine.broken.slice(0, 120)})`);
+      };
+      checkCard();
       if (engine.tracer.samples >= 1) {
         engine.show(prefs.smooth);
+        checkCard();
+        if (light && isEmpty(engine.out)) throw new Error('la imagen salió vacía. Prueba un tamaño más chico.');
         hasImage = true;
         if (!task.stop) took = (performance.now() - started) / 1000;
         status(task.stop ? 'Parado. La imagen quedó como se ve; puedes guardarla.'
@@ -799,13 +842,33 @@ export function initRealRender(ctx) {
     buttons();
   }
 
+  // suelta todo el motor, para que la tarjeta quede libre
+  function discard() {
+    if (!engine) return;
+    const old = engine;
+    disposeScene();
+    old.cleaner.free();
+    old.outside?.dispose();
+    old.tracer.dispose?.();
+    old.out.remove();
+    engine = null;
+    hasImage = false;
+    sceneDirty = true;
+    old.renderer.dispose();
+    if (!old.lost) old.renderer.forceContextLoss();
+  }
+
   function fail(err) {
     console.error(err);
     if (engine && engine.lost) {
-      status('La tarjeta gráfica se reinició. Cierra esta ventana, vuelve a abrirla y prueba un tamaño más chico.');
-      disposeScene();
-      engine.out.remove();
-      engine = null;
+      const at = sizes.findIndex(([v]) => v === prefs.size), less = light && sizes[at - 1];
+      if (less) {
+        prefs.size = $('size').value = less[0];
+        savePrefs();
+        status(`La tablet no alcanzó con ese tamaño. Lo bajé a ${less[1]}: toca “Renderizar de nuevo”.`);
+      } else status(light ? 'La tablet no alcanzó a calcularlo. Cierra otras apps y toca “Renderizar de nuevo”, o hazlo en el computador.'
+        : 'La tarjeta gráfica se reinició. Cierra esta ventana, vuelve a abrirla y prueba un tamaño más chico.');
+      discard();
     } else status(`No se pudo renderizar: ${err && err.message ? err.message : err}`);
   }
 
@@ -906,6 +969,7 @@ export function initRealRender(ctx) {
     const release = () => {
       if (open) return;
       if (job) setTimeout(release, 200);
+      else if (light) { discard(); ctx.effectsDone(); }
       else { disposeScene(); if (engine) engine.cleaner.free(); if (engine && engine.outside) { engine.outside.dispose(); engine.outside = null; } ctx.effectsDone(); }
     };
     release();

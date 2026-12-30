@@ -2697,6 +2697,23 @@ export function initPartFX(app) {
       return () => undo.reverse().forEach(f => f());
     },
     dressHolo: () => hologram.dress(),
+    // hay algo que dibujar encima de la imagen del ✨ Render
+    hasEffects(camera) {
+      if (hasGlow() || (smoke && smoke.visible) || (wet && wet.visible) || camera.userData.blur) return true;
+      if ([...app.sceneObjects.values()].some(e => e.fx && Object.values(e.fx).some(f => f && f.on))) return true;
+      let some = false;
+      fxGroup.children.forEach(o => { if (o !== hall && o !== pool && o !== axisLine && !o.isLight) o.traverseVisible(c => { if (c.isMesh || c.isSprite || c.isPoints || c.isLine) some = true; }); });
+      const marks = new Set(app.marks().filter(Boolean));
+      const visit = o => {
+        if (some || !o.visible || o === fxGroup || marks.has(o)) return;
+        if (o.userData.fxGlow || o.isMesh && o.material.isShaderMaterial && !o.material.isShadowMaterial) some = true;
+        o.children.forEach(visit);
+      };
+      visit(scene);
+      return some;
+    },
+    // la tarjeta grafica se perdio y volvio: las sombras guardadas quedaron vacias
+    viewRestored() { shine.forEach(l => { l.userData.stale = true; }); },
     // cuanto bajan las luces y el fondo con En vivo, Humo en luces o Entorno, y si el piso refleja
     mood() {
       const a = ambOf(), sw = showOf(), dim = sw || volOf(), k = dim ? 1 - dim.dark / 100 : 1;

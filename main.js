@@ -6950,8 +6950,10 @@ if (studioEnvRotInput) {
 // Activate default studio PBR reflections on startup so metals, chrome, gold and glass never render black
 applyStudioEnv('studio');
 
+let envSource = null; // el ambiente cargado, por si hay que calcular sus reflejos otra vez
 let ownSky = null; // ambiente puesto desde una foto: tambien lo usa el Render
 function clearHDRI() {
+  envSource = null;
   ownSky = null;
   scene.background = null; // vuelve al color de fondo de siempre
   if (currentEnvRenderTarget) {
@@ -6979,6 +6981,7 @@ async function loadHDRIFile(file) {
     } else ownSky = null;
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const renderTarget = pmremGenerator.fromEquirectangular(texture);
+    envSource = texture;
     texture.dispose();
     if (currentEnvRenderTarget) currentEnvRenderTarget.dispose();
     currentEnvRenderTarget = renderTarget;
@@ -9011,14 +9014,15 @@ function writeAutosave() {
   autosaveTimer = null;
   const data = history[historyIndex];
   const hasTunnel = (typeof neonTunnel !== 'undefined' && neonTunnel && neonTunnel.isActive());
-  if ((!data || !data.length) && !hasTunnel) return; // no pisar lo ultimo con una escena vacia
+  if ((!data || !data.length) && !hasTunnel) return Promise.resolve(false); // no pisar lo ultimo con una escena vacia
   const rec = { name: currentProjectName, savedAt: Date.now(), data: data || [], edgeBands: Array.from(panelEdgeBands), planchaPicks: Array.from(panelPicks), fxEnv: partFX?.getEnv(), envExtras: getEnvExtras() };
-  autosaveStore('readwrite', st => st.put(rec, 'last')).catch(err => console.error('Autoguardado:', err));
+  return autosaveStore('readwrite', st => st.put(rec, 'last')).then(() => true);
 }
 
+const saveCopy = () => { writeAutosave().catch(err => console.error('Autoguardado:', err)); };
 function scheduleAutosave() {
   clearTimeout(autosaveTimer);
-  autosaveTimer = setTimeout(writeAutosave, 800);
+  autosaveTimer = setTimeout(saveCopy, 800);
 }
 
 function clearAutosave() {
@@ -9030,7 +9034,7 @@ function clearAutosave() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && autosaveTimer) writeAutosave();
+  if (document.visibilityState === 'hidden' && autosaveTimer) saveCopy();
 });
 
 function offerAutosaveRecovery() {
@@ -9049,6 +9053,20 @@ function offerAutosaveRecovery() {
       scheduleAutosave();
       bar.classList.remove('show');
     };
+    // vuelve solo despues de perder la tarjeta grafica: sin preguntar y con la misma vista
+    const back = sessionStorage.getItem(BACK_KEY);
+    if (back) {
+      sessionStorage.removeItem(BACK_KEY);
+      document.getElementById('recoverYesBtn').onclick();
+      try {
+        const { at, to } = JSON.parse(back);
+        perspCam.position.fromArray(at);
+        orbit.target.fromArray(to);
+        orbit.update();
+      } catch { /* queda la vista de siempre */ }
+      showToast('Tu trabajo volvió tal como estaba.', 'success');
+      return;
+    }
     document.getElementById('recoverNoBtn').onclick = () => {
       if (!sceneObjects.size) clearAutosave();
       bar.classList.remove('show');
@@ -12989,6 +13007,23 @@ function updateBrushSizeLabel() {
 function updateBrushStrengthLabel() {
   if (brushStrengthValueEl) brushStrengthValueEl.textContent = Math.round(parseFloat(brushStrengthInput.value)) + '%';
 }
+// La barra Radio que se ve avanza de a poco en los tamanos chicos (donde se
+// afina) y mas rapido en los grandes. El valor en mm sigue en #brushSize.
+const brushSizeBar = document.getElementById('brushSizeBar');
+const sizeRange = [parseFloat(brushSizeInput.min), parseFloat(brushSizeInput.max)];
+const barToSize = (t) => Math.round(sizeRange[0] * Math.pow(sizeRange[1] / sizeRange[0], t / 1000) * 2) / 2;
+const sizeToBar = (mm) => Math.round(1000 * Math.log(mm / sizeRange[0]) / Math.log(sizeRange[1] / sizeRange[0]));
+let fromBar = false;
+brushSizeBar.addEventListener('input', () => {
+  fromBar = true;
+  brushSizeInput.value = barToSize(parseFloat(brushSizeBar.value));
+  brushSizeInput.dispatchEvent(new Event('input'));
+  fromBar = false;
+});
+// las teclas [ ] cambian el valor por fuera de la barra: que la barra lo siga
+brushSizeInput.addEventListener('input', () => { if (!fromBar) brushSizeBar.value = sizeToBar(parseFloat(brushSizeInput.value)); });
+brushSizeBar.value = sizeToBar(parseFloat(brushSizeInput.value));
+
 if (brushSizeInput) {
   brushSizeInput.addEventListener('input', updateBrushSizeLabel);
   updateBrushSizeLabel();
@@ -16118,6 +16153,50 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
   });
 }
 
+// Si el equipo le quita la tarjeta grafica a 3DPro (pasa en tablets), la vista queda en blanco.
+// Lo normal es que vuelva sola; si no vuelve, se recarga con el trabajo tal como estaba.
+const viewLost = () => renderer.getContext().isContextLost();
+const BACK_KEY = 'editor3d_volver';
+let lostTimer = 0;
+function comeBack() {
+  if (!viewLost()) return;
+  if (realRender.isOpen() || videoOut.busy() || document.hidden) { lostTimer = setTimeout(comeBack, 1500); return; }
+  const last = Number(sessionStorage.getItem(BACK_KEY + '_hora') || 0);
+  if (Date.now() - last < 60000) { // recien paso: que decida la persona, para no recargar sin parar
+    showToast('La tablet se quedó sin memoria gráfica. Cierra otras apps y vuelve a abrir 3DPro: tu trabajo está guardado.', 'error');
+    return;
+  }
+  writeAutosave().then(saved => {
+    if (!viewLost()) return;
+    sessionStorage.setItem(BACK_KEY + '_hora', String(Date.now()));
+    if (saved) sessionStorage.setItem(BACK_KEY, JSON.stringify({ at: perspCam.position.toArray(), to: orbit.target.toArray() }));
+    location.reload();
+  }).catch(err => {
+    console.error('Autoguardado:', err);
+    showToast('La vista 3D se perdió y no pude guardar una copia. Usa Archivo > Guardar antes de volver a abrir 3DPro.', 'error');
+  });
+}
+renderer.domElement.addEventListener('webglcontextlost', () => {
+  console.warn('Vista 3D: el equipo quito la tarjeta grafica');
+  showToast('La vista 3D se quedó sin memoria gráfica. Recuperándola…', 'error');
+  clearTimeout(lostTimer);
+  lostTimer = setTimeout(comeBack, 4000);
+});
+renderer.domElement.addEventListener('webglcontextrestored', () => {
+  clearTimeout(lostTimer);
+  // los reflejos se calcularon en la tarjeta: hay que hacerlos de nuevo
+  if (envSource && currentEnvRenderTarget) {
+    const old = currentEnvRenderTarget, back = scene.background === old.texture;
+    currentEnvRenderTarget = pmremGenerator.fromEquirectangular(envSource);
+    envSource.dispose();
+    old.dispose();
+    scene.environment = currentEnvRenderTarget.texture;
+    if (back) scene.background = currentEnvRenderTarget.texture;
+  } else applyStudioEnv(studioEnvSelect ? studioEnvSelect.value : 'studio');
+  partFX.viewRestored();
+  showToast('Listo, la vista 3D volvió.', 'success');
+});
+
 // Render realista: imagen y video (vendor/RealRender.js)
 const realRender = initRealRender({
   ownSky: () => ownSky && { ...ownSky, intensity: parseFloat(hdriIntensityInput.value) || 1 },
@@ -16154,6 +16233,13 @@ const realRender = initRealRender({
       hidden.forEach(o => { o.visible = true; });
     }
     return renderer.domElement;
+  },
+  viewLost,
+  hasEffects: camera => partFX.hasEffects(camera),
+  // en la tablet la vista 3D suelta memoria mientras se calcula el render
+  restView() {
+    renderer.setPixelRatio(1);
+    renderer.setSize(2, 2, false);
   },
   effectsDone() {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
