@@ -12594,6 +12594,7 @@ wrap.addEventListener('pointerdown', (e) => {
   const eraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
   const side = e.button === 2; // boton del lapiz (clic derecho): suaviza sobre la figura
   if (e.button !== 0 && !eraser && !side) return; // rueda o boton del medio: mover la vista
+  if (sculptOrbit) return; // Girar encendido: la vista se mueve
   const entry = sceneObjects.get(selectedId);
   if (!sculptable(entry)) return; // un Nulo no tiene superficie para esculpir
   const hit = sculptRayHit(entry, e.clientX, e.clientY);
@@ -12815,6 +12816,7 @@ function updateBrushCursor() {
   // vista, aunque la figura llene la pantalla.
   orbit.mouseButtons.MIDDLE = !sculpting ? THREE.MOUSE.DOLLY : orbit.enableRotate ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
   wrap.classList.toggle('sculpting', sculpting);
+  if (!sculpting) setSculptOrbit(false);
   if (!sculpting) { brushSvg.style.display = 'none'; brushHover = null; brushSpot = null; return; }
   const chosen = selectedId != null ? sceneObjects.get(selectedId) : null;
   const entry = chosen && chosen.kind !== 'null' && chosen.mesh.geometry && chosen.visible && !isAncestorHidden(chosen) ? chosen : null;
@@ -12882,9 +12884,49 @@ function updateBrushCursor() {
 
 
 const brushButtons = document.querySelectorAll('#brushRow [data-brush], #sculptMore [data-brush]');
+// Girar la vista sin salir de Esculpir: mientras esta encendido no se esculpe.
+let sculptOrbit = false;
+const sculptOrbitBtn = document.getElementById('sculptOrbitBtn');
+function setSculptOrbit(on) {
+  sculptOrbit = on;
+  sculptOrbitBtn.classList.toggle('active', on);
+}
+sculptOrbitBtn.addEventListener('click', () => setSculptOrbit(!sculptOrbit));
+
+// Los botones del lapiz en la tablet (Redmi/Xiaomi) no son "clics": llegan como
+// las teclas RePag y AvPag. Esculpiendo ponen y sacan Suavizar o Girar; fuera de
+// Esculpir, Rotar/Mover y Escalar/Mover.
+let brushBeforeSmooth = 'push';
+const pickBrush = (name) => [...brushButtons].find(b => b.dataset.brush === name)?.click();
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'PageUp' && e.key !== 'PageDown') return;
+  if (document.activeElement.matches('textarea, select, input[type=text], input[type=number], input[type=search]')) return;
+  const moving = ['translate', 'rotate', 'scale'].includes(toolMode);
+  if (!moving && toolMode !== 'sculpt') return;
+  e.preventDefault(); // tambien para que no mueva una barra o un panel
+  e.stopPropagation();
+  if (e.repeat) return;
+  if (moving) {
+    const next = e.key === 'PageUp' ? 'rotate' : 'scale';
+    setMode(toolMode === next ? 'translate' : next);
+  } else if (e.key === 'PageDown') {
+    setSculptOrbit(!sculptOrbit);
+  } else if (brushType === 'smooth') {
+    pickBrush(brushBeforeSmooth);
+  } else {
+    brushBeforeSmooth = brushType;
+    pickBrush('smooth');
+  }
+}, { capture: true });
+
+// Dejar apretado no debe abrir el menu de pagina del navegador (salvo al escribir).
+window.addEventListener('contextmenu', (e) => {
+  if (!e.target.closest?.('textarea, input[type=text], input[type=number], input[type=search]')) e.preventDefault();
+}, { capture: true });
 brushButtons.forEach(b => {
   b.addEventListener('click', () => {
     brushType = b.dataset.brush;
+    setSculptOrbit(false);
     brushButtons.forEach(bb => bb.classList.toggle('active', bb === b));
     // si la brocha elegida esta guardada en "Mas", el boton lo muestra
     const hidden = !!b.closest('#sculptMore');

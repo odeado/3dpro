@@ -248,6 +248,8 @@
   #brushRow .context-btn { padding-left: 7px; padding-right: 7px; }
   #brushRow .stepper-slider > .stepper { display: none; }
   #brushRow .context-slider input[type="range"] { width: 66px; }
+  /* dejar el dedo o el lapiz apretado no selecciona texto */
+  button, label, .ws-tab, #canvasWrap { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   /* las etiquetas de medidas no atajan el trazo */
   #canvasWrap.sculpting .hud-badge { pointer-events: none; }
   /* Brocha del Esculpir: se dibuja encima de la vista y nunca recibe toques */
@@ -1280,6 +1282,7 @@
         <button class="context-btn" data-brush="smooth" title="Alisa. También con Shift en cualquier brocha.">Suavizar</button>
         <button class="context-btn" data-brush="grab" title="Agarra una parte y la lleva">Arrastrar</button>
         <button class="context-btn" data-brush="snake" title="Saca orejas, colas, cuernos">Estirar</button>
+        <button id="sculptOrbitBtn" class="context-btn" title="Encendido: arrastrar gira la vista en vez de esculpir">🔄 Girar</button>
         <button id="sculptMoreBtn" class="context-btn" title="Más brochas y opciones">Más ▾</button>
         <label class="context-slider">Radio<input id="brushSize" type="range" min="3" max="80" step="0.5" value="24"><span id="brushSizeValue" class="context-slider-value">24 mm</span></label>
         <label class="context-slider">Fuerza<input id="brushStrength" type="range" min="1" max="100" step="1" value="40"><span id="brushStrengthValue" class="context-slider-value">40%</span></label>
@@ -1345,7 +1348,7 @@
     <button id="densityBtn" class="context-btn" title="Subdivide TODA la figura una vez">Más malla en toda la figura</button>
     <label><input id="sculptDetail" type="checkbox" checked> Agregar malla al esculpir</label>
     <label><input id="sculptPressure" type="checkbox" checked> Presión del lápiz</label>
-    <p>Botones del lápiz: el de clic derecho suaviza, el de clic central gira la vista.</p>
+    <p>Botones del lápiz (sin apoyarlo): uno pone y saca Suavizar, el otro Girar.</p>
     <p>Shift: suavizar · Ctrl: al revés · [ ]: tamaño</p>
   </div>
   <div id="canvasWrap">
