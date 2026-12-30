@@ -63,6 +63,7 @@ import {
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
 } from './vendor/RigMode.js';
 import { SculptMesh } from './vendor/Sculpt.js';
+import { createPaint } from './vendor/Paint.js';
 import { GEN_LABELS, isGenOp, isMaskOp, genName, genBadge, genSymbol, genParams, computeGenerator, createGenPanel, maskCanvas, coarseParams } from './vendor/Generators.js';
 import { remesh, surfaceOf, initRemesh } from './vendor/Remesh.js';
 import {
@@ -8067,6 +8068,10 @@ function snapshotEntry(e) {
       }
     }
     if (e.rig) s.rig = { ...copyRig(e.rig), atRest: !e._rig };
+    if (e.painted && geometry?.attributes.color) {
+      s.paintColors = Array.from(geometry.attributes.color.array, v => Math.round(v * 1000) / 1000);
+      s.paintBase = e.paintBase ?? null;
+    }
     return s;
 }
 
@@ -8267,6 +8272,14 @@ function buildEntryFromSnapshot(s) {
     entry.corners = { axis: s.corners.axis, r: s.corners.r.slice(), box: (s.corners.box || UNIT_BOX).slice(), flat: s.corners.flat || null, miter: s.corners.miter || null, bevel: s.corners.bevel || null };
     entry.sculpted = !!entry.corners.flat;
     applyCorners(entry);
+  }
+  const painted = built.node.geometry;
+  if (s.paintColors && built.node.material && painted && s.paintColors.length === painted.attributes.position.count * 3) {
+    painted.setAttribute('color', new THREE.Float32BufferAttribute(s.paintColors, 3));
+    built.node.material.vertexColors = true;
+    built.node.material.needsUpdate = true;
+    entry.painted = true;
+    entry.paintBase = s.paintBase;
   }
   // La textura se restaura de forma ASINCRONICA (decodificar un dataURL pasa
   // por un <img>/onload, aunque sea practicamente instantaneo al ser local)
@@ -12468,7 +12481,7 @@ const sculptCanRefine = (entry) => sculptDetail.checked && !Array.isArray(entry.
 // La malla preparada se guarda entre trazos: armarla en cada toque demoraba el
 // comienzo en figuras densas. Si otra cosa cambio la geometria, se rehace.
 const sculptCache = new WeakMap();
-const sculptStamp = (geo, s) => [geo.attributes.position, geo.attributes.position.version, geo.index, s.x, s.y, s.z];
+const sculptStamp = (geo, s) => [geo.attributes.color, geo.attributes.position, geo.attributes.position.version, geo.index, s.x, s.y, s.z];
 
 function sculptSession(entry) {
   const geo = entry.mesh.geometry, s = entry.mesh.getWorldScale(new THREE.Vector3());
@@ -12533,6 +12546,9 @@ function sculptStep(all) {
   if (st.spot) { setBrushSpot(entry, st.spot); st.spot = null; }
 }
 
+const paint = createPaint(THREE);
+const paintColorInput = document.getElementById('paintColor');
+
 function sculptAt(st, entry, at) {
   if (st.brush === 'grab' || st.brush === 'snake') {
     const moved = Math.hypot(at.clientX - st.x, at.clientY - st.y);
@@ -12554,11 +12570,17 @@ function sculptAt(st, entry, at) {
   const hit = sculptRayHit(entry, at.clientX, at.clientY);
   brushOnFigure = !!hit;
   if (!hit) { st.last = null; return; }
-  const spacing = Math.max(3, st.radiusPx * 0.13);
+  const spacing = Math.max(2, st.radiusPx * 0.1);
   const opts = { invert: st.invert, detail: st.detail };
   // Las que sacan o hunden pegan casi el doble: antes habia que pasar muchas veces.
-  const gain = ['push', 'pull', 'inflate', 'clay', 'crease'].includes(st.brush) ? 1.8 : 1;
-  const dabAt = (local, force) => st.sm.dab(st.brush, sculptCenters(st.sm, local), st.R, st.strength * gain * force, opts);
+  const gain = ['push', 'pull', 'inflate', 'clay', 'crease'].includes(st.brush) ? 1.45 : 1;
+  const dabAt = (local, force) => {
+    const centers = sculptCenters(st.sm, local);
+    if (st.brush !== 'paint') { st.sm.dab(st.brush, centers, st.R, st.strength * gain * force, opts); return; }
+    const alpha = Math.min(1, st.strength * 2.5 * force);
+    if (st.paintOn === 'texture') paint.texture(entry, st.sm.s, centers, st.R, st.color, alpha);
+    else st.sm.paint(centers, st.R, new THREE.Color(st.color).toArray(), alpha, st.detail);
+  };
   if (!st.last) {
     dabAt(hit.point, at.force);
     st.last = { x: at.clientX, y: at.clientY, point: hit.point, force: at.force };
@@ -12604,6 +12626,13 @@ wrap.addEventListener('pointerdown', (e) => {
   const view = getPointerRayContext(e.clientX, e.clientY);
   const brush = e.shiftKey || eraser || side ? 'smooth' : brushType;
   const R = parseFloat(brushSizeInput.value), strength = parseFloat(brushStrengthInput.value) / 100;
+  let paintOn = null;
+  if (brush === 'paint') {
+    paintOn = paint.prepare(entry);
+    if (!paintOn) { showToast('Esta figura tiene una textura de la galeria: quitala para pintar.', 'info'); return; }
+    entry.painted = true;
+    if (paintOn === 'vertex') { entry.sculpted = true; entry.corners = null; }
+  }
   const sm = sculptSession(entry);
   entry.mesh.updateWorldMatrix(true, false);
   const anchor = hit.point.clone().applyMatrix4(entry.mesh.matrixWorld);
@@ -12617,6 +12646,7 @@ wrap.addEventListener('pointerdown', (e) => {
     toLocal: new THREE.Matrix3().setFromMatrix4(entry.mesh.matrixWorld).invert(),
     centers: sculptCenters(sm, hit.point),
     x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, last: null,
+    paintOn, color: paintColorInput.value,
     queue: [], spot: null, waiting: side && e.pointerType === 'pen' && !(e.pressure > 0)
   };
   if (brush === 'grab') { sm.grabStart(sculptStroke.centers, R, sculptStroke.detail); sculptCommit(entry, sm); }
@@ -12637,7 +12667,13 @@ window.addEventListener('pointermove', (e) => {
     st.waiting = false;
   }
   pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY, force: sculptForce(e) };
-  if (st.queue.length < 300 && Math.hypot(e.clientX - st.queued.clientX, e.clientY - st.queued.clientY) >= 4) {
+  if (st.brush !== 'grab' && st.brush !== 'snake') {
+    const a = st.steady || st.queued, q = pendingSculptPoint;
+    st.steady = { clientX: a.clientX + (q.clientX - a.clientX) * 0.55, clientY: a.clientY + (q.clientY - a.clientY) * 0.55, force: q.force };
+    pendingSculptPoint = st.steady;
+    st.raw = q;
+  }
+  if (st.queue.length < 300 && Math.hypot(pendingSculptPoint.clientX - st.queued.clientX, pendingSculptPoint.clientY - st.queued.clientY) >= 3) {
     st.queue.push(pendingSculptPoint);
     st.queued = pendingSculptPoint;
   }
@@ -12659,8 +12695,12 @@ function cancelSculptStroke() {
 
 function endSculptStroke(e) {
   if (!sculptStroke || (e && e.pointerId !== sculptStroke.pointer)) return;
+  const st = sculptStroke;
+  if (st.raw) { st.queue.push(pendingSculptPoint); pendingSculptPoint = st.raw; } // el final llega hasta donde se solto
   sculptStep(true); // lo que falte del ultimo cuadro
   releaseSculptStroke();
+  const done = st.paintOn === 'texture' && sceneObjects.get(st.id);
+  if (done) paint.commitTexture(done);
   pushHistory(); // guarda el estado esculpido para poder deshacerlo
 }
 window.addEventListener('pointerup', endSculptStroke);
@@ -15995,7 +16035,7 @@ function remeshSelection(options) {
   const units = wholeUnits(entries.map(e => e.id));
   const parents = new Set(units.map(id => sceneObjects.get(id).parentId));
   const parentId = parents.size === 1 ? [...parents][0] : null;
-  const built = buildObject('cube', mat.color.getHex(), { roughness: mat.roughness, metalness: mat.metalness, opacity: mat.opacity });
+  const built = buildObject('cube', main.painted && main.paintBase != null ? main.paintBase : mat.color.getHex(), { roughness: mat.roughness, metalness: mat.metalness, opacity: mat.opacity });
   built.node.geometry.dispose();
   built.node.geometry = geo;
   built.node.position.copy(center);

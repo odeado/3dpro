@@ -3,7 +3,7 @@
 // ocupan el mismo lugar (cantos de un cubo, costura de una esfera) se mueven
 // como uno solo, asi la malla no se abre. No toca el DOM.
 
-export const SCULPT_MAX_TRIS = 60000;
+export const SCULPT_MAX_TRIS = 80000;
 const REFINE = new Set(['push', 'pull', 'clay', 'inflate', 'crease', 'snake']);
 const falloff = (t) => t * t * (3 - 2 * t);
 
@@ -188,7 +188,7 @@ export class SculptMesh {
    * R: radio, k: fuerza de 0 a 1, move: corrimiento de cada centro (Estirar).
    */
   dab(brush, centers, R, k, { invert = false, detail = true, moves = null } = {}) {
-    if (detail && REFINE.has(brush)) this.refine(centers, R * 1.15, Math.max(R * 0.2, 0.8));
+    if (detail && REFINE.has(brush)) this.refine(centers, R * 1.15, Math.max(R * 0.14, 0.55));
     const P = this.pos;
     if (brush === 'smooth') {
       const w = new Map();
@@ -247,6 +247,44 @@ export class SculptMesh {
     });
     if (sum.size) { this.changed = true; this._nor = null; }
     this.smoothVerts(relax);
+    // Reparte los vertices sobre la superficie sin aplanarla: los bordes salen parejos.
+    if (brush !== 'snake') this.tangentRelax(sum);
+  }
+
+  tangentRelax(touched) {
+    const P = this.pos, N = this.nor, adj = this.adj, moves = [];
+    touched.forEach((e, i) => {
+      const near = adj[i];
+      if (!near.length) return;
+      let x = 0, y = 0, z = 0;
+      for (const j of near) { x += P[j * 3]; y += P[j * 3 + 1]; z += P[j * 3 + 2]; }
+      let dx = x / near.length - P[i * 3], dy = y / near.length - P[i * 3 + 1], dz = z / near.length - P[i * 3 + 2];
+      const out = dx * N[i * 3] + dy * N[i * 3 + 1] + dz * N[i * 3 + 2], f = 0.35 * e[4];
+      moves.push(i, (dx - N[i * 3] * out) * f, (dy - N[i * 3 + 1] * out) * f, (dz - N[i * 3 + 2] * out) * f);
+    });
+    for (let m = 0; m < moves.length; m += 4) {
+      const i = moves[m] * 3;
+      P[i] += moves[m + 1]; P[i + 1] += moves[m + 2]; P[i + 2] += moves[m + 3];
+    }
+    if (moves.length) this._nor = null;
+  }
+
+  /** Pinta el color de los vertices (rgb lineal) bajo la brocha. */
+  paint(centers, R, rgb, alpha, detail) {
+    if (detail) this.refine(centers, R * 1.15, Math.max(R * 0.14, 0.55));
+    const color = this.extra.find(x => x.name === 'color');
+    if (!color) return;
+    const P = this.pos, W = this.rv2w;
+    for (let i = 0; i < W.length; i++) {
+      let w = 0;
+      for (const c of centers) {
+        const d = Math.hypot(P[W[i] * 3] - c[0], P[W[i] * 3 + 1] - c[1], P[W[i] * 3 + 2] - c[2]);
+        if (d < R) w = Math.max(w, Math.min(1, (1 - d / R) / 0.2));
+      }
+      if (!w) continue;
+      for (let j = 0; j < 3; j++) color.data[i * 3 + j] += (rgb[j] - color.data[i * 3 + j]) * w * alpha;
+      this.changed = this.colorDirty = true;
+    }
   }
 
   /** Arrastrar: agarra lo que hay bajo la brocha al apoyar y lo lleva. */
@@ -290,6 +328,11 @@ export class SculptMesh {
       geo.setIndex(this.idx);
       geo.clearGroups();
       this.topologyChanged = false;
+    }
+    if (this.colorDirty) {
+      geo.attributes.color.array.set(this.extra.find(x => x.name === 'color').data);
+      geo.attributes.color.needsUpdate = true;
+      this.colorDirty = false;
     }
     const out = geo.attributes.position.array;
     for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) out[i * 3 + j] = P[W[i] * 3 + j] / this.s[j];
