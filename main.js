@@ -10926,6 +10926,23 @@ window.addEventListener('pointerup', (e) => {
   if (Math.hypot(e.clientX - from.x, e.clientY - from.y) < 6) leaveSplinePen();
 }, { capture: true });
 
+// Botones del lapiz fuera de Esculpir (un toque, sin arrastrar): el de clic
+// derecho alterna Mover/Rotar y el de clic central, Mover/Escalar (agrandar).
+let penTap = null;
+window.addEventListener('pointerdown', (e) => {
+  penTap = (e.button === 1 || e.button === 2) && e.target === renderer.domElement &&
+    ['translate', 'rotate', 'scale'].includes(toolMode)
+    ? { button: e.button, x: e.clientX, y: e.clientY, time: e.timeStamp } : null;
+}, { capture: true });
+window.addEventListener('pointerup', (e) => {
+  const from = penTap;
+  if (!from || e.button !== from.button) return;
+  penTap = null;
+  if (e.timeStamp - from.time > 600 || Math.hypot(e.clientX - from.x, e.clientY - from.y) >= 8) return; // arrastro: movio la vista
+  const next = from.button === 2 ? 'rotate' : 'scale';
+  setMode(toolMode === next ? 'translate' : next);
+}, { capture: true });
+
 // Supr borra el punto elegido (no la figura), Enter termina, Esc suelta el lapiz
 window.addEventListener('keydown', (e) => {
   if (toolMode !== 'spline') return;
@@ -12448,9 +12465,18 @@ const sculptable = (entry) => !!(entry && entry.kind !== 'null' && entry.mesh.ge
 // Se puede agregar malla solo si nada depende del orden de los vertices.
 const sculptCanRefine = (entry) => sculptDetail.checked && !Array.isArray(entry.mesh.material) && !(entry.rig && entry.rig.file);
 
+// La malla preparada se guarda entre trazos: armarla en cada toque demoraba el
+// comienzo en figuras densas. Si otra cosa cambio la geometria, se rehace.
+const sculptCache = new WeakMap();
+const sculptStamp = (geo, s) => [geo.attributes.position, geo.attributes.position.version, geo.index, s.x, s.y, s.z];
+
 function sculptSession(entry) {
-  const s = entry.mesh.getWorldScale(new THREE.Vector3());
-  return new SculptMesh(entry.mesh.geometry, [s.x, s.y, s.z]);
+  const geo = entry.mesh.geometry, s = entry.mesh.getWorldScale(new THREE.Vector3());
+  const hit = sculptCache.get(geo), stamp = sculptStamp(geo, s);
+  if (hit && hit.stamp.every((v, i) => v === stamp[i])) return hit.sm;
+  const sm = new SculptMesh(geo, [s.x, s.y, s.z]);
+  sculptCache.set(geo, { sm, stamp });
+  return sm;
 }
 
 function sculptCenters(sm, local) {
@@ -12462,6 +12488,7 @@ function sculptCommit(entry, sm) {
   if (!sm.changed) return;
   sm.write(THREE);
   sm.changed = false;
+  sculptCache.set(sm.geo, { sm, stamp: sculptStamp(sm.geo, entry.mesh.getWorldScale(new THREE.Vector3())) });
   entry.sculpted = true;
   entry.corners = null; // una tabla redondeada esculpida ya es una forma libre
   syncSymmetryMirrorsFor(entry.id);
@@ -12475,8 +12502,9 @@ function applySculptStroke(entry, localPoint, brush, size, strength) {
   sculptCommit(entry, sm);
 }
 
-const sculptForce = (e) => (e.pointerType === 'pen' && sculptPressure.checked && e.pressure > 0)
-  ? Math.min(1, 0.12 + 0.95 * e.pressure) : 1;
+// Con raiz: apretando suave ya se nota, y no hay que clavar el lapiz.
+const sculptForce = (e) => (e.pointerType === 'pen' && sculptPressure.checked)
+  ? (e.pressure > 0 ? Math.min(1, 0.55 + 0.65 * Math.sqrt(e.pressure)) : 0.6) : 1;
 
 // Cuanto se movio el puntero, llevado a milimetros sobre la figura (a la
 // profundidad donde empezo el trazo).
@@ -12491,10 +12519,21 @@ function sculptScreenMove(st, dx, dy) {
 
 const mirrorMove = (move) => symmetryXInput.checked ? [move, [-move[0], move[1], move[2]]] : [move];
 
-// Se llama una vez por cuadro mientras se esculpe.
-function sculptStep() {
-  const st = sculptStroke, entry = st && sceneObjects.get(st.id), at = pendingSculptPoint;
-  if (!entry || !at || entry.mesh.geometry !== st.sm.geo) return;
+// Se llama una vez por cuadro mientras se esculpe. Recorre todos los puntos
+// por donde paso el lapiz: si la tablet viene lenta el trazo no se salta.
+function sculptStep(all) {
+  const st = sculptStroke, entry = st && sceneObjects.get(st.id);
+  if (!entry || !pendingSculptPoint || entry.mesh.geometry !== st.sm.geo) return;
+  if (st.waiting) return; // boton del lapiz apretado en el aire: falta apoyar la punta
+  if (st.brush === 'grab') st.queue.length = 0; // solo importa donde esta ahora
+  const t0 = performance.now();
+  while (st.queue.length && (all || performance.now() - t0 < 24)) sculptAt(st, entry, st.queue.shift());
+  if (!st.queue.length) sculptAt(st, entry, pendingSculptPoint);
+  sculptCommit(entry, st.sm);
+  if (st.spot) { setBrushSpot(entry, st.spot); st.spot = null; }
+}
+
+function sculptAt(st, entry, at) {
   if (st.brush === 'grab' || st.brush === 'snake') {
     const moved = Math.hypot(at.clientX - st.x, at.clientY - st.y);
     if (st.brush === 'grab') {
@@ -12509,7 +12548,6 @@ function sculptStep() {
       }
       st.x = at.clientX; st.y = at.clientY;
     }
-    sculptCommit(entry, st.sm);
     brushOnFigure = false;
     return;
   }
@@ -12518,7 +12556,9 @@ function sculptStep() {
   if (!hit) { st.last = null; return; }
   const spacing = Math.max(3, st.radiusPx * 0.13);
   const opts = { invert: st.invert, detail: st.detail };
-  const dabAt = (local, force) => st.sm.dab(st.brush, sculptCenters(st.sm, local), st.R, st.strength * force, opts);
+  // Las que sacan o hunden pegan casi el doble: antes habia que pasar muchas veces.
+  const gain = ['push', 'pull', 'inflate', 'clay', 'crease'].includes(st.brush) ? 1.8 : 1;
+  const dabAt = (local, force) => st.sm.dab(st.brush, sculptCenters(st.sm, local), st.R, st.strength * gain * force, opts);
   if (!st.last) {
     dabAt(hit.point, at.force);
     st.last = { x: at.clientX, y: at.clientY, point: hit.point, force: at.force };
@@ -12534,8 +12574,7 @@ function sculptStep() {
       st.last = { x: a.x + (at.clientX - a.x) * t, y: a.y + (at.clientY - a.y) * t, point: a.point.clone().lerp(hit.point, t), force: at.force };
     }
   }
-  sculptCommit(entry, st.sm);
-  setBrushSpot(entry, hit);
+  st.spot = hit;
 }
 
 // Detectar el inicio de un trazo de escultura ANTES de que OrbitControls/
@@ -12545,12 +12584,16 @@ function sculptStep() {
 wrap.addEventListener('pointerdown', (e) => {
   if (toolMode !== 'sculpt' || selectedId == null || e.target !== renderer.domElement) return;
   if (sculptStroke) {
-    // un segundo dedo apenas empezado el trazo es un zoom: se deshace
-    if (e.pointerType === 'touch' && e.timeStamp - sculptStroke.time < 300) cancelSculptStroke();
-    return;
+    if (e.pointerType === 'touch') {
+      // un segundo dedo apenas empezado el trazo es un zoom: se deshace
+      if (e.timeStamp - sculptStroke.time < 300) cancelSculptStroke();
+      return;
+    }
+    endSculptStroke(); // se perdio el "soltar" del trazo anterior: no queda trabado
   }
   const eraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
-  if (e.button !== 0 && !eraser) return; // boton derecho o rueda: mover la vista
+  const side = e.button === 2; // boton del lapiz (clic derecho): suaviza sobre la figura
+  if (e.button !== 0 && !eraser && !side) return; // rueda o boton del medio: mover la vista
   const entry = sceneObjects.get(selectedId);
   if (!sculptable(entry)) return; // un Nulo no tiene superficie para esculpir
   const hit = sculptRayHit(entry, e.clientX, e.clientY);
@@ -12558,13 +12601,13 @@ wrap.addEventListener('pointerdown', (e) => {
   if (entry.boolOp || isBoolOperand(entry)) { showToast('Las piezas de un Booleano no se esculpen.', 'info'); return; }
   softbody?.finish();
   const view = getPointerRayContext(e.clientX, e.clientY);
-  const brush = e.shiftKey || eraser ? 'smooth' : brushType;
+  const brush = e.shiftKey || eraser || side ? 'smooth' : brushType;
   const R = parseFloat(brushSizeInput.value), strength = parseFloat(brushStrengthInput.value) / 100;
   const sm = sculptSession(entry);
   entry.mesh.updateWorldMatrix(true, false);
   const anchor = hit.point.clone().applyMatrix4(entry.mesh.matrixWorld);
-  const side = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(R).add(anchor);
-  const a = anchor.clone().project(view.cam), b = side.project(view.cam);
+  const edge = new THREE.Vector3().setFromMatrixColumn(view.cam.matrixWorld, 0).setLength(R).add(anchor);
+  const a = anchor.clone().project(view.cam), b = edge.project(view.cam);
   sculptStroke = {
     id: entry.id, pointer: e.pointerId, time: e.timeStamp, brush, R, strength, sm, view, anchor,
     invert: e.ctrlKey || e.metaKey,
@@ -12572,18 +12615,31 @@ wrap.addEventListener('pointerdown', (e) => {
     radiusPx: Math.hypot((b.x - a.x) * view.rect.width / 2, (b.y - a.y) * view.rect.height / 2),
     toLocal: new THREE.Matrix3().setFromMatrix4(entry.mesh.matrixWorld).invert(),
     centers: sculptCenters(sm, hit.point),
-    x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, last: null
+    x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, last: null,
+    queue: [], spot: null, waiting: side && e.pointerType === 'pen' && !(e.pressure > 0)
   };
   if (brush === 'grab') { sm.grabStart(sculptStroke.centers, R, sculptStroke.detail); sculptCommit(entry, sm); }
   setBrushSpot(entry, hit);
   sculptDragging = true;
   orbit.enabled = false;
   pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY, force: sculptForce(e) };
+  sculptStroke.queued = pendingSculptPoint;
+  sculptStep(); // el primer toque marca al instante
 }, { capture: true });
 
 window.addEventListener('pointermove', (e) => {
-  if (!sculptStroke || e.pointerId !== sculptStroke.pointer) return;
+  const st = sculptStroke;
+  if (!st || e.pointerId !== st.pointer) return;
+  if (e.buttons === 0) { endSculptStroke(e); return; } // ya se solto y no llego el aviso
+  if (st.waiting) {
+    if (!(e.pressure > 0)) return;
+    st.waiting = false;
+  }
   pendingSculptPoint = { clientX: e.clientX, clientY: e.clientY, force: sculptForce(e) };
+  if (st.queue.length < 300 && Math.hypot(e.clientX - st.queued.clientX, e.clientY - st.queued.clientY) >= 4) {
+    st.queue.push(pendingSculptPoint);
+    st.queued = pendingSculptPoint;
+  }
 });
 
 function releaseSculptStroke() {
@@ -12602,7 +12658,7 @@ function cancelSculptStroke() {
 
 function endSculptStroke(e) {
   if (!sculptStroke || (e && e.pointerId !== sculptStroke.pointer)) return;
-  sculptStep(); // lo que falte del ultimo cuadro (o un toque muy corto)
+  sculptStep(true); // lo que falte del ultimo cuadro
   releaseSculptStroke();
   pushHistory(); // guarda el estado esculpido para poder deshacerlo
 }
@@ -12629,6 +12685,9 @@ document.getElementById('sculptSmoothAll').addEventListener('click', () => {
   sculptCommit(entry, sm);
   pushHistory();
 });
+
+// El menu del clic derecho (boton del lapiz, o dejarlo apoyado) cortaba el trazo.
+wrap.addEventListener('contextmenu', (e) => { if (toolMode === 'sculpt') e.preventDefault(); });
 
 // [ y ] achican y agrandan la brocha, como en Blender.
 window.addEventListener('keydown', (e) => {
@@ -12752,6 +12811,10 @@ function drawBrushMark(mark, center, u, v, view, off) {
 function updateBrushCursor() {
   const sculpting = toolMode === 'sculpt';
   renderer.domElement.style.cursor = sculpting ? 'crosshair' : '';
+  // Como en Blender, al esculpir el boton del medio (el otro del lapiz) gira la
+  // vista, aunque la figura llene la pantalla.
+  orbit.mouseButtons.MIDDLE = !sculpting ? THREE.MOUSE.DOLLY : orbit.enableRotate ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+  wrap.classList.toggle('sculpting', sculpting);
   if (!sculpting) { brushSvg.style.display = 'none'; brushHover = null; brushSpot = null; return; }
   const chosen = selectedId != null ? sceneObjects.get(selectedId) : null;
   const entry = chosen && chosen.kind !== 'null' && chosen.mesh.geometry && chosen.visible && !isAncestorHidden(chosen) ? chosen : null;
@@ -14181,6 +14244,7 @@ function useCamera(cam) {
   orbit.enableRotate = isPersp;
   orbit.touches.ONE = isPersp ? THREE.TOUCH.ROTATE : THREE.TOUCH.PAN;
   orbit.mouseButtons.LEFT = isPersp ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+  if (toolMode === 'sculpt') orbit.mouseButtons.MIDDLE = orbit.mouseButtons.LEFT;
 }
 
 const camPillBtns = document.querySelectorAll('.vp-pill-btn[data-cam-pill]');

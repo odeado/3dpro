@@ -248,6 +248,8 @@
   #brushRow .context-btn { padding-left: 7px; padding-right: 7px; }
   #brushRow .stepper-slider > .stepper { display: none; }
   #brushRow .context-slider input[type="range"] { width: 66px; }
+  /* las etiquetas de medidas no atajan el trazo */
+  #canvasWrap.sculpting .hud-badge { pointer-events: none; }
   /* Brocha del Esculpir: se dibuja encima de la vista y nunca recibe toques */
   #brushCursor { position: absolute; display: none; overflow: hidden; pointer-events: none; z-index: 5; }
   #brushCursor path { fill: none; stroke-linejoin: round; }
@@ -1343,6 +1345,7 @@
     <button id="densityBtn" class="context-btn" title="Subdivide TODA la figura una vez">Más malla en toda la figura</button>
     <label><input id="sculptDetail" type="checkbox" checked> Agregar malla al esculpir</label>
     <label><input id="sculptPressure" type="checkbox" checked> Presión del lápiz</label>
+    <p>Botones del lápiz: el de clic derecho suaviza, el de clic central gira la vista.</p>
     <p>Shift: suavizar · Ctrl: al revés · [ ]: tamaño</p>
   </div>
   <div id="canvasWrap">

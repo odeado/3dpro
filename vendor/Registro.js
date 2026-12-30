@@ -112,7 +112,7 @@ addEventListener('pointerdown', ev => seguro(() => {
   if (ev.target.tagName !== 'CANVAS' || !window.__dbg) return;
   const s = elegida();
   toque = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, t: Date.now(), s, medidas: s?.b && medidas(s.b), centro: s?.b && centro(s.b) };
-  anota(`toca la vista (${ev.pointerType}) en ${Math.round(ev.clientX)},${Math.round(ev.clientY)} ${herramientas()} elegida: ${describe(s)}`);
+  anota(`toca la vista (${ev.pointerType}, boton ${ev.button}, presion ${ev.pressure.toFixed(2)}) en ${Math.round(ev.clientX)},${Math.round(ev.clientY)} ${herramientas()} elegida: ${describe(s)}`);
 }), true);
 function suelta(ev) {
   if (!toque || ev.pointerId !== toque.id) return;
