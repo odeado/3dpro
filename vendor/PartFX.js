@@ -8,7 +8,7 @@ import { Reflector } from './three-addons/Reflector.js';
 // Destellos de lente: los mismos archivos que usa ExploradorR
 import './flares-presets.js';
 import './flares.js';
-import { screwMatrix } from './Screw.js';
+import { screwMatrix, seatScrew } from './Screw.js';
 import { createVolumeLight } from './VolumeLight.js';
 import { createHologram } from './Hologram.js';
 import { createParticles, thumbnail, PRESETS } from './Particles.js';
@@ -2528,6 +2528,14 @@ export function initPartFX(app) {
         sync();
       });
       box.insertBefore(hand, first);
+      box.insertBefore(btn('🔩 Calzar en el agujero más cercano', () => {
+        restoreSpin();
+        const result = seatScrew(app.sceneObjects, e);
+        app.toast(result.text, result.ok ? 'success' : 'info');
+        if (!result.ok) return;
+        app.sceneObjects.forEach(o => { o._spinA = 0; o._spinT = 0; });
+        app.pushHistory();
+      }), first);
       box.appendChild(btn('⚙ Pivotes automáticos para todo el aparato', () => {
         const ids = app.parts();
         autoJoints(ids);

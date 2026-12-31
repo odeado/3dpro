@@ -146,7 +146,10 @@ function measure(sceneObjects, entry) {
     hand: h ? h.hand : main.kind === 'thread' && p.hand === 'izquierda' ? -1 : 1,
     // separado: avanza desde donde esta hasta apoyar; ya puesto: sale y vuelve
     gap: Number.isFinite(gap) && gap > 1 ? gap : 0,
-    length
+    length,
+    // para calzar: punta, apoyo de la cabeza, radios y con que se lee el hilo
+    tip: origin.clone().addScaledVector(axis, tip), under: origin.clone().addScaledVector(axis, under),
+    shaft, head, main, coil: h ? coil.e : null, mine
   };
 }
 
@@ -184,4 +187,190 @@ export function screwMatrix(sceneObjects, entry, t, opts = {}, source = null) {
   return new THREE.Matrix4().makeTranslation(p.x + s.axis.x * d, p.y + s.axis.y * d, p.z + s.axis.z * d)
     .multiply(new THREE.Matrix4().makeRotationFromQuaternion(q))
     .multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+}
+
+// ---------------- calzar en el agujero mas cercano ----------------
+
+// Agujeros redondos en las caras planas de una malla: centro, cara y radio
+function holesOf(mesh) {
+  const pos = mesh.geometry.attributes.position, index = mesh.geometry.index;
+  const count = index ? index.count : pos.count;
+  if (count > 600000) return [];
+  const faces = new Map(), p = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  const n = new THREE.Vector3(), edge = new THREE.Vector3();
+  const id = (v) => `${Math.round(v.x * 50)},${Math.round(v.y * 50)},${Math.round(v.z * 50)}`;
+  const flip = mesh.matrixWorld.determinant() < 0;
+  for (let t = 0; t + 2 < count; t += 3) {
+    for (let k = 0; k < 3; k++) p[k].fromBufferAttribute(pos, index ? index.getX(t + k) : t + k).applyMatrix4(mesh.matrixWorld);
+    if (flip) { const s = p[1].clone(); p[1].copy(p[2]); p[2].copy(s); }
+    n.subVectors(p[1], p[0]).cross(edge.subVectors(p[2], p[0]));
+    if (n.lengthSq() < 1e-8) continue;
+    n.normalize();
+    const key = `${Math.round(n.x * 100)},${Math.round(n.y * 100)},${Math.round(n.z * 100)},${Math.round(n.dot(p[0]) * 4)}`;
+    let f = faces.get(key);
+    if (!f) faces.set(key, f = { normal: n.clone(), edges: new Map() });
+    for (let k = 0; k < 3; k++) {
+      const a = p[k], b = p[(k + 1) % 3], ia = id(a), ib = id(b);
+      if (ia === ib) continue;
+      // un borde que se recorre en los dos sentidos es interior
+      if (f.edges.has(ib + '>' + ia)) f.edges.delete(ib + '>' + ia);
+      else f.edges.set(ia + '>' + ib, { ia, ib, a: a.clone(), b: b.clone() });
+    }
+  }
+  const holes = [];
+  faces.forEach(({ normal, edges }) => {
+    const next = new Map();
+    edges.forEach((e) => next.set(e.ia, e));
+    while (next.size) {
+      const loop = [];
+      let e = next.values().next().value;
+      const start = e.ia;
+      while (e) { next.delete(e.ia); loop.push(e); if (e.ib === start) break; e = next.get(e.ib); }
+      if (loop.length < 8 || loop[loop.length - 1].ib !== start) continue;
+      const center = new THREE.Vector3();
+      let total = 0;
+      loop.forEach(({ a, b }) => { const l = a.distanceTo(b); center.addScaledVector(a, l / 2).addScaledVector(b, l / 2); total += l; });
+      center.divideScalar(total || 1);
+      let min = Infinity, max = 0, area = 0;
+      loop.forEach(({ a, b }) => {
+        const r = a.distanceTo(center);
+        min = Math.min(min, r); max = Math.max(max, r);
+        area += new THREE.Vector3().subVectors(a, center).cross(new THREE.Vector3().subVectors(b, center)).dot(normal);
+      });
+      const radius = (min + max) / 2;
+      // hueco (se recorre al reves que el borde de afuera) y redondo
+      if (area < 0 && radius > 0.5 && max - min < radius * 0.35) holes.push({ center, normal, radius });
+    }
+  });
+  return holes;
+}
+
+// Fase del hilo: angulo que queda fijo a lo largo de la helice (null si no hay)
+function phaseOf(points, center, axis, u, pitch, hand) {
+  const w = new THREE.Vector3().crossVectors(axis, u), v = new THREE.Vector3();
+  const list = points.map((p) => {
+    v.subVectors(p, center);
+    const s = v.dot(axis), x = v.dot(u), y = v.dot(w);
+    return [Math.atan2(y, x) - (hand * Math.PI * 2 * s) / pitch, Math.hypot(x, y)];
+  });
+  const mean = list.reduce((m, [, r]) => m + r, 0) / (list.length || 1);
+  const flat = list.every(([, r]) => Math.abs(r - mean) < 0.05); // una helice dibujada
+  let re = 0, im = 0, sum = 0;
+  list.forEach(([a, r]) => { const k = flat ? 1 : r - mean; re += k * Math.cos(a); im += k * Math.sin(a); sum += Math.abs(k); });
+  return sum && Math.hypot(re, im) > sum * 0.05 ? Math.atan2(im, re) : null;
+}
+
+const meshPoints = (e, keep) => {
+  const pos = e.mesh.geometry.attributes.position, out = [];
+  e.mesh.updateWorldMatrix(true, false);
+  for (let i = 0; i < pos.count; i++) {
+    const p = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(e.mesh.matrixWorld);
+    if (keep(p)) out.push(p);
+  }
+  return out;
+};
+
+// El perno que se mueve: ni la Simetria entera ni la copia, sino el original
+export function screwSource(sceneObjects, entry) {
+  if (!entry) return null;
+  const from = entry.symmetrySourceId ?? entry.clonerSourceId;
+  if (from != null) return sceneObjects.get(from) || null;
+  for (let e = entry, n = 0; e && n < 50; e = sceneObjects.get(e.parentId), n++) {
+    if (e.isMirrorOf != null) return sceneObjects.get(e.isMirrorOf) || entry;
+  }
+  return entry;
+}
+
+// Pone el perno centrado y derecho frente al agujero mas cercano, con el hilo
+// calzado si el agujero tiene rosca. Devuelve { ok, text }.
+export function seatScrew(sceneObjects, picked) {
+  const entry = screwSource(sceneObjects, picked);
+  if (!entry?.mesh) return { ok: false, text: 'Primero toca el perno (o su grupo).' };
+  entry.mesh.updateWorldMatrix(true, true);
+  const s = measure(sceneObjects, entry);
+  if (!s) return { ok: false, text: 'Primero toca el perno (o su grupo).' };
+
+  // fuera: el mismo perno y sus copias espejo
+  const roots = [entry.mesh];
+  sceneObjects.forEach((e) => { if (e.isMirrorOf === entry.id) roots.push(e.mesh); });
+  const others = [...sceneObjects.values()].filter((e) => e.mesh?.isMesh && e.mesh.geometry?.attributes.position && !roots.some((r) => inside(e.mesh, r)));
+
+  const middle = s.tip.clone().add(s.under).multiplyScalar(0.5);
+  let best = null, narrow = null;
+  others.forEach((e) => {
+    if (SKIP.includes(e.kind) || !shown(e.mesh)) return;
+    e.mesh.updateWorldMatrix(true, false);
+    holesOf(e.mesh).forEach((hole) => {
+      if (hole.radius > s.head * 1.6) return; // demasiado ancho para este perno
+      const far = hole.center.distanceTo(middle);
+      if (hole.radius < s.shaft * 0.8) { if (!narrow || far < narrow.far) narrow = { far, ...hole }; return; }
+      if (!best || far < best.far) best = { far, ...hole };
+    });
+  });
+  if (!best) {
+    return { ok: false, text: narrow ? `El agujero más cercano mide ${(narrow.radius * 2).toFixed(1)} mm y el perno ${(s.shaft * 2).toFixed(1)} mm: es muy angosto.` : 'No encontré un agujero redondo cerca para este perno.' };
+  }
+
+  // derecho: la punta mirando hacia adentro; centrado: a 2 mm de la cara
+  const into = best.normal.clone().negate();
+  const turn = new THREE.Quaternion().setFromUnitVectors(s.axis, into);
+  // tiene rosca el agujero? una pieza con hilo en el mismo eje (tuerca, o la que lo recorto)
+  let threaded = null;
+  others.forEach((e) => {
+    if (threaded) return;
+    e.mesh.updateWorldMatrix(true, false);
+    let h = null;
+    if (e.kind === 'thread') {
+      e.mesh.geometry.computeBoundingBox();
+      const p = e.primParams || {};
+      h = {
+        origin: e.mesh.geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(e.mesh.matrixWorld),
+        axis: new THREE.Vector3(0, 1, 0).transformDirection(e.mesh.matrixWorld),
+        pitch: p.pitch, hand: p.hand === 'izquierda' ? -1 : 1
+      };
+    } else h = helix(e);
+    if (!h?.pitch || Math.abs(h.axis.dot(into)) < 0.98) return;
+    const d = h.origin.clone().sub(best.center);
+    if (d.addScaledVector(into, -d.dot(into)).length() > Math.max(1, best.radius * 0.15)) return;
+    threaded = { e, ...h };
+  });
+  // el borde de un agujero con rosca es ondulado: su eje de verdad es el de la pieza con hilo
+  if (threaded) best.center = threaded.origin.clone().addScaledVector(into, best.center.clone().sub(threaded.origin).dot(into));
+  const tipTo = best.center.clone().addScaledVector(into, -2);
+  const move = new THREE.Matrix4().makeTranslation(tipTo.x, tipTo.y, tipTo.z)
+    .multiply(new THREE.Matrix4().makeRotationFromQuaternion(turn))
+    .multiply(new THREE.Matrix4().makeTranslation(-s.tip.x, -s.tip.y, -s.tip.z));
+
+  let text = 'Listo: centrado y derecho frente al agujero.';
+  if (threaded) {
+    const u = new THREE.Vector3(Math.abs(into.x) < 0.9 ? 1 : 0, Math.abs(into.x) < 0.9 ? 0 : 1, 0);
+    u.addScaledVector(into, -u.dot(into)).normalize();
+    const radial = (p) => { const v = p.clone().sub(best.center); return v.addScaledVector(into, -v.dot(into)).length(); };
+    const wall = threaded.e.splinePoints ? threaded.e.splinePoints.map((p) => p.clone().applyMatrix4(threaded.e.mesh.matrixWorld))
+      : meshPoints(threaded.e, (p) => Math.abs(radial(p) - best.radius) < best.radius * 0.25);
+    const piece = s.coil || (s.main.kind === 'thread' || s.main.kind === 'hardware' ? s.main : null);
+    const near = (p) => { const v = p.clone().sub(s.point); const r = v.addScaledVector(s.axis, -v.dot(s.axis)).length(); return r > s.shaft * 0.6 && r < s.shaft * 1.15; };
+    const mine = !piece ? [] : (s.coil ? piece.splinePoints.map((p) => p.clone().applyMatrix4(piece.mesh.matrixWorld)) : meshPoints(piece, near))
+      .map((p) => p.applyMatrix4(move));
+    const fits = mine.length && Math.abs(threaded.pitch - s.pitch) < threaded.pitch * 0.08 && threaded.hand === s.hand;
+    const a = fits ? phaseOf(mine, best.center, into, u, threaded.pitch, threaded.hand) : null;
+    const b = fits ? phaseOf(wall, best.center, into, u, threaded.pitch, threaded.hand) : null;
+    if (a !== null && b !== null) {
+      const c = best.center;
+      move.premultiply(new THREE.Matrix4().makeTranslation(c.x, c.y, c.z)
+        .multiply(new THREE.Matrix4().makeRotationAxis(into, b - a))
+        .multiply(new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z)));
+      text = 'Listo: centrado, derecho y con el hilo calzado.';
+    } else {
+      text = `Centrado y derecho, pero el hilo no calza: perno paso ${s.pitch.toFixed(1)} mm ${s.hand > 0 ? 'derecho' : 'izquierdo'}, agujero paso ${threaded.pitch.toFixed(1)} mm ${threaded.hand > 0 ? 'derecho' : 'izquierdo'}.`;
+    }
+  }
+
+  const parent = entry.mesh.parent;
+  parent.updateWorldMatrix(true, false);
+  const local = parent.matrixWorld.clone().invert().multiply(move).multiply(entry.mesh.matrixWorld);
+  local.decompose(entry.mesh.position, entry.mesh.quaternion, entry.mesh.scale);
+  entry.mesh.updateMatrixWorld(true);
+  cache.delete(entry);
+  return { ok: true, text, entry };
 }

@@ -1,5 +1,5 @@
 import * as THREE from './three.module.js';
-import { screwMatrix } from './Screw.js';
+import { screwMatrix, seatScrew } from './Screw.js';
 import { buildTrain, gearMatrix, isGear, teethOf, worldAxis, gearCenter, addNext, joinNearest } from './Gears.js';
 
 // ANIMAR: linea de tiempo abajo y guia del salto.
@@ -536,6 +536,7 @@ export function createAnimator(app) {
       <label>Eje <select data-axis><option value="auto">Automático</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
       <button data-a="twins"></button>
       <button data-a="nospin">Quitar giro</button>
+      <button data-a="seat" title="Centrado y derecho frente al agujero más cercano, con el hilo calzado si tiene rosca">🔩 Calzar en el agujero</button>
     </div>
     <div class="row" data-gearrow>
       <b data-gearname></b>
@@ -819,9 +820,21 @@ export function createAnimator(app) {
     sync();
   }
 
+  function seat() {
+    stop();
+    capture();
+    goto(0);
+    unpose();
+    const result = seatScrew(app.sceneObjects, spinSet().chosen[0] || picked()[0]);
+    app.showToast(result.text, result.ok ? 'success' : 'info');
+    if (result.ok) app.save();
+    sync();
+  }
+
   function syncSpinRow() {
     syncGearRow();
     const { chosen, all } = spinSet();
+    panel.querySelector('[data-a=seat]').style.display = chosen.some((e) => e.anim.spin.mode === 'screw') ? '' : 'none';
     panel.querySelector('[data-spinrow]').style.display = chosen.length ? '' : 'none';
     if (!chosen.length) return;
     const first = chosen[0], spin = first.anim.spin;
@@ -1116,6 +1129,7 @@ export function createAnimator(app) {
     else if (a === 'start') { stop(); capture(); goto(0); sync(); }
     else if (a === 'jump') addJump();
     else if (a === 'spin') addSpin();
+    else if (a === 'seat') seat();
     else if (a === 'demo' || a === 'join' || a === 'gear10' || a === 'gear20') gearAction(a);
     else if (a === 'loop') { loop = !loop; sync(); }
     else if (a === 'path') addPath();
