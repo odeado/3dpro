@@ -1926,7 +1926,7 @@ function wholeUnits(ids) {
   ids.forEach(id => {
     const g = generatorOfCopy(id);
     let cur = sceneObjects.get(g != null ? g : id);
-    while (cur && cur.parentId != null && isGenerator(sceneObjects.get(cur.parentId))) cur = sceneObjects.get(cur.parentId);
+    while (cur && isGeneratorSource(cur)) cur = sceneObjects.get(cur.parentId);
     if (cur) out.add(cur.id);
   });
   return dropNested(Array.from(out));
@@ -2036,7 +2036,7 @@ function ungroupSelection() {
   const freed = [];
   dropNested(selectionIds()).forEach(id => {
     const entry = sceneObjects.get(id);
-    if (isGenerator(entry) || isGenerator(sceneObjects.get(entry.parentId))) {
+    if (isGenerator(entry)) {
       showToast('Es un Clonador o Simetría: usá "Convertir en piezas" o "Quitar" en su menú.', 'info');
       return;
     }
@@ -2048,15 +2048,40 @@ function ungroupSelection() {
       kids.forEach(k => { reparentEntry(k, entry.parentId); freed.push(k.id); });
       removeSubtree(id);
     } else if (entry.parentId != null) {
-      const g = sceneObjects.get(entry.parentId);
-      reparentEntry(entry, g.parentId);
-      reorderEntry(id, g.id, false);
-      freed.push(id);
+      if (takeOut(entry)) freed.push(id);
     }
   });
   if (!freed.length) return;
   selectMany(freed);
   pushHistory();
+}
+
+function isGeneratorSource(entry) {
+  const p = entry && sceneObjects.get(entry.parentId);
+  return isGenerator(p) && generatorSourceId(p) === entry.id;
+}
+
+// Saca una pieza (o grupo entero) de lo que la tiene adentro, sin moverla.
+// Nunca la deja dentro de un Clonador/Simetria: ahi solo va la original, y
+// sacar la original quita el Clonador/Simetria.
+function takeOut(entry) {
+  const holder = sceneObjects.get(entry.parentId);
+  if (!holder) return false;
+  if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return false; }
+  if (isGeneratorSource(entry)) { releaseSource(holder); return true; }
+  reparentEntry(entry, isGenerator(holder) ? plainParentId(entry) : plainParentId(holder));
+  reorderEntry(entry.id, holder.id, false);
+  return true;
+}
+
+function takeOutLabel(entry) {
+  const p = sceneObjects.get(entry.parentId);
+  if (isGenerator(p)) {
+    const what = p.clonerMode != null ? 'Clonador' : 'Simetría';
+    return isGeneratorSource(entry) ? 'Sacar (quita ' + (what === 'Clonador' ? 'el ' : 'la ') + what + ')'
+      : 'Sacar de' + (what === 'Clonador' ? 'l ' : ' la ') + what;
+  }
+  return p.boolOp ? 'Sacar del ' + (isGenOp(p.boolOp) ? genName(p.boolOp) : 'Booleano') : 'Sacar del grupo';
 }
 
 // "Convertir en piezas": las copias pasan a ser figuras normales en un grupo.
@@ -2081,9 +2106,9 @@ function convertGeneratorToPieces(gen) {
 }
 
 // "Quitar": se va el generador con sus copias y queda solo la original.
-function dissolveGenerator(gen) {
+function releaseSource(gen) {
   const src = sceneObjects.get(generatorSourceId(gen));
-  if (!src) return;
+  if (!src) return null;
   if (gen.clonerMode != null && gen.clonerOriginLocal && gen.clonerOriginQuat) {
     src.mesh.position.set(gen.clonerOriginLocal.x, gen.clonerOriginLocal.y, gen.clonerOriginLocal.z);
     src.mesh.quaternion.fromArray(gen.clonerOriginQuat);
@@ -2091,7 +2116,17 @@ function dissolveGenerator(gen) {
   gen.mesh.updateWorldMatrix(true, true);
   reparentEntry(src, gen.parentId);
   reorderEntry(src.id, gen.id, true);
+  // Lo que haya adentro que no sea copia se conserva: sale junto con la original.
+  Array.from(sceneObjects.values())
+    .filter(e => e.parentId === gen.id && generatorOfCopy(e.id) == null)
+    .forEach(e => { reparentEntry(e, gen.parentId); reorderEntry(e.id, gen.id, true); });
   removeSubtree(gen.id);
+  return src;
+}
+
+function dissolveGenerator(gen) {
+  const src = releaseSource(gen);
+  if (!src) return;
   selectObject(src.id);
   renderLayerList();
   pushHistory();
@@ -7279,6 +7314,13 @@ function openOutlinerContextMenu(x, y, id) {
   addItem('Enfocar en cámara', 'F', () => { selectObject(id); focusCameraOnSelection(); });
   addItem('Exportar selección en FBX', '', exportSelectionToFBX);
   addSep();
+  if (entry.parentId != null && sceneObjects.has(entry.parentId)) {
+    addItem(takeOutLabel(entry), entry.kind === 'null' ? '' : 'Ctrl+Shift+G', () => {
+      if (!takeOut(entry)) return;
+      selectMany([id]);
+      pushHistory();
+    });
+  }
   addItem('Agrupar', 'Ctrl+G', groupSelection);
   if (isGenerator(entry) || entry.boolOp) {
     const what = entry.clonerMode != null ? 'Clonador' : isGenOp(entry.boolOp) ? genName(entry.boolOp) : entry.boolOp ? 'Booleano' : 'Simetría';
@@ -7289,8 +7331,6 @@ function openOutlinerContextMenu(x, y, id) {
     addItem(entry.clonerMode != null ? 'Quitar Clonador (deja la original)' : 'Quitar Simetría (deja la original)', '', () => dissolveGenerator(entry));
   } else if (entry.kind === 'null') {
     addItem('Desagrupar', 'Ctrl+Shift+G', ungroupSelection);
-  } else if (entry.parentId != null && !isGenerator(sceneObjects.get(entry.parentId))) {
-    addItem('Sacar del grupo', 'Ctrl+Shift+G', ungroupSelection);
   }
   addItem('Subir en lista', '', () => moveObject(id, -1));
   addItem('Bajar en lista', '', () => moveObject(id, 1));
@@ -7607,6 +7647,7 @@ function renderLayerList() {
     row.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (rowHold) return; // dedo o lapiz apoyado: lo maneja holdRow()
       openOutlinerContextMenu(e.clientX, e.clientY, entry.id);
     });
 
@@ -7614,6 +7655,7 @@ function renderLayerList() {
     row.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       if (e.target.closest('button, input')) return;
+      if (e.pointerType !== 'mouse') { holdRow(e, entry.id, row); return; }
       const startX = e.clientX, startY = e.clientY;
       let started = false;
       const moveCheck = (ev) => {
@@ -7732,6 +7774,56 @@ function createGroupFromIds(ids) {
   return groupId;
 }
 
+// Dedo o lapiz sobre una fila: deslizar mueve la lista; mantener apretado
+// levanta la pieza para arrastrarla, y soltar sin moverla abre su menu.
+let rowHold = null;
+document.getElementById('outlinerScroll').addEventListener('touchmove', (e) => {
+  if (rowDrag && e.cancelable) e.preventDefault();
+}, { passive: false });
+
+function holdRow(down, id, row) {
+  if (rowHold || rowDrag) return;
+  const { pointerId, clientX: x, clientY: y } = down;
+  let lifted = false, moved = false;
+  const onMove = (ev) => {
+    if (ev.pointerId !== pointerId || Math.hypot(ev.clientX - x, ev.clientY - y) <= 12) return;
+    moved = true;
+    if (!lifted) end();
+  };
+  const onUp = (ev) => {
+    if (ev.pointerId !== pointerId) return;
+    const menu = lifted && !moved && ev.type === 'pointerup';
+    if (lifted) swallowClick();
+    end();
+    // despues de que startRowDrag() termine de soltar
+    if (menu) setTimeout(() => openOutlinerContextMenu(x, y + 12, id), 0);
+  };
+  const end = () => {
+    clearTimeout(timer);
+    rowHold = null;
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    window.removeEventListener('pointercancel', onUp, true);
+  };
+  const timer = setTimeout(() => {
+    if (!row.isConnected) { end(); return; }
+    lifted = true;
+    navigator.vibrate?.(30);
+    startRowDrag({ pointerId, clientX: x, clientY: y, preventDefault() {}, stopPropagation() {} }, id, row);
+  }, 380);
+  rowHold = { id };
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+  window.addEventListener('pointercancel', onUp, true);
+}
+
+// El toque que termina un "mantener apretado" no debe elegir ni cerrar nada.
+function swallowClick() {
+  const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+  window.addEventListener('click', eat, { capture: true, once: true });
+  setTimeout(() => window.removeEventListener('click', eat, { capture: true }), 350);
+}
+
 function startRowDrag(e, id, handleEl) {
   e.preventDefault();
   e.stopPropagation();
@@ -7744,12 +7836,26 @@ function startRowDrag(e, id, handleEl) {
     outlinerRootDrop.classList.add('visible');
   }
 
+  const ghost = document.createElement('div');
+  ghost.className = 'drag-ghost';
+  ghost.textContent = getOutlinerDisplayName(draggedEntry);
+  const follow = (x, y) => { ghost.style.left = x + 'px'; ghost.style.top = y + 'px'; };
+  follow(e.clientX, e.clientY);
+  document.body.appendChild(ghost);
+  rowDrag.ghost = ghost;
+
   const onMove = (ev) => {
     if (!rowDrag || ev.pointerId !== rowDrag.pointerId) return;
+    follow(ev.clientX, ev.clientY);
+    const scroller = document.getElementById('outlinerScroll');
+    const box = scroller.getBoundingClientRect();
+    if (ev.clientY < box.top + 28) scroller.scrollTop -= 8;
+    else if (ev.clientY > box.bottom - 28) scroller.scrollTop += 8;
     updateDragTarget(ev.clientX, ev.clientY);
   };
   const onUp = (ev) => {
     if (!rowDrag || ev.pointerId !== rowDrag.pointerId) return;
+    if (ev.type === 'pointercancel') { rowDrag.overRow = null; rowDrag.dropRoot = false; }
     finishRowDrag();
     handleEl.removeEventListener('pointermove', onMove);
     handleEl.removeEventListener('pointerup', onUp);
@@ -7773,6 +7879,11 @@ function updateDragTarget(clientX, clientY) {
   }
   rowDrag.dropRoot = false;
   const row = el ? el.closest('.layer-row') : null;
+  if (!row && el && el.closest('#outlinerScroll, .outliner-header') && sceneObjects.get(rowDrag.id)?.parentId != null) {
+    rowDrag.overRow = null; rowDrag.zone = null; rowDrag.dropRoot = true;
+    outlinerRootDrop.classList.add('drop-root-active');
+    return;
+  }
   if (!row || !layerList.contains(row)) { rowDrag.overRow = null; rowDrag.zone = null; return; }
   const overId = parseInt(row.dataset.rowId, 10);
   if (overId === rowDrag.id || isDescendantOf(overId, rowDrag.id)) {
@@ -7809,6 +7920,7 @@ function finishRowDrag() {
   if (drag) {
     const draggedRow = layerList.querySelector('[data-row-id="' + drag.id + '"]');
     if (draggedRow) draggedRow.classList.remove('dragging');
+    drag.ghost?.remove();
   }
   rowDrag = null;
   if (!drag) return;
@@ -7847,17 +7959,20 @@ function moveEntryTo(id, newParentId, referenceId, insertBefore) {
   if (!entry || id === newParentId) return false;
   if (newParentId != null && (!sceneObjects.has(newParentId) || isDescendantOf(newParentId, id))) return false; // no meter un grupo dentro de si mismo
   if (entry.parentId !== newParentId) {
-    if (isGenerator(sceneObjects.get(entry.parentId))) {
-      showToast('Es la original de un Clonador o Simetría: usá "Quitar" en su menú para sacarla.', 'info');
-      return false;
-    }
     if (isGenerator(sceneObjects.get(newParentId))) {
       showToast('Un Clonador o Simetría lleva una sola pieza adentro: agrupalas primero (Ctrl+G).', 'info');
       return false;
     }
+    if (isGeneratorSource(entry)) {
+      const gen = sceneObjects.get(entry.parentId);
+      if (newParentId != null && isDescendantOf(newParentId, gen.id)) return false;
+      releaseSource(gen);
+      showToast('Salió y se quitó ' + (gen.clonerMode != null ? 'el Clonador' : 'la Simetría') + ' (Deshacer la devuelve).', 'info');
+      if (referenceId === gen.id) referenceId = undefined; // ya quedo en su lugar
+    }
     reparentEntry(entry, newParentId);
   }
-  reorderEntry(id, referenceId, insertBefore);
+  if (referenceId !== undefined) reorderEntry(id, referenceId, insertBefore);
   return true;
 }
 

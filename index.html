@@ -607,7 +607,14 @@
     border: 1px dashed #505050; border-radius: 4px; text-align: center;
     font-size: 10.5px; color: var(--text-faint);
   }
-  #outlinerRootDrop.visible { display: block; }
+  #outlinerRootDrop.visible { display: block; position: sticky; bottom: 0; background: #262626; }
+  @media (any-pointer: coarse) {
+    #outlinerRootDrop { padding: 11px 8px; font-size: 12px; }
+    .layer-row { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+    .ctx-item { padding: 9px 11px; font-size: 12.5px; }
+  }
+  .drag-ghost { position: fixed; z-index: 500; pointer-events: none; transform: translate(-100%, -130%);
+    background: #4772b3; color: #fff; font-size: 12px; padding: 5px 10px; border-radius: 6px; white-space: nowrap; box-shadow: 0 4px 14px rgba(0,0,0,0.5); }
   #outlinerRootDrop.drop-root-active { border-color: var(--blender-orange); color: #fff; background: rgba(232,148,74,0.14); }
 
   /* Outliner Context Menu */
@@ -1552,7 +1559,7 @@
 
       <div id="outlinerScroll">
         <div id="layerList"></div>
-        <div id="outlinerRootDrop">Soltar aquí para sacar a la raíz de la escena</div>
+        <div id="outlinerRootDrop">Soltar aquí para sacarla afuera</div>
         <p id="layerEmpty">No hay objetos en la escena.<br><span style="font-size:10.5px;opacity:0.75;">Usá Shift+A o "Agregar" para crear uno.</span></p>
       </div>
     </div>
