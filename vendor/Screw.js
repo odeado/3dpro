@@ -353,11 +353,12 @@ export function screwMatrix(sceneObjects, entry, t, opts = {}, source = null) {
   }
   const pitch = opts.paso > 0 ? opts.paso : s.pitch;
   const travel = opts.reco > 0 ? opts.reco : s.gap || s.length;
-  const from = s.gap ? 0 : -travel;
+  // siempre parte de donde esta puesto; si ya esta apoyado, primero sale
+  const way = s.gap ? travel : -travel;
   const go = travel / pitch / Math.max(0.1, opts.rv || 1.5); // segundos que tarda
   const u = t % (2 * (go + WAIT));
   const f = u < go ? u / go : u < go + WAIT ? 1 : u < 2 * go + WAIT ? 1 - (u - go - WAIT) / go : 0;
-  const d = from + travel * f;
+  const d = way * f;
   // hilo derecho: al girar en el sentido del avance, entra
   return turnAbout(s.axis, d, pitch);
 }

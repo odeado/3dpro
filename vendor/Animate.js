@@ -317,6 +317,11 @@ export function createAnimator(app) {
       .reduce((m, e) => Math.max(m, screwTime(app.sceneObjects, e, screwOpts(e))), 0);
     if (need > 0 && Math.ceil(need) + 1 > len) setLength(Math.ceil(need) + 1);
   }
+  // solo pernos: llega una vez y se queda («Sin parar» lo vuelve a poner si quieren)
+  function onceOnly() {
+    const all = spinners();
+    if (all.length && all.every((e) => e.anim.spin.mode === 'screw')) loop = false;
+  }
   // una marca puesta a mano mueve ademas la pieza: se avisa
   function warnMarks() {
     for (const e of spinners().filter((x) => x.anim.spin.mode === 'screw')) {
@@ -350,7 +355,7 @@ export function createAnimator(app) {
     });
     spinners().forEach((entry) => {
       if (entry.anim.spin.mode === 'screw') {
-        const world = screwMatrix(app.sceneObjects, entry, time + lap * len, screwOpts(entry));
+        const world = screwMatrix(app.sceneObjects, entry, time, screwOpts(entry)); // sin vueltas: al repetir, desde el comienzo
         if (world) move(entry, world);
         return;
       }
@@ -506,7 +511,8 @@ export function createAnimator(app) {
     capture();
     if (!animated()) return app.showToast('Todavía no hay movimiento: toca 🦘 Saltar o 🔁 Girar, o elige un segundo y mueve la figura.', 'info');
     if (time >= len - 0.02) time = 0;
-    if (time === 0) { unpose(); fitLen(); warnMarks(); }
+    // desde el segundo 0 los motores tambien parten de cero
+    if (time === 0) { unpose(); lap = 0; fitLen(); warnMarks(); }
     playing = true;
     last = performance.now();
     playBtn.textContent = '■ Parar';
@@ -867,6 +873,7 @@ export function createAnimator(app) {
     panel.querySelector('[data-spinname]').textContent = all.length > 1 ? `Giran ${all.length} piezas` : 'Gira: ' + app.nameOf(first);
     panel.querySelector('[data-mode]').value = spin.mode;
     panel.querySelector('[data-axis]').value = spin.axis;
+    panel.querySelector('[data-axis]').parentNode.style.display = spin.mode === 'screw' ? 'none' : '';
     panel.querySelector('[data-speed]').value = spin.speed;
     panel.querySelector('[data-speedtext]').textContent = `${spin.speed} ${spin.speed === 1 ? 'vuelta' : 'vueltas'} por s`;
     panel.querySelector('[data-speedrow]').style.display = spin.mode !== 'roll' ? '' : 'none';
@@ -899,6 +906,7 @@ export function createAnimator(app) {
     const all = spinSet().all;
     all.forEach((e) => change(e.anim.spin, e));
     all.forEach(toBolt);
+    if (all.some((e) => e.anim?.spin?.mode === 'screw') || spinners().some((e) => e.anim.spin.mode === 'screw')) onceOnly();
     fitLen();
     app.save();
     sync();
@@ -915,7 +923,7 @@ export function createAnimator(app) {
       // tenia «Vueltas solas» y ya esta metido en su agujero: se enrosca
       const stuck = list.filter((e) => e.anim.spin.mode === 'spin' && (boltInside(app.sceneObjects, e) || (screwable(app.sceneObjects, e) && screwedIn(app.sceneObjects, e))));
       stuck.forEach((e) => { e.anim.spin.mode = 'screw'; toBolt(e); });
-      if (stuck.length) { app.save(); sync(); }
+      if (stuck.length) { onceOnly(); app.save(); sync(); }
       return play();
     }
     const g = 1 + spinners().reduce((m, e) => Math.max(m, e.anim.spin.g || 0), 0);
@@ -926,6 +934,7 @@ export function createAnimator(app) {
       // si la figura ya avanza, la rueda rueda con ella
       anim.spin = { mode: e.parentId != null && hasMotion(rootOf(e).anim) ? 'roll' : screwable(app.sceneObjects, e) ? 'screw' : 'spin', speed: 1, dir: 1, axis: 'auto', g };
     });
+    onceOnly();
     fitLen();
     app.save();
     sync();
