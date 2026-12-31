@@ -1,4 +1,5 @@
 import * as THREE from './three.module.js';
+import { solidBoolean } from './Solid.js';
 
 const EPSILON = 1e-5;
 const COPLANAR = 0;
@@ -284,9 +285,23 @@ function polygonsToGeometry(polygons, invWorldMatrix) {
  * Performs a CSG Boolean operation ('union' | 'subtract' | 'intersect')
  * between meshA and meshB, returning a BufferGeometry in meshA's local space.
  */
+// El metodo propio (abajo) corta cara contra cara: con muchas caras se come
+// la memoria y el navegador se cae. Queda solo para mallas abiertas chicas.
+const BSP_MAX_TRIS = 16000;
+export let booleanTooHeavy = false;
+const triCount = g => (g.index ? g.index.count : g.attributes.position.count) / 3;
+
 export function performBooleanCSG(meshA, meshB, op) {
   meshA.updateMatrixWorld(true);
   meshB.updateMatrixWorld(true);
+  booleanTooHeavy = false;
+
+  const solid = solidBoolean(meshA, meshB, op);
+  if (solid !== undefined) return solid;
+  if (triCount(meshA.geometry) + triCount(meshB.geometry) > BSP_MAX_TRIS) {
+    booleanTooHeavy = true;
+    return null;
+  }
 
   const polysA = geometryToCSGPolygons(meshA.geometry, meshA.matrixWorld);
   const polysB = geometryToCSGPolygons(meshB.geometry, meshB.matrixWorld);

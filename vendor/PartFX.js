@@ -8,6 +8,7 @@ import { Reflector } from './three-addons/Reflector.js';
 // Destellos de lente: los mismos archivos que usa ExploradorR
 import './flares-presets.js';
 import './flares.js';
+import { screwMatrix } from './Screw.js';
 import { createVolumeLight } from './VolumeLight.js';
 import { createHologram } from './Hologram.js';
 import { createParticles, thumbnail, PRESETS } from './Particles.js';
@@ -79,6 +80,8 @@ export const PIECE_FX = {
     range('bfr', 'Girar el plano del abanico (°)', -180, 180, 0), range('bfsp', 'Giro continuo (vueltas/seg ×100)', -100, 100, 0),
     check('bfo', 'Solo los rayos finos (ocultar el haz grueso)'), check('lit', 'Que alumbre las piezas', true), ...music()] },
   spin: { title: '🔄 Girar y articular', fields: [
+    check('rosca', '🔩 Enroscar: gira y avanza solo'), range('rv', 'Enroscar: vueltas por segundo', 0.2, 6, 1.5, 0.1),
+    range('paso', 'Enroscar: paso mm (0 = el del hilo)', 0, 20, 0, 0.5), range('reco', 'Enroscar: recorrido mm (0 = hasta apoyar)', 0, 300, 0),
     select('hang', 'Cuelga de (se mueve junto con)', [['', 'Nada']]),
     select('pivot', 'Pivote (gira alrededor de)', [['auto', 'Automático (donde se une)'], ['center', 'Su propio centro'],
       ['-y', 'Su punta de abajo'], ['+y', 'Su punta de arriba'], ['-x', 'Su punta izquierda'], ['+x', 'Su punta derecha'],
@@ -1752,9 +1755,15 @@ export function initPartFX(app) {
   // No se toca el arbol de Objetos: solo se posa mientras se dibuja.
   const moved = [];
   let showRest = false; // para editar: ver todo en su sitio original
+  const isGen = x => !!x && (x.symmetrySourceId != null || x.clonerMode != null);
   const spinOf = e => {
     const fx = e && fxOf(e);
-    return fx && fx.spin && fx.spin.on ? merged(PIECE_FX.spin, fx.spin) : null;
+    // enroscar puesto en una Simetria o clonador: enrosca cada perno de adentro
+    const gen = e && e.parentId != null ? app.sceneObjects.get(e.parentId) : null;
+    const up = isGen(gen) && fxOf(gen)?.spin;
+    if (up && up.on && up.rosca) return merged(PIECE_FX.spin, up);
+    if (!fx || !fx.spin || !fx.spin.on || (fx.spin.rosca && isGen(e))) return null;
+    return merged(PIECE_FX.spin, fx.spin);
   };
   const entry = id => id ? app.sceneObjects.get(Number(id)) : null;
   const parentEntry = e => e.parentId != null ? app.sceneObjects.get(e.parentId) : null;
@@ -1798,6 +1807,8 @@ export function initPartFX(app) {
   }
   // Giro propio de la pieza como matriz del mundo
   function ownTurn(e, c) {
+    // cada copia busca su propio tope; el paso y el sentido son los del original
+    if (c.rosca) return screwMatrix(app.sceneObjects, e, e._spinT || 0, c, app.sourceOf(e));
     const k = c.mm ? beatOf(c) : 1;
     const t = e._spinT || 0, gain = c.mm ? Math.min(1.3, k) : 1;
     const phase = c.sph * Math.PI / 180, strength = c.mm ? 1 - c.mk / 100 + c.mk / 100 * gain : 1;
@@ -1833,7 +1844,7 @@ export function initPartFX(app) {
       busy.add(e);
       let m;
       const c = spinOf(e), src = app.sourceOf(e);
-      if (c && src && src !== e) {
+      if (c && src && src !== e && !c.rosca) {
         // copia o espejo: el mismo movimiento del original, llevado a su sitio
         src.mesh.updateWorldMatrix(true, false);
         e.mesh.updateWorldMatrix(true, false);
@@ -2446,7 +2457,7 @@ export function initPartFX(app) {
             if (next.hang === String(t.id)) next.hang = '';
             // si solo se cuelga o se posa, que no salga girando solo
             if (next.speed === undefined && ['hang', 'ang', 'ang2', 'pivot', 'swing', 'swing2'].some(k => k in patch)) next.speed = 0;
-            if (['speed', 'axis', 'swing', 'swing2', 'period', 'period2'].some(k => k in patch)) { t._spinA = 0; t._spinT = 0; }
+            if (['speed', 'axis', 'swing', 'swing2', 'period', 'period2', 'rosca', 'rv', 'paso', 'reco'].some(k => k in patch)) { t._spinA = 0; t._spinT = 0; }
           }
           t.fx = { ...t.fx, [key]: next };
         });

@@ -23,7 +23,7 @@ import { exportSceneToGLBBinary } from './vendor/GLBExporter.js';
 import * as SplinePath from './vendor/SplinePath.js';
 import { smartSnap } from './vendor/PenGuides.js';
 import { buildWallGeometry, wallPieces, wallRange, planeAxis } from './vendor/WallSweep.js';
-import { performBooleanCSG, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
+import { performBooleanCSG, booleanTooHeavy, buildPipeGeometry, subdivideSurfaceGeometry, buildLoftGeometry } from './vendor/CSG.js';
 import { MATERIAL_PRESETS, PROCEDURAL_TEXTURES, STUDIO_ENVS, createStudioEnvTexture, syncEntryMaterialFX, updateBoxSize, boxTile, boxUV } from './vendor/MaterialFX.js';
 import { initRealRender } from './vendor/RealRender.js';
 import { initLooks } from './vendor/Looks.js';
@@ -2959,6 +2959,7 @@ function boolPartsOf(bool, root) {
   });
 }
 
+const BOOL_HEAVY = 'Una pieza tiene demasiadas caras y no es un sólido cerrado: no se puede cortar sin que se caiga la página.';
 function boolCombine(acc, geometry, matrix, op) {
   const identity = new THREE.Matrix4();
   const next = performBooleanCSG(boolStandIn(acc, identity), boolStandIn(geometry, matrix), op);
@@ -3025,7 +3026,7 @@ function updateBooleans(force) {
     bool._boolNext = performance.now() + (performance.now() - now) * 3;
     bool._boolSig = sig;
     if (!geo) {
-      if (groups.some(g => g.length)) showToast(`Con las piezas así no queda nada del ${isGenOp(bool.boolOp) ? genName(bool.boolOp) : 'Booleano'}: se muestra la forma anterior.`, 'info');
+      if (groups.some(g => g.length)) showToast(booleanTooHeavy ? BOOL_HEAVY : `Con las piezas así no queda nada del ${isGenOp(bool.boolOp) ? genName(bool.boolOp) : 'Booleano'}: se muestra la forma anterior.`, 'info');
       return;
     }
     bool.mesh.geometry.dispose();
@@ -3169,7 +3170,7 @@ function applyBooleanOp(entryA, entryB, op) {
     });
     const geo = computeBoolean(groups, op);
     if (!geo) {
-      showToast('El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
+      showToast(booleanTooHeavy ? BOOL_HEAVY : 'El Booleano no generó volumen (revisá que las figuras se superpongan).', 'info');
       return false;
     }
     const snap = snapshotEntry(boolLeaves(entryA)[0]); // de ahi salen color y material
@@ -15540,8 +15541,39 @@ function viewRay(clientX, clientY) {
   ray.setFromCamera(new THREE.Vector2((clientX - box.left - rect.x) / rect.w * 2 - 1, 1 - (clientY - box.top - rect.y) / rect.h * 2), cam);
   return ray.ray;
 }
+// Tres engranajes y un aspa: el del medio es grande y el primero es el motor
+function motorDemo() {
+  const taken = new THREE.Box3();
+  sceneObjects.forEach(e => { const b = entryWorldBox(e, true); if (!b.isEmpty()) taken.union(b); });
+  const z = taken.isEmpty() ? 0 : taken.max.z + 180; // adelante de lo que ya hay
+  const gear = (teeth, x, color) => makeGear({ teeth, radius: teeth * 5 + 5, depth: 10, color, at: new THREE.Vector3(x, 0, z), thick: 20 });
+  const a = gear(10, -170, 0xe2574c);
+  gear(24, 0, 0x4c8fe2);
+  gear(12, 180, 0x5cc27a);
+  a.name = '⚙️ Engranaje motor';
+  const blade = makeBlock('Aspa', 0xf2c14e, 130, 10, 18, 180, 15, z);
+  renderLayerList();
+  pushHistory();
+  // mirarlo entero, un poco arriba para que la barra de Animar no lo tape
+  selectMany([...sceneObjects.keys()].filter(id => id >= a.id && id <= blade.id));
+  focusCameraOnSelection();
+  const back = activeCamera.position.clone().sub(orbit.target).multiplyScalar(1.6);
+  const down = new THREE.Vector3(0, 1, 0).applyQuaternion(activeCamera.quaternion).multiplyScalar(-back.length() * 0.14);
+  orbit.target.add(down);
+  activeCamera.position.copy(orbit.target).add(back);
+  orbit.update();
+  return a.id;
+}
 animation = createAnimator({
   scene, sceneObjects, wrap,
+  addGear: makeGear,
+  motorDemo,
+  moveBy(e, delta) {
+    const to = e.mesh.getWorldPosition(new THREE.Vector3()).add(delta);
+    e.mesh.parent.updateWorldMatrix(true, false);
+    e.mesh.position.copy(e.mesh.parent.worldToLocal(to));
+    e.mesh.updateMatrixWorld(true);
+  },
   canvas: renderer.domElement,
   bar: document.querySelector('#viewportControls .vp-overlay-bar'),
   selectedId: () => selectedId,
@@ -15907,6 +15939,40 @@ function activeView() {
 }
 const lightBounce = createLightBounce(renderer); // rebote de luz en vivo
 lightBounce.mount(looks.photoButton);
+// Motor y engranajes (vendor/Gears.js): crear engranajes, moverlos y el ejemplo
+function makeGear({ teeth, radius, depth, axis, at, thick = 20, color }) {
+  ensureObjectModeForInsert();
+  const splineParams = resolveSplineParams('spline-cog', { teeth, outerRadius: radius, toothDepth: depth });
+  const data = generateSplinePresetData('spline-cog', splineParams);
+  const mesh = buildSplineLineObject(buildSplineLineGeometry(data.points, data.closed, data.sharp), SPLINE_DEFAULT_COLOR);
+  scene.add(mesh);
+  const id = objIdCounter++;
+  mesh.userData.ownerId = id;
+  const entry = { id, kind: 'spline', mesh, pickMesh: mesh, visible: true, parentId: null, sculpted: false,
+    name: '⚙️ Engranaje ' + teeth, collapsed: false, splinePoints: data.points, closed: true,
+    splineSharp: data.sharp, splinePreset: 'spline-cog', splineParams };
+  sceneObjects.set(id, entry);
+  applyExtrude(entry, thick, false);
+  if (color != null) getFrontMaterial(entry).color.set(color);
+  if (axis) entry.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+  if (at) entry.mesh.position.copy(at);
+  entry.mesh.updateMatrixWorld(true);
+  renderLayerList();
+  return entry;
+}
+function makeBlock(name, color, w, h, d, x, y, z) {
+  const built = buildObject('cube', color, { roughness: 0.6, metalness: 0.05, primParams: { segX: 1, segY: 1, segZ: 1 } });
+  built.node.scale.set(w / 66, h / 66, d / 66);
+  built.node.position.set(x, y, z);
+  scene.add(built.node);
+  const id = objIdCounter++;
+  built.pickMesh.userData.ownerId = id;
+  const entry = { id, kind: 'cube', mesh: built.node, pickMesh: built.pickMesh, visible: true, parentId: null,
+    sculpted: false, name, collapsed: false, primParams: { segX: 1, segY: 1, segZ: 1 } };
+  sceneObjects.set(id, entry);
+  syncEntryMaterialFX(entry, getFrontMaterial);
+  return entry;
+}
 partFX = initPartFX({
   bounce: lightBounce,
   look: () => looks.current().id,

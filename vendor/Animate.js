@@ -1,4 +1,6 @@
 import * as THREE from './three.module.js';
+import { screwMatrix } from './Screw.js';
+import { buildTrain, gearMatrix, isGear, teethOf, worldAxis, gearCenter, addNext, joinNearest } from './Gears.js';
 
 // ANIMAR: linea de tiempo abajo y guia del salto.
 // Lo que se anima es la figura entera (la raiz: un grupo, un mono, una pieza
@@ -157,6 +159,9 @@ body.animating #toastContainer { bottom: calc(var(--status-h) + var(--anim-h, 17
 export function createAnimator(app) {
   let open = false, playing = false, time = 0, last = 0, len = 5, dragging = null, fromVideo = false;
   const spun = new Map();    // id -> { entry, turn, c }  (giro puesto encima)
+  let loop = true, lap = 0;  // el motor sigue girando al llegar al final
+  let hand = null;           // { g: grupos de giro, deg }: movido con la barra
+  let driven = new Map();    // engranajes que mueve el motor (vendor/Gears.js)
   const posed = new Map();   // id -> { entry, parent, rest, shown }
   const poses = new Map();   // id -> { entry, rest, shown }  (huesos)
 
@@ -269,6 +274,26 @@ export function createAnimator(app) {
     return angle;
   }
 
+  // Desde donde gira: su centro, o una de sus puntas (una pala, un brazo)
+  function pivotOf(entry, shape) {
+    const side = entry.anim.spin.pivot;
+    if (side !== 'a' && side !== 'b') {
+      return isGear(entry) ? entry.mesh.worldToLocal(gearCenter(entry)) : shape.c;
+    }
+    const box = localBox(entry), size = box.getSize(new THREE.Vector3()).multiply(entry.mesh.getWorldScale(new THREE.Vector3()));
+    const free = ['x', 'y', 'z'].filter((k) => !AXES[k].equals(shape.axis)).sort((p, q) => Math.abs(size[q]) - Math.abs(size[p]));
+    const c = shape.c.clone();
+    c[free[0]] = side === 'a' ? box.min[free[0]] : box.max[free[0]];
+    return c;
+  }
+
+  function angleOf(entry, shape) {
+    const spin = entry.anim.spin, clock = time + lap * len;
+    if (hand && hand.g.has(spin.g)) return (spin.dir * hand.deg * Math.PI) / 180;
+    if (spin.mode === 'swing') return (spin.dir * Math.sin(Math.PI * spin.speed * clock) * (spin.max || 45) * Math.PI) / 180;
+    return spin.dir * (spin.mode === 'roll' ? rolled(entry, shape, time) : Math.PI * 2 * spin.speed * clock);
+  }
+
   // El giro es una capa encima de como este la pieza: se quita y se pone
   function layer(mesh, c, turn, back) {
     const arm = c.clone().multiply(mesh.scale);
@@ -278,17 +303,54 @@ export function createAnimator(app) {
     mesh.updateMatrixWorld(true);
   }
   function unwind() {
-    spun.forEach(({ entry, c, turn }) => { if (app.sceneObjects.get(entry.id) === entry) layer(entry.mesh, c, turn, true); });
+    spun.forEach(({ entry, c, turn, step }) => {
+      if (app.sceneObjects.get(entry.id) !== entry) return;
+      if (step) shift(entry.mesh, step.clone().invert());
+      else layer(entry.mesh, c, turn, true);
+    });
     spun.clear();
   }
+  // Enroscar: gira y avanza; 'step' es el movimiento en el espacio del padre
+  function shift(mesh, step) {
+    mesh.updateMatrix();
+    step.clone().multiply(mesh.matrix).decompose(mesh.position, mesh.quaternion, mesh.scale);
+    mesh.updateMatrixWorld(true);
+  }
   function wind() {
-    spinners().forEach((entry) => {
-      const spin = entry.anim.spin, shape = shapeOf(entry);
-      const angle = spin.dir * (spin.mode === 'roll' ? rolled(entry, shape, time) : Math.PI * 2 * spin.speed * time);
-      const turn = new THREE.Quaternion().setFromAxisAngle(shape.axis, angle);
-      layer(entry.mesh, shape.c, turn, false);
-      spun.set(entry.id, { entry, c: shape.c, turn });
+    const motors = spinners().filter((e) => e.anim.spin.mode !== 'screw');
+    driven = buildTrain(app.sceneObjects, motors.filter((e) => e.mesh.isMesh)); // con todo quieto
+    const turned = new Map(), side = new Map(); // cuanto lleva cada motor y hacia donde
+    motors.forEach((e) => {
+      if (driven.has(e)) side.set(e, Math.sign(shapeOf(e).axis.clone().transformDirection(e.mesh.matrixWorld).dot(worldAxis(e))) || 1);
     });
+    spinners().forEach((entry) => {
+      if (entry.anim.spin.mode === 'screw') {
+        const world = screwMatrix(app.sceneObjects, entry, time + lap * len, { rv: entry.anim.spin.speed });
+        if (world) move(entry, world);
+        return;
+      }
+      const shape = shapeOf(entry), c = pivotOf(entry, shape), angle = angleOf(entry, shape);
+      const turn = new THREE.Quaternion().setFromAxisAngle(shape.axis, angle);
+      turned.set(entry, angle);
+      layer(entry.mesh, c, turn, false);
+      spun.set(entry.id, { entry, c, turn });
+    });
+    // los engranajes que toca: al reves y segun sus dientes
+    driven.forEach((link, entry) => {
+      if (entry === link.driver || entry.anim?.spin) return;
+      for (let p = app.sceneObjects.get(entry.parentId); p; p = app.sceneObjects.get(p.parentId)) {
+        if (driven.has(p) || p.anim?.spin) return; // ya lo lleva lo de arriba
+      }
+      move(entry, gearMatrix(link, turned.get(link.driver) * side.get(link.driver)));
+    });
+  }
+  // poner un movimiento del mundo encima de la pieza
+  function move(entry, world) {
+    entry.mesh.parent.updateWorldMatrix(true, false);
+    const up = entry.mesh.parent.matrixWorld;
+    const step = up.clone().invert().multiply(world).multiply(up);
+    shift(entry.mesh, step);
+    spun.set(entry.id, { entry, step });
   }
 
   // ---------------------------------------------------------------- camino
@@ -401,6 +463,7 @@ export function createAnimator(app) {
 
   function goto(t, keepPosed = false) {
     time = Math.min(len, Math.max(0, t));
+    if (!keepPosed) { hand = null; lap = 0; }
     if (time <= 1e-6 && !keepPosed) { time = 0; unpose(); } else pose();
     updateHead();
     app.refresh();
@@ -435,6 +498,7 @@ export function createAnimator(app) {
       <label>Dura <select data-len><option value="3">3 s</option><option value="5" selected>5 s</option><option value="8">8 s</option><option value="12">12 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
       <button data-a="jump" class="main">🦘 Saltar</button>
       <button data-a="spin" class="main" title="Vueltas de 360° a lo elegido">🔁 Girar</button>
+      <button data-a="demo" title="Arma un motor con engranajes para probar">⚙️ Ejemplo</button>
       <button data-a="path" class="main" title="Seguir un camino dibujado con curva">🛣️ Camino</button>
       <label data-rig>Movimiento <select data-move></select></label>
       <button data-a="delkey" title="Borrar la marca de este segundo">✕ Marca</button>
@@ -462,12 +526,22 @@ export function createAnimator(app) {
     </div>
     <div class="row" data-spinrow>
       <b data-spinname></b>
-      <select data-mode title="Cómo gira"><option value="spin">Vueltas solas</option><option value="roll">Rueda al avanzar</option></select>
+      <select data-mode title="Cómo gira"><option value="spin">Vueltas solas</option><option value="roll">Rueda al avanzar</option><option value="screw">Se enrosca (gira y avanza)</option><option value="swing">Sube y baja (pala)</option></select>
+      <label data-maxrow>Hasta <input type="range" data-nobox data-max min="5" max="150" step="5"> <span data-maxtext></span></label>
+      <label>Gira desde <select data-pivot><option value="center">Su centro</option><option value="a">Una punta</option><option value="b">La otra punta</option></select></label>
+      <label>Mover a mano <input type="range" data-nobox data-hand min="-180" max="180" step="1"></label>
+      <button data-a="loop" title="Al llegar al final sigue girando">🔁 Sin parar</button>
       <label data-speedrow>Velocidad <input type="range" data-nobox data-speed min="0.25" max="3" step="0.25"> <span data-speedtext></span></label>
       <button data-a="reverse">↔ Al revés</button>
       <label>Eje <select data-axis><option value="auto">Automático</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
       <button data-a="twins"></button>
       <button data-a="nospin">Quitar giro</button>
+    </div>
+    <div class="row" data-gearrow>
+      <b data-gearname></b>
+      <button data-a="gear10">➕ Engranaje chico</button>
+      <button data-a="gear20">➕ Engranaje grande</button>
+      <button data-a="join">🧲 Juntar con el más cercano</button>
     </div>
     <div class="row grow" data-hint></div>`;
   app.wrap.appendChild(panel);
@@ -721,7 +795,32 @@ export function createAnimator(app) {
     return entries().filter((x) => x.id !== e.id && x.parentId === e.parentId && word(x) === word(e) && !(x.anim && x.anim.spin) && !app.follows(x));
   }
 
+  const gearPicked = () => picked().find((e) => e.mesh.isMesh && isGear(e));
+  function syncGearRow() {
+    const e = gearPicked();
+    panel.querySelector('[data-gearrow]').style.display = e ? '' : 'none';
+    if (e) panel.querySelector('[data-gearname]').textContent = `Engranaje de ${teethOf(e)} dientes`;
+  }
+  function gearAction(a) {
+    stop();
+    capture();
+    goto(0);
+    if (a === 'demo') {
+      app.select(app.motorDemo());
+      return addSpin();
+    }
+    const e = gearPicked();
+    if (!e) return;
+    if (a === 'join') {
+      if (!joinNearest(app, e)) return app.showToast('No hay otro engranaje mirando para el mismo lado.', 'info');
+      app.select(e.id);
+    } else app.select(addNext(app, e, a === 'gear10' ? 10 : 20).id);
+    app.save();
+    sync();
+  }
+
   function syncSpinRow() {
+    syncGearRow();
     const { chosen, all } = spinSet();
     panel.querySelector('[data-spinrow]').style.display = chosen.length ? '' : 'none';
     if (!chosen.length) return;
@@ -731,7 +830,22 @@ export function createAnimator(app) {
     panel.querySelector('[data-axis]').value = spin.axis;
     panel.querySelector('[data-speed]').value = spin.speed;
     panel.querySelector('[data-speedtext]').textContent = `${spin.speed} ${spin.speed === 1 ? 'vuelta' : 'vueltas'} por s`;
-    panel.querySelector('[data-speedrow]').style.display = spin.mode === 'spin' ? '' : 'none';
+    panel.querySelector('[data-speedrow]').style.display = spin.mode !== 'roll' ? '' : 'none';
+    const turns = spin.mode === 'spin' || spin.mode === 'swing';
+    panel.querySelector('[data-maxrow]').style.display = spin.mode === 'swing' ? '' : 'none';
+    panel.querySelector('[data-max]').value = spin.max || 45;
+    panel.querySelector('[data-maxtext]').textContent = `${spin.max || 45}°`;
+    panel.querySelector('[data-pivot]').parentNode.style.display = turns ? '' : 'none';
+    panel.querySelector('[data-pivot]').value = spin.pivot || 'center';
+    const bar = panel.querySelector('[data-hand]');
+    bar.parentNode.style.display = turns ? '' : 'none';
+    bar.min = spin.mode === 'swing' ? -(spin.max || 45) : -180;
+    bar.max = spin.mode === 'swing' ? spin.max || 45 : 180;
+    bar.value = hand ? hand.deg : 0;
+    panel.querySelector('[data-a=loop]').classList.toggle('on', loop);
+    const extra = [...driven].filter(([e, l]) => all.includes(l.driver) && !(e.anim && e.anim.spin)).length;
+    if (extra > 0) panel.querySelector('[data-spinname]').textContent += ` · mueve ${extra} más`;
+    if ([...driven.values()].some((l) => l.jam)) panel.querySelector('[data-spinname]').textContent += ' · ⚠️ trabado';
     panel.querySelector('[data-a=reverse]').classList.toggle('on', spin.dir < 0);
     const more = twinsOf(first).length;
     const twins = panel.querySelector('[data-a=twins]');
@@ -768,9 +882,26 @@ export function createAnimator(app) {
     play();
   }
 
-  panel.querySelector('[data-mode]').addEventListener('change', (ev) => changeSpin((s) => { s.mode = ev.target.value; }));
+  panel.querySelector('[data-mode]').addEventListener('change', (ev) => changeSpin((s, e) => {
+    s.mode = ev.target.value;
+    if (s.mode !== 'swing' || s.axis !== 'auto') return;
+    // una pala sube y baja: eje acostado, cruzado a su lado largo, desde una punta
+    const size = localBox(e).getSize(new THREE.Vector3()).multiply(e.mesh.getWorldScale(new THREE.Vector3()));
+    s.axis = Math.abs(size.x) >= Math.abs(size.z) ? 'z' : 'x';
+    s.pivot = s.pivot || 'a';
+  }));
   panel.querySelector('[data-axis]').addEventListener('change', (ev) => changeSpin((s) => { s.axis = ev.target.value; }));
   panel.querySelector('[data-speed]').addEventListener('change', (ev) => changeSpin((s) => { s.speed = +ev.target.value; }));
+  panel.querySelector('[data-max]').addEventListener('change', (ev) => changeSpin((s) => { s.max = +ev.target.value; }));
+  panel.querySelector('[data-pivot]').addEventListener('change', (ev) => changeSpin((s) => { s.pivot = ev.target.value; }));
+  panel.querySelector('[data-hand]').addEventListener('input', (ev) => {
+    stop();
+    const chosen = spinSet().chosen;
+    if (!chosen.length) return;
+    hand = { g: new Set(chosen.map((e) => e.anim.spin.g)), deg: +ev.target.value };
+    pose();
+    app.refresh();
+  });
 
   let lastActor = null;
   function sync() {
@@ -985,6 +1116,8 @@ export function createAnimator(app) {
     else if (a === 'start') { stop(); capture(); goto(0); sync(); }
     else if (a === 'jump') addJump();
     else if (a === 'spin') addSpin();
+    else if (a === 'demo' || a === 'join' || a === 'gear10' || a === 'gear20') gearAction(a);
+    else if (a === 'loop') { loop = !loop; sync(); }
     else if (a === 'path') addPath();
     else if (a === 'draw') { stop(); capture(); goto(0); const root = actor(); if (root) draw(root); }
     else if (a === 'quarter') editPath((root) => { spin90(root, app.worldBox(root).getCenter(new THREE.Vector3()), Math.PI / 2); });
@@ -1144,6 +1277,7 @@ export function createAnimator(app) {
 
     // lo demas: se pone la escena en cada cuadro y se mira donde quedo cada malla
     const meshes = entries().filter((e) => e.mesh.isMesh);
+    const links = buildTrain(app.sceneObjects, spinners().filter((e) => e.mesh.isMesh && e.anim.spin.mode !== 'screw'));
     const still = meshes.map((e) => { e.mesh.updateWorldMatrix(true, false); return e.mesh.matrixWorld.clone(); });
     const tracks = meshes.map((e) => {
       // gira sobre el centro de lo que gira; si no, desde el apoyo de la figura
@@ -1151,6 +1285,7 @@ export function createAnimator(app) {
       while (owner && !(owner.anim && owner.anim.spin)) owner = app.sceneObjects.get(owner.parentId);
       let pivot;
       if (owner) pivot = localBox(owner).getCenter(new THREE.Vector3()).applyMatrix4(owner.mesh.matrixWorld);
+      else if (links.has(e)) pivot = links.get(e).center.clone();
       else {
         const box = app.worldBox(rootOf(e));
         pivot = box.getCenter(new THREE.Vector3());
@@ -1210,7 +1345,7 @@ export function createAnimator(app) {
     },
     playing: () => playing,
     // la escena esta puesta en otro segundo (lo que se ve no es la figura quieta)
-    posing: () => fromVideo || playing || (open && time > 1e-6),
+    posing: () => fromVideo || playing || (open && (time > 1e-6 || !!hand)),
     // cada cuadro, antes de dibujar
     tick() {
       if (!open) return;
@@ -1218,15 +1353,19 @@ export function createAnimator(app) {
       if (app.editing()) { if (time || playing) { playing = false; playBtn.textContent = '▶ Ver'; goto(0); } marks.visible = false; return; }
       if (playing) {
         const now = performance.now();
-        const t = time + Math.min(0.1, (now - last) / 1000);
+        let t = time + Math.min(0.1, (now - last) / 1000);
         last = now;
+        if (t >= len && loop && spinners().length) { t -= len; lap++; }
         time = Math.min(len, t);
         pose();
         updateHead();
         app.refresh();
         if (t >= len) { playing = false; playBtn.textContent = '▶ Ver'; sync(); }
       }
-      if (app.selectedId() !== lastActor && !dragging) sync();
+      if (app.selectedId() !== lastActor && !dragging) {
+        if (hand) goto(time);
+        sync();
+      }
       drawGuide();
     },
     // al grabar cualquier video: la animacion en el segundo t
@@ -1234,6 +1373,8 @@ export function createAnimator(app) {
       if (!animated()) return;
       if (!fromVideo) { stop(); capture(); unpose(); fromVideo = true; marks.visible = false; }
       time = Math.min(sceneLength() || len, t);
+      lap = 0;
+      hand = null;
       pose();
     },
     videoEnd() {
