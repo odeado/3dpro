@@ -16,6 +16,8 @@ const inside = (mesh, root) => { for (let m = mesh; m; m = m.parent) if (m === r
 const shown = (mesh) => { for (let m = mesh; m; m = m.parent) if (!m.visible) return false; return true; };
 // lo de adentro de un Booleano esta escondido por capas: no cuenta como pieza
 const live = (e) => !!e.mesh?.isMesh && !!e.mesh.geometry?.attributes.position && !SKIP.includes(e.kind) && (e.mesh.layers.mask & 1) !== 0 && shown(e.mesh);
+// «Se puede empujar»: no es un tope, el perno la mueve (vendor/Push.js)
+const pushed = (sceneObjects, e) => { for (let n = 0; e && n < 50; e = sceneObjects.get(e.parentId), n++) if (e.anim?.push) return true; return false; };
 // pieza que hace de perno: rosca por fuera, herraje o helice
 const boltPiece = (e) => (e.kind === 'thread' && e.primParams?.side !== 'dentro') || e.kind === 'hardware' || !!helix(e);
 
@@ -65,7 +67,7 @@ function measure(sceneObjects, entry) {
     const m = e.mesh;
     if (!m || !m.isMesh || !m.geometry?.attributes.position || SKIP.includes(e.kind)) return;
     if (inside(m, entry.mesh)) { if (live(e)) mine.push(e); }
-    else if (shown(m)) others.push(m);
+    else if (shown(m) && !pushed(sceneObjects, e)) others.push(m);
   });
   if (!mine.length) return null;
   mine.forEach((e) => e.mesh.updateWorldMatrix(true, false));
@@ -306,7 +308,7 @@ function look(sceneObjects, entry) {
   const at = entry.mesh.matrixWorld.elements.map((n) => n.toFixed(2)).join();
   let around = '';
   sceneObjects.forEach((e) => {
-    if (!live(e) || inside(e.mesh, entry.mesh)) return;
+    if (!live(e) || inside(e.mesh, entry.mesh) || pushed(sceneObjects, e)) return;
     e.mesh.updateWorldMatrix(true, false);
     around += e.mesh.geometry.uuid + e.mesh.geometry.attributes.position.version + e.mesh.matrixWorld.elements.map((n) => n.toFixed(1)).join();
   });

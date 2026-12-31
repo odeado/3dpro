@@ -1,6 +1,7 @@
 import * as THREE from './three.module.js';
 import { screwMatrix, seatScrew, screwable, screwTime, boltInside, screwedIn } from './Screw.js';
 import { buildTrain, gearMatrix, isGear, teethOf, worldAxis, gearCenter, addNext, joinNearest } from './Gears.js';
+import { loadPhysics, physicsReady, simulate, isRing } from './Push.js';
 
 // ANIMAR: linea de tiempo abajo y guia del salto.
 // Lo que se anima es la figura entera (la raiz: un grupo, un mono, una pieza
@@ -20,6 +21,8 @@ const Q = (a) => new THREE.Quaternion().fromArray(a);
 const UP = new THREE.Vector3(0, 1, 0);
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 const ease = (x) => x * x * (3 - 2 * x);
+// lo que no choca: guias, luces, camaras y telas (tienen lo suyo)
+const NO_HIT = ['spline', 'decal', 'camera', 'light-point', 'light-spot', 'hair', 'null', 'cloth', 'rope'];
 const AXES = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
 
 // ---------------------------------------------------------------- el salto
@@ -162,6 +165,8 @@ export function createAnimator(app) {
   let loop = true, lap = 0;  // el motor sigue girando al llegar al final
   let hand = null;           // { g: grupos de giro, deg }: movido con la barra
   let driven = new Map();    // engranajes que mueve el motor (vendor/Gears.js)
+  let baked = null;          // lo empujado, ya calculado (vendor/Push.js)
+  let baking = false, frozen = false;
   const posed = new Map();   // id -> { entry, parent, rest, shown }
   const poses = new Map();   // id -> { entry, rest, shown }  (huesos)
 
@@ -176,7 +181,14 @@ export function createAnimator(app) {
   const bodyOf = (root) => subtree(root).find((e) => e._rig) || null;
   const sceneLength = () => entries().reduce((m, e) => Math.max(m, (e.anim && e.anim.len) || 0), 0);
   const spinners = () => entries().filter((e) => e.anim && e.anim.spin);
-  const animated = () => entries().some((e) => hasMotion(e.anim) || (e.anim && (e.anim.spin || (e.anim.poses && e.anim.poses.length))));
+  const animated = () => entries().some((e) => hasMotion(e.anim) || (e.anim && (e.anim.spin || e.anim.push || (e.anim.poses && e.anim.poses.length))));
+  // lo que se puede empujar (una pieza o un grupo entero)
+  const pushRoot = (e) => {
+    let found = null;
+    for (; e; e = app.sceneObjects.get(e.parentId)) if (e.anim && e.anim.push) found = e;
+    return found;
+  };
+  const pushers = () => entries().filter((e) => e.anim && e.anim.push && pushRoot(e) === e);
 
   // La figura que se esta animando: la elegida (entera) o la unica que hay
   function actor() {
@@ -371,9 +383,100 @@ export function createAnimator(app) {
       for (let p = app.sceneObjects.get(entry.parentId); p; p = app.sceneObjects.get(p.parentId)) {
         if (driven.has(p) || p.anim?.spin) return; // ya lo lleva lo de arriba
       }
+      if (pushRoot(entry)) return; // lo mueve el choque
       move(entry, gearMatrix(link, turned.get(link.driver) * side.get(link.driver)));
     });
   }
+  // ---------------------------------------------------------------- empujar
+  const solidMesh = (e) => {
+    const m = e.mesh;
+    if (!m.isMesh || !m.geometry?.attributes.position?.count || NO_HIT.includes(e.kind) || !(m.layers.mask & 1)) return false;
+    for (let p = m; p; p = p.parent) if (!p.visible) return false;
+    return true;
+  };
+  // En un clonador (una cadena) cada aro va suelto; lo demas, cada copia entera
+  function linkOf(e, root) {
+    if (isRing(THREE, e.mesh.geometry)) return e;
+    for (let p = e; p && p !== root; p = app.sceneObjects.get(p.parentId)) {
+      if (app.sceneObjects.get(p.parentId)?.clonerChildIds) return p;
+    }
+    return root;
+  }
+  // con todo quieto: si nada cambio, sirve lo calculado
+  function signature() {
+    let sig = String(len);
+    entries().forEach((e) => {
+      e.mesh.updateWorldMatrix(true, false);
+      const g = e.mesh.geometry;
+      sig += `|${e.id},${e.mesh.visible},${e.mesh.matrixWorld.elements.map((n) => n.toFixed(2))},${g?.uuid},${e._rig ? '' : g?.attributes.position?.version},${e.anim ? JSON.stringify(e.anim) : ''}`;
+    });
+    return sig;
+  }
+  // todo el tiempo de una vez: primero por donde va lo que se mueve, despues la fisica
+  function ensureBake() {
+    if (baking || !physicsReady()) return;
+    if (!pushers().length) { baked = null; return; }
+    const was = { time, lap, hand };
+    baking = true;
+    try {
+      unpose();
+      const sig = signature();
+      if (baked && baked.sig === sig) return;
+      hand = null;
+      lap = 0;
+      const list = pushers(), solids = entries().filter(solidMesh);
+      const units = new Map(), others = [], chains = new Set(list.filter((root) => subtree(root).some((e) => e.clonerChildIds)));
+      const ringData = (e) => (e.kind === 'torus' && e.primParams ? { radius: e.primParams.radius, tube: e.primParams.tube } : null);
+      solids.forEach((e) => {
+        const root = pushRoot(e), ring = ringData(e);
+        if (!root) return others.push({ e, ring, geometry: e.mesh.geometry, frames: [] });
+        const unit = chains.has(root) ? linkOf(e, root) : root;
+        if (!units.has(unit)) units.set(unit, []);
+        units.get(unit).push({ geometry: e.mesh.geometry, matrix: e.mesh.matrixWorld.clone(), ring });
+      });
+      const moving = [...units.keys()], parts = moving.map((unit) => ({ parts: units.get(unit) }));
+      const rest = moving.map((e) => { e.mesh.updateWorldMatrix(true, false); return e.mesh.matrixWorld.clone(); });
+      const frames = Math.round(len * FPS) + 1;
+      for (let f = 0; f < frames; f++) {
+        time = f / FPS;
+        if (f) pose();
+        others.forEach((o) => { o.e.mesh.updateWorldMatrix(true, false); o.frames.push(o.e.mesh.matrixWorld.clone()); });
+      }
+      unpose();
+      const moved = simulate({ THREE, bodies: parts, others, frames, fps: FPS });
+      baked = { sig, tracks: moving.map((entry, i) => ({ entry, rest: rest[i], frames: moved[i] })) };
+    } catch (error) {
+      console.error('Empujar:', error);
+      baked = null;
+      app.showToast('No pude calcular el empuje de estas piezas.', 'error');
+    } finally {
+      time = was.time; lap = was.lap; hand = was.hand;
+      baking = false;
+    }
+  }
+  const depth = (e) => { let n = 0; while (e && e.parentId != null) { e = app.sceneObjects.get(e.parentId); n++; } return n; };
+  // poner cada pieza empujada donde quedo en este segundo
+  function pushLayer() {
+    if (baking || hand || !baked) return;
+    [...baked.tracks].sort((a, b) => depth(a.entry) - depth(b.entry)).forEach(({ entry, rest, frames }) => {
+      if (app.sceneObjects.get(entry.id) !== entry || !pushRoot(entry)) return;
+      const at = Math.min(frames.length - 1, Math.max(0, time * FPS)), i = Math.floor(at), j = Math.min(frames.length - 1, i + 1);
+      const p = [new THREE.Vector3(), new THREE.Vector3()], q = [new THREE.Quaternion(), new THREE.Quaternion()], k = new THREE.Vector3();
+      [i, j].forEach((n, x) => frames[n].clone().multiply(rest).decompose(p[x], q[x], k));
+      entry.mesh.updateWorldMatrix(true, false);
+      const target = new THREE.Matrix4().compose(p[0].lerp(p[1], at - i), q[0].slerp(q[1], at - i), k);
+      move(entry, target.multiply(entry.mesh.matrixWorld.clone().invert()));
+    });
+  }
+  // el motor de fisica se carga recien cuando hace falta
+  function withPhysics(then) {
+    loadPhysics().then(then, (error) => {
+      console.error('Empujar:', error);
+      app.showToast('No pude cargar la física (revisa la conexión y vuelve a probar).', 'error');
+    });
+  }
+  const needsPhysics = () => !physicsReady() && pushers().length > 0;
+
   // poner un movimiento del mundo encima de la pieza
   function move(entry, world) {
     entry.mesh.parent.updateWorldMatrix(true, false);
@@ -425,6 +528,7 @@ export function createAnimator(app) {
   }
 
   function pose() {
+    if (!playing && !frozen && !baking) ensureBake();
     unwind();
     if (!playing) refreshPaths(); // reproduciendo la curva no cambia
     const list = roots();
@@ -448,6 +552,7 @@ export function createAnimator(app) {
       state.shown = read(state.entry.mesh);
     });
     wind();
+    pushLayer();
   }
 
   // Lo que el usuario movio en este segundo queda como marca
@@ -488,7 +593,7 @@ export function createAnimator(app) {
       state.shown = now;
       renderTrack();
     });
-    if (turning) wind();
+    if (turning) { wind(); pushLayer(); }
   }
 
   function goto(t, keepPosed = false) {
@@ -508,11 +613,13 @@ export function createAnimator(app) {
 
   function play() {
     if (playing) return stop();
+    if (needsPhysics()) { app.showToast('Cargando la física…', 'info'); return withPhysics(play); }
     capture();
     if (!animated()) return app.showToast('Todavía no hay movimiento: toca 🦘 Saltar o 🔁 Girar, o elige un segundo y mueve la figura.', 'info');
     if (time >= len - 0.02) time = 0;
     // desde el segundo 0 los motores tambien parten de cero
     if (time === 0) { unpose(); lap = 0; fitLen(); warnMarks(); }
+    ensureBake();
     playing = true;
     last = performance.now();
     playBtn.textContent = '■ Parar';
@@ -532,6 +639,7 @@ export function createAnimator(app) {
       <button data-a="spin" class="main" title="Vueltas de 360° a lo elegido">🔁 Girar</button>
       <button data-a="demo" title="Arma un motor con engranajes para probar">⚙️ Ejemplo</button>
       <button data-a="path" class="main" title="Seguir un camino dibujado con curva">🛣️ Camino</button>
+      <button data-a="push" title="Lo elegido pesa: cae y lo empuja lo que se mueve">🤜 Se puede empujar</button>
       <label data-rig>Movimiento <select data-move></select></label>
       <button data-a="delkey" title="Borrar la marca de este segundo">✕ Marca</button>
       <button data-a="clear" title="Quitar todo el movimiento de la figura elegida">Quitar animación</button>
@@ -912,6 +1020,43 @@ export function createAnimator(app) {
     sync();
   }
 
+  // marcar o desmarcar lo elegido como empujable
+  function togglePush() {
+    stop();
+    capture();
+    goto(0);
+    // tocar un eslabon de un clonador marca la cadena entera
+    const whole = (e) => {
+      for (let p = e; p; p = app.sceneObjects.get(p.parentId)) if (p.clonerChildIds) e = p;
+      return e;
+    };
+    const list = [...new Set(picked().map(whole))];
+    if (!list.length) return app.showToast('Primero toca la pieza que quieres que se pueda empujar (o su grupo).', 'info');
+    if (list.every((e) => pushRoot(e))) {
+      list.forEach((e) => { const root = pushRoot(e); if (root) delete root.anim.push; });
+      app.save();
+      sync();
+      return app.showToast('Ya no se puede empujar: se queda firme.', 'info');
+    }
+    list.forEach((e) => {
+      subtree(e).forEach((x) => { if (x.anim) delete x.anim.push; });
+      const anim = e.anim || (e.anim = { keys: [] });
+      anim.len = len;
+      anim.push = true;
+      delete anim.spin; // lo mueve el choque, no un motor
+    });
+    app.save();
+    sync();
+    const moves = spinners().length || entries().some((e) => hasMotion(e.anim));
+    app.showToast(moves ? 'Listo: pesa y se puede empujar.' : 'Listo: al tocar ▶ Ver cae con su peso. Para empujarla, pon algo en 🔁 Girar o muévelo en la línea.', 'success');
+    withPhysics(() => { if (moves && !playing) { goto(0); play(); } });
+  }
+  function syncPush() {
+    const list = picked();
+    panel.querySelector('[data-a=push]').classList.toggle('on', !!list.length && list.every((e) => pushRoot(e) || subtreeHasPush(e)));
+  }
+  const subtreeHasPush = (e) => { let p = e; while (p.parentId != null) p = app.sceneObjects.get(p.parentId); return subtree(p).some((x) => x.clonerChildIds && x.anim?.push); };
+
   function addSpin() {
     stop();
     capture();
@@ -970,13 +1115,14 @@ export function createAnimator(app) {
     syncJumpRow();
     syncPathRow();
     syncSpinRow();
+    syncPush();
     panel.querySelector('[data-rig]').style.display = body ? '' : 'none';
     if (body) {
       const names = app.moveNames(body);
       moveSel.replaceChildren(new Option('El mío (marcas)', ''), ...names.map((n) => new Option(n, n)));
       moveSel.value = (root.anim && root.anim.move) || '';
     }
-    panel.querySelector('[data-a=clear]').style.display = root && (hasMotion(root.anim) || keyLists(root).some((l) => l.length) || subtree(root).some((e) => e.anim && e.anim.spin)) ? '' : 'none';
+    panel.querySelector('[data-a=clear]').style.display = root && (hasMotion(root.anim) || keyLists(root).some((l) => l.length) || subtree(root).some((e) => e.anim && (e.anim.spin || e.anim.push))) ? '' : 'none';
     hint.textContent = !root ? 'Toca la figura que quieres mover.'
       : root.anim && root.anim.path ? (subtree(root).some((e) => e.anim && e.anim.spin) ? 'Toca ▶ Ver. Si mira hacia el lado equivocado, usa ↻ Girar la figura 90°.' : 'Para que las ruedas rueden: toca una rueda y 🔁 Girar.')
       : j ? 'Arrastra los puntos naranjos (dónde cae) y los celestes (qué tan alto).'
@@ -1175,6 +1321,7 @@ export function createAnimator(app) {
     else if (a === 'start') { stop(); capture(); goto(0); sync(); }
     else if (a === 'jump') addJump();
     else if (a === 'spin') addSpin();
+    else if (a === 'push') togglePush();
     else if (a === 'seat') seat();
     else if (a === 'demo' || a === 'join' || a === 'gear10' || a === 'gear20') gearAction(a);
     else if (a === 'loop') { loop = !loop; sync(); }
@@ -1233,10 +1380,12 @@ export function createAnimator(app) {
       sync();
       app.showToast('Animación quitada (Ctrl+Z la devuelve).', 'info');
     } else if (a === 'video') {
+      if (needsPhysics()) return withPhysics(() => b.click());
       stop(); capture(); goto(0);
       if (!animated()) return app.showToast('Todavía no hay movimiento que grabar.', 'info');
       app.saveVideo({ seconds: len });
     } else if (a === 'glb') {
+      if (needsPhysics()) return withPhysics(() => b.click());
       stop(); capture(); goto(0);
       app.exportGLB();
     }
@@ -1310,6 +1459,7 @@ export function createAnimator(app) {
     document.body.classList.add('animating');
     sync();
     sync(); // la altura del panel ya con todo puesto
+    if (needsPhysics()) withPhysics(() => {});
   });
 
   // ---------------------------------------------------------------- GLB
@@ -1317,6 +1467,8 @@ export function createAnimator(app) {
   function exportMotions() {
     if (!animated()) return null;
     goto(0);
+    setLength(sceneLength() || len);
+    ensureBake();
     const total = sceneLength() || len, n = Math.max(1, Math.round(total * FPS));
     const times = Array.from({ length: n + 1 }, (_, i) => (total * i) / n);
     // con huesos: lo que se mueve la figura entera y su pose en cada cuadro
@@ -1354,6 +1506,7 @@ export function createAnimator(app) {
       return { pivot, frames: [], moved: false };
     });
     const D = new THREE.Matrix4();
+    frozen = true;
     times.forEach((t) => {
       time = t;
       pose();
@@ -1367,6 +1520,7 @@ export function createAnimator(app) {
         track.frames.push({ t, p: at.toArray(), q: q.toArray(), s: k.toArray() });
       });
     });
+    frozen = false;
     time = 0;
     unpose();
     const motions = new Map();
@@ -1399,6 +1553,7 @@ export function createAnimator(app) {
     refresh() {
       if (playing) { playing = false; playBtn.textContent = '▶ Ver'; }
       setLength(sceneLength() || len);
+      if (needsPhysics()) withPhysics(() => {});
       if (!open) { time = 0; return; }
       goto(Math.min(time, len));
       sync();
@@ -1415,7 +1570,7 @@ export function createAnimator(app) {
         const now = performance.now();
         let t = time + Math.min(0.1, (now - last) / 1000);
         last = now;
-        if (t >= len && loop && spinners().length) { t -= len; lap++; }
+        if (t >= len && loop && spinners().length && !pushers().length) { t -= len; lap++; }
         time = Math.min(len, t);
         pose();
         updateHead();
@@ -1431,11 +1586,13 @@ export function createAnimator(app) {
     // al grabar cualquier video: la animacion en el segundo t
     videoFrame(t) {
       if (!animated()) return;
-      if (!fromVideo) { stop(); capture(); unpose(); fromVideo = true; marks.visible = false; }
+      if (!fromVideo) { stop(); capture(); unpose(); setLength(sceneLength() || len); ensureBake(); fromVideo = true; marks.visible = false; }
       time = Math.min(sceneLength() || len, t);
       lap = 0;
       hand = null;
+      frozen = true;
       pose();
+      frozen = false;
     },
     videoEnd() {
       if (!fromVideo) return;
