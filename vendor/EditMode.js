@@ -197,6 +197,68 @@ function splitIntoComponents(tris, triSet) {
   return components;
 }
 
+// Separa lo elegido por lados: caras que comparten borde y casi miran igual van
+// juntas (un cilindro, una zona plana); en una esquina marcada (90° de un cubo)
+// se separan, y cada lado sale hacia su propio frente.
+const SHARP_COS = Math.cos(80 * Math.PI / 180);
+function splitIntoSides(tris, triSet) {
+  const edgeToTris = new Map();
+  const edgesOf = (ti) => [0, 1, 2].map(e => edgeKey(tris[ti].keys[e], tris[ti].keys[(e + 1) % 3]));
+  for (const ti of triSet) {
+    for (const ek of edgesOf(ti)) {
+      let arr = edgeToTris.get(ek);
+      if (!arr) { arr = []; edgeToTris.set(ek, arr); }
+      arr.push(ti);
+    }
+  }
+  const visited = new Set();
+  const sides = [];
+  for (const start of triSet) {
+    if (visited.has(start)) continue;
+    const side = new Set();
+    const stack = [start];
+    visited.add(start);
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      side.add(cur);
+      for (const ek of edgesOf(cur)) {
+        for (const nb of edgeToTris.get(ek)) {
+          if (!visited.has(nb) && tris[cur].normal.dot(tris[nb].normal) > SHARP_COS) {
+            visited.add(nb);
+            stack.push(nb);
+          }
+        }
+      }
+    }
+    sides.push(side);
+  }
+  return sides;
+}
+
+// Cuánto se mueve cada punto para que todas las caras elegidas que lo tocan
+// avancen "distance" hacia su frente (en una esquina sale en diagonal).
+function vertexOffsets(tris, comp, distance) {
+  const normals = new Map();
+  for (const ti of comp) {
+    const n = tris[ti].normal;
+    for (const k of tris[ti].keys) {
+      let list = normals.get(k);
+      if (!list) { list = []; normals.set(k, list); }
+      if (!list.some(m => m.dot(n) > 0.999)) list.push(n);
+    }
+  }
+  const offsets = new Map();
+  normals.forEach((list, k) => {
+    const o = new THREE.Vector3();
+    for (let it = 0; it < 40; it++) {
+      for (const n of list) o.addScaledVector(n, distance - o.dot(n));
+    }
+    o.clampLength(0, Math.abs(distance) * 3);
+    offsets.set(k, o);
+  });
+  return offsets;
+}
+
 function getBoundaryDirectedEdges(tris, comp) {
   const counts = new Map();
   const directed = [];
@@ -214,7 +276,7 @@ function getBoundaryDirectedEdges(tris, comp) {
 }
 
 /**
- * Extrudes selected face(s) outward along each component's average normal.
+ * Extrudes selected face(s): every side goes out along its own front.
  * Returns { geometry, selectedGroupIds } with the new cap faces selected.
  */
 export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, symX = false) {
@@ -225,7 +287,7 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
   const { triSet } = getEffectiveTriSet(topo, selectedGroupIds, symX);
   if (triSet.size === 0) return null;
 
-  const components = splitIntoComponents(topo.tris, triSet);
+  const components = splitIntoSides(topo.tris, triSet);
   const newTris = [];
   // Keep all untouched triangles
   for (let i = 0; i < topo.tris.length; i++) {
@@ -234,19 +296,16 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
 
   const capCenters = [];
   for (const comp of components) {
-    const avgNormal = new THREE.Vector3();
-    for (const ti of comp) avgNormal.add(topo.tris[ti].normal);
-    if (avgNormal.lengthSq() > 1e-8) avgNormal.normalize();
-    else avgNormal.set(0, 1, 0);
-    const offset = avgNormal.clone().multiplyScalar(distance);
+    const offsets = vertexOffsets(topo.tris, comp, distance);
+    const moved = (pt) => pt.clone().add(offsets.get(vKey(pt.x, pt.y, pt.z)));
 
     // Side wall quads connecting old boundary edges to extruded boundary edges
     const boundary = getBoundaryDirectedEdges(topo.tris, comp);
     for (const edge of boundary) {
       const a0 = edge.va.clone();
       const b0 = edge.vb.clone();
-      const a1 = a0.clone().add(offset);
-      const b1 = b0.clone().add(offset);
+      const a1 = moved(a0);
+      const b1 = moved(b0);
       newTris.push({ verts: [a0, b0, b1] });
       newTris.push({ verts: [a0, b1, a1] });
     }
@@ -254,9 +313,9 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
     // Extruded cap faces
     for (const ti of comp) {
       const [a, b, c] = topo.tris[ti].verts;
-      const na = a.clone().add(offset);
-      const nb = b.clone().add(offset);
-      const nc = c.clone().add(offset);
+      const na = moved(a);
+      const nb = moved(b);
+      const nc = moved(c);
       newTris.push({ verts: [na, nb, nc] });
       capCenters.push(new THREE.Vector3().add(na).add(nb).add(nc).multiplyScalar(1 / 3));
     }
@@ -279,7 +338,7 @@ export function insetSelectedFaces(geometry, selectedGroupIds, ratio = 0.25, sym
   const { triSet } = getEffectiveTriSet(topo, selectedGroupIds, symX);
   if (triSet.size === 0) return null;
 
-  const components = splitIntoComponents(topo.tris, triSet);
+  const components = splitIntoSides(topo.tris, triSet);
   const newTris = [];
   for (let i = 0; i < topo.tris.length; i++) {
     if (!triSet.has(i)) newTris.push(topo.tris[i]);
@@ -370,7 +429,7 @@ export function scaleSelectedFaces(geometry, selectedGroupIds, factor = 0.85, sy
 }
 
 /**
- * Moves vertices of selected face(s) along each component's outward normal.
+ * Moves selected face(s) along their own fronts.
  */
 export function nudgeSelectedFacesNormal(geometry, selectedGroupIds, distance = 5, symX = false) {
   if (!selectedGroupIds || selectedGroupIds.size === 0) return null;
@@ -378,18 +437,7 @@ export function nudgeSelectedFacesNormal(geometry, selectedGroupIds, distance = 
   const { triSet } = getEffectiveTriSet(topo, selectedGroupIds, symX);
   if (triSet.size === 0) return null;
 
-  const components = splitIntoComponents(topo.tris, triSet);
-  const keyDeltas = new Map();
-  for (const comp of components) {
-    const avgN = new THREE.Vector3();
-    for (const ti of comp) avgN.add(topo.tris[ti].normal);
-    if (avgN.lengthSq() > 1e-8) avgN.normalize();
-    else avgN.set(0, 1, 0);
-    const delta = avgN.multiplyScalar(distance);
-    for (const ti of comp) {
-      for (const k of topo.tris[ti].keys) keyDeltas.set(k, delta);
-    }
-  }
+  const keyDeltas = vertexOffsets(topo.tris, triSet, distance);
 
   topo.tris.forEach(tr => {
     for (let v = 0; v < 3; v++) {
