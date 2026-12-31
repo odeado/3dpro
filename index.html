@@ -946,6 +946,34 @@
   .plancha-piece.dimmed { opacity: 0.24; }
   .plancha-piece.highlighted .plancha-piece-rect { stroke: #00e5ff !important; stroke-width: 2.8 !important; filter: drop-shadow(0 0 4px #00e5ff); }
 
+  /* Curvas: la ayuda flota abajo del visor (no ocupa la barra ni recibe toques) */
+  #splinePointCount { display: none; position: absolute; left: 50%; bottom: 66px; transform: translateX(-50%); z-index: 5; pointer-events: none;
+    max-width: 90%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 4px 10px; border-radius: 12px; background: rgba(20,22,26,0.8); color: #c3cad4; font-size: 11.5px; }
+  body.curvas #splinePointCount:not(:empty) { display: block; }
+  #splinePointCount.se-va { animation: ayuda-se-va 0.6s ease 4s forwards; }
+  @keyframes ayuda-se-va { to { opacity: 0; visibility: hidden; } }
+  #splineRow .spline-preset-btn { display: none; }
+  body.panel-rail.curvas .active-mode-pill { display: none; }
+  body.panel-rail.curvas #contextBar .context-btn { padding-left: 7px; padding-right: 7px; }
+  body.panel-rail .outliner-title > svg { display: none; }
+  body.panel-rail .outliner-title { white-space: nowrap; }
+
+  /* Tablet: la Colección es un cuadrito más de la columna y usa todo el alto */
+  #railListBtn, .rail-sep { display: none; }
+  body.panel-rail #railListBtn { display: flex; }
+  body.panel-rail .rail-sep { display: block; width: 22px; flex: 0 0 1px; background: #3a3a3a; }
+  body.panel-rail #rightPanel { padding-left: 40px; }
+  body.panel-rail #propIconRail { position: absolute; left: 0; top: 0; bottom: 0; width: 40px; box-sizing: border-box; gap: 8px; overflow-y: auto; }
+  body.panel-rail .prop-rail-btn { width: 36px; height: 36px; flex: 0 0 36px; }
+  body.panel-rail .prop-rail-btn svg { width: 19px; height: 19px; }
+  body.panel-rail #panelSplitter { display: none; }
+  body.panel-rail:not(.panel-list) #tabObjects { display: none; }
+  body.panel-rail.panel-list #tabObjects { height: auto !important; min-height: 0; max-height: none; flex: 1 1 auto; }
+  body.panel-rail.panel-list #propertiesDock { flex: 0 0 0; }
+  body.panel-rail.panel-list #propBody { display: none; }
+  body.panel-rail.panel-list #propIconRail [data-prop-cat].active { background: transparent; color: #8c8c8c; box-shadow: none; }
+  body.panel-list #railListBtn { background: var(--bg-panel); color: var(--blender-orange); box-shadow: inset 2px 0 0 var(--accent-bright); }
+
   /* Mobile / Narrow Screen Responsive Layout */
   @media (max-width: 720px) {
     .brand span.brand-text, .workspace-tabs { display: none; }
@@ -1315,6 +1343,7 @@
       </div>
 
       <div id="splineRow" class="context-group" style="display:none;">
+        <select id="splineShapeSelect" class="context-btn" title="Agregar una forma lista"><option value="">⭕ Formas…</option></select>
         <button id="splineCornerBtn" class="context-btn" title="Punto recto (o doble toque en el punto)">∟ Todo recto</button>
         <button id="splineSmoothBtn" class="context-btn" title="Punto curvo, con tiradores (o doble toque en el punto)">◠ Todo curvo</button>
         <button id="splineDeleteBtn" class="context-btn" title="Borrar el punto elegido (Supr)">✕ Borrar punto</button>
@@ -1325,8 +1354,6 @@
         <button id="splineWallBtn" class="context-btn" style="background:#33281c; border-color:#8a6a3c; color:#f0cf98;" title="Ancho y alto a lo largo de la curva">🧱 Muro / Marco</button>
         <button id="splineLatheBtn" class="context-btn" style="background:#312134; border-color:#613669; color:#e4a1f0;" title="Girar la curva 360° alrededor del eje">🥂 Torno</button>
         <button id="splineTubeBtn" class="context-btn" style="background:#1e2b36; border-color:#33536b; color:#8fd0f0;" title="Tubo que sigue la curva">🧴 Tubo</button>
-        <span id="splinePointCount" style="color:#8a929e; font-size:11px; white-space:nowrap;"></span>
-        <span style="color:#9e9e9e; font-size:11px; margin-left:8px;">Formas:</span>
         <button class="context-btn spline-preset-btn" data-add="spline-circle" title="Spline Círculo paramétrica">⭕ Círculo</button>
         <button class="context-btn spline-preset-btn" data-add="spline-rect" title="Spline Rectángulo">▭ Rect</button>
         <button class="context-btn spline-preset-btn" data-add="spline-star" title="Spline Estrella">⭐ Estrella</button>
@@ -1368,6 +1395,7 @@
   </div>
   <div id="canvasWrap">
     <div id="dimensionHud"></div>
+    <div id="splinePointCount"></div>
     <div id="cornerDots"></div>
     <div id="altDragTooltip">Alt + arrastrar la flecha = Duplicar</div>
 
@@ -1570,6 +1598,8 @@
     <!-- Bottom Half: Blender Properties Editor -->
     <div id="propertiesDock">
       <nav id="propIconRail" aria-label="Categorías de Propiedades">
+        <button id="railListBtn" class="prop-rail-btn" title="Colección de Escena (la lista)"><svg><use href="#i-objects"/></svg></button>
+        <span class="rail-sep"></span>
         <button class="prop-rail-btn active" data-prop-cat="all" title="Todo del objeto"><svg><use href="#i-prop-all"/></svg></button>
         <button class="prop-rail-btn" data-prop-cat="object" title="Objeto y Transformación"><svg><use href="#i-prop-object"/></svg></button>
         <button class="prop-rail-btn" data-prop-cat="modifiers" title="Modificadores y Datos"><svg><use href="#i-prop-mods"/></svg></button>
@@ -1615,6 +1645,17 @@
                     <div class="axis-input-wrap"><span class="axis-tag tag-x">X</span><input id="rotX" class="axis-input" type="number" step="5"></div>
                     <div class="axis-input-wrap"><span class="axis-tag tag-y">Y</span><input id="rotY" class="axis-input" type="number" step="5"></div>
                     <div class="axis-input-wrap"><span class="axis-tag tag-z">Z</span><input id="rotZ" class="axis-input" type="number" step="5"></div>
+                  </div>
+                </div>
+                <div class="prop-row" id="pointDirRow">
+                  <label>Apunta hacia</label>
+                  <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap: 3px;">
+                    <button class="context-btn point-dir-btn" data-point-axis="x" data-point-dir="-1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#ff8080;" title="Izquierda (-X)">X−</button>
+                    <button class="context-btn point-dir-btn" data-point-axis="x" data-point-dir="1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#ff8080;" title="Derecha (+X)">X+</button>
+                    <button class="context-btn point-dir-btn" data-point-axis="y" data-point-dir="-1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#8ef09a;" title="Abajo (-Y)">Y−</button>
+                    <button class="context-btn point-dir-btn" data-point-axis="y" data-point-dir="1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#8ef09a;" title="Arriba (+Y)">Y+</button>
+                    <button class="context-btn point-dir-btn" data-point-axis="z" data-point-dir="-1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#80bfff;" title="Atrás (-Z)">Z−</button>
+                    <button class="context-btn point-dir-btn" data-point-axis="z" data-point-dir="1" style="padding:0; min-height:30px; font-size:11px; justify-content:center; color:#80bfff;" title="Adelante (+Z)">Z+</button>
                   </div>
                 </div>
                 <div class="prop-row" id="dimRow">

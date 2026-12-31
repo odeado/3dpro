@@ -162,13 +162,14 @@ const hairRootRadiusInput = document.getElementById('hairRootRadius');
 const hairTipRadiusInput = document.getElementById('hairTipRadius');
 
 // Tab switcher for right inspector panel (mobile) + Blender Properties icon rail
-const propIconRailBtns = document.querySelectorAll('.prop-rail-btn');
+const propIconRailBtns = document.querySelectorAll('.prop-rail-btn[data-prop-cat]');
 const propsPanelEl = document.getElementById('propsPanel');
 const tabAttributesEl = document.getElementById('tabAttributes');
 const tabEnvironmentEl = document.getElementById('tabEnvironment');
 let activePropCategory = 'all';
 
 function setPropCategory(cat) {
+  document.body.classList.remove('panel-list'); // en tablet: deja la lista y muestra propiedades
   activePropCategory = cat || 'all';
   propIconRailBtns.forEach(b => b.classList.toggle('active', b.dataset.propCat === activePropCategory));
   if (activePropCategory === 'environment') {
@@ -2383,6 +2384,8 @@ function updateTransformInputs() {
 
   const locked = isLocked(entry);
   [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].forEach(inp => { if (inp) inp.disabled = locked; });
+
+  syncPointDir(entry, locked);
 
   if (document.activeElement && [posX, posY, posZ, rotX, rotY, rotZ, sizeX, sizeY, sizeZ, floorGapInput].includes(document.activeElement)) {
     return;
@@ -7126,6 +7129,18 @@ tabBtns.forEach(btn => {
   btn.addEventListener('click', () => activateRightMobileTab(btn.dataset.tab));
 });
 
+// --- Tablet: la Colección o las propiedades, cada una a todo el alto ---
+// En pantallas táctiles (sobre 720px) la lista es un cuadrito de la columna.
+// En el PC con mouse el panel sigue partido en dos.
+const isTablet = /Android|iPad/i.test(navigator.userAgent) || window.matchMedia('(pointer: coarse)').matches;
+function syncPanelRail() {
+  document.body.classList.toggle('panel-rail', isTablet && window.innerWidth > 720);
+}
+syncPanelRail();
+window.addEventListener('resize', syncPanelRail);
+document.body.classList.add('panel-list'); // al abrir se ve la lista
+document.getElementById('railListBtn').addEventListener('click', () => document.body.classList.add('panel-list'));
+
 // Resizable splitter between Outliner and Properties
 const panelSplitter = document.getElementById('panelSplitter');
 if (panelSplitter && outlinerPaneEl && rightPanel) {
@@ -9895,6 +9910,16 @@ function separateLooseParts() {
 document.getElementById('menuSeparateBtn').addEventListener('click', separateLooseParts);
 
 // --- Botones "Agregar" ---
+// Curvas: las formas listas van en un solo menú para que la barra quepa en la tablet
+const splineShapeSelect = document.getElementById('splineShapeSelect');
+document.querySelectorAll('.spline-preset-btn').forEach(b => splineShapeSelect.add(new Option(b.textContent, b.dataset.add)));
+splineShapeSelect.addEventListener('change', () => {
+  const add = splineShapeSelect.value;
+  splineShapeSelect.value = '';
+  splineShapeSelect.blur();
+  if (add) document.querySelector(`.spline-preset-btn[data-add="${add}"]`).click();
+});
+
 document.querySelectorAll('.abtn, .spline-preset-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     // La Calcomania no tiene sentido "en blanco" -- pide el archivo PNG de
@@ -11002,9 +11027,16 @@ function updateSplineBar() {
   const byId = id => document.getElementById(id);
   const show = (id, on) => { byId(id).style.display = on ? '' : 'none'; };
   showGuidesState();
-  splinePointCountEl.textContent = editing
+  const splineHelp = editing
     ? (picked ? splineCoords() : 'Arrastra un punto, o toca la línea para agregar uno')
     : (n > 1 ? 'Toca el primer punto para cerrar' : 'Toca: punto recto · Arrastra: curva');
+  if (splinePointCountEl.textContent !== splineHelp) {
+    // las ayudas se van solas; las medidas del punto elegido se quedan
+    splinePointCountEl.classList.remove('se-va');
+    void splinePointCountEl.offsetWidth;
+    splinePointCountEl.textContent = splineHelp;
+    splinePointCountEl.classList.toggle('se-va', !(editing && picked));
+  }
   byId('splineCornerBtn').disabled = !n;
   byId('splineCornerBtn').textContent = picked ? '∟ Recto' : '∟ Todo recto';
   byId('splineSmoothBtn').disabled = !n;
@@ -13200,7 +13232,9 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
       onPick(e.clientX, e.clientY);
       return;
     }
-    handleEditModePick(e.clientX, e.clientY, e.shiftKey);
+    // La cara se elige al soltar y solo si fue un toque: elegirla al apoyar
+    // hacia que girar la camara borrara las caras ya elegidas.
+    tap = { id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, travel: 0, time: e.timeStamp, onGizmo: false, face: true };
     return;
   }
   if (toolMode === 'rig') {
@@ -13231,6 +13265,7 @@ window.addEventListener('pointerup', (e) => {
   const t = tap;
   tap = null;
   if (!isTap(t, e) || (t.onGizmo && altKeyHeld)) return;
+  if (t.face) { if (toolMode === 'edit') handleEditModePick(t.x, t.y); return; }
   if (!fur?.painting()) onPick(t.x, t.y, e, t.onGizmo);
 });
 window.addEventListener('pointercancel', () => { tap = null; snapPaused = false; });
@@ -14240,7 +14275,9 @@ function runEditSubdiv() {
   refreshEditOverlays();
 }
 
-function handleEditModePick(clientX, clientY, isShift) {
+// Cada toque suma la cara (o la quita si ya estaba): en la tablet no hay Shift.
+// Un toque fuera de la pieza suelta todas.
+function handleEditModePick(clientX, clientY) {
   if (editEntryId == null) return false;
   const entry = sceneObjects.get(editEntryId);
   if (!entry || !entry.mesh) return false;
@@ -14250,18 +14287,15 @@ function handleEditModePick(clientX, clientY, isShift) {
   raycaster.setFromCamera(pointer, cam);
   const hits = raycaster.intersectObject(entry.mesh, false);
   if (!hits.length || hits[0].faceIndex == null) {
-    if (!isShift) { editSelectedGroups.clear(); refreshEditOverlays(); }
+    editSelectedGroups.clear();
+    refreshEditOverlays();
     return false;
   }
   if (!editTopo) editTopo = buildFaceGroups(entry.mesh.geometry);
   const gid = editTopo.triToGroup[hits[0].faceIndex];
   if (gid == null || gid < 0) return false;
-  if (isShift) {
-    if (editSelectedGroups.has(gid)) editSelectedGroups.delete(gid);
-    else editSelectedGroups.add(gid);
-  } else {
-    editSelectedGroups = new Set([gid]);
-  }
+  if (editSelectedGroups.has(gid)) editSelectedGroups.delete(gid);
+  else editSelectedGroups.add(gid);
   refreshEditOverlays();
   return true;
 }
@@ -15335,34 +15369,52 @@ function stickerSkinForExport(entry) {
   return { ...stickerSkinCache.get(entry.mesh), rig: skin.rig, matrix: skin.matrix };
 }
 
-// Al reproducir la animacion, como en un editor de video: se baja la nitidez
-// lo que haga falta para que no vaya a saltos. Al parar vuelve entera.
-const PREVIEW = [1, 0.75, 0.55];
-const preview = { on: false, level: 0, last: 0, sum: 0, n: 0 };
+// Al reproducir la animacion se ve a la misma nitidez de siempre. Solo si va a
+// saltos (y bajarla de verdad ayuda) se baja un escalon; despues se recupera.
+const preview = { on: false, level: 0 };
+const viewRatio = () => Math.min(window.devicePixelRatio, 2);
+const previewSteps = () => [viewRatio(), ...[1, 0.75, 0.55].filter(r => r < viewRatio() - 0.01)];
 function setViewRatio(ratio) {
   if (renderer.getPixelRatio() === ratio) return;
   renderer.setPixelRatio(ratio);
   renderer.setSize(wrap.clientWidth, wrap.clientHeight);
 }
+// Se decide con la mediana de 20 cuadros: un tiron suelto no cuenta
+function previewMeasure(ms, now) {
+  const p = preview;
+  if (p.skip > 0) { p.skip--; return; }
+  p.times.push(Math.min(ms, 200));
+  if (p.times.length < 20) return;
+  const median = p.times.sort((a, b) => a - b)[10];
+  p.times = [];
+  if (p.check) { // recien bajada: si no mejoro, el problema no es la nitidez
+    const before = p.check;
+    p.check = 0;
+    if (median > before * 0.85) { p.level--; p.useless = true; p.skip = 3; return; }
+  }
+  p.slow = median > 36 ? p.slow + 1 : 0; // menos de unos 28 cuadros por segundo
+  p.fast = median < 22 ? p.fast + 1 : 0;
+  if (p.slow >= 2 && !p.useless && p.level < previewSteps().length - 1) {
+    p.level++;
+    p.check = median;
+    p.retry = now + p.wait;
+    p.wait *= 2;
+  } else if (p.fast >= 2 && p.level > 0 && now > p.retry) {
+    p.level--;
+  } else return;
+  p.slow = p.fast = 0;
+  p.skip = 3;
+}
 function previewQuality() {
   const playing = !!animation?.playing(), now = performance.now();
   if (!playing) {
-    if (preview.on) { preview.on = false; setViewRatio(Math.min(window.devicePixelRatio, 2)); }
+    if (preview.on) { preview.on = false; setViewRatio(viewRatio()); }
     return;
   }
-  if (!preview.on) Object.assign(preview, { on: true, last: now, sum: 0, n: -4 }); // los primeros cuadros no cuentan
-  else {
-    if (preview.n >= 0) preview.sum += now - preview.last;
-    preview.n++;
-    // menos de unos 28 cuadros por segundo: un escalon mas abajo (se recuerda)
-    if (preview.n === 8) {
-      if (preview.sum / 8 > 36 && preview.level < PREVIEW.length - 1) preview.level++;
-      preview.sum = 0;
-      preview.n = 0;
-    }
-    preview.last = now;
-  }
-  setViewRatio(Math.min(window.devicePixelRatio, PREVIEW[preview.level]));
+  if (!preview.on) Object.assign(preview, { on: true, level: 0, last: now, times: [], skip: 10, slow: 0, fast: 0, check: 0, useless: false, retry: 0, wait: 5000 });
+  else previewMeasure(now - preview.last, now);
+  preview.last = now;
+  setViewRatio(previewSteps()[Math.min(preview.level, previewSteps().length - 1)]);
 }
 
 function animate() {
@@ -16208,6 +16260,7 @@ document.getElementById('hairPlushBtn')?.addEventListener('click', () => {
   if (!section || section.style.display === 'none') { showToast('Primero elige en la lista la pieza que quieres peluda.', 'info'); return; }
   if (rightPanel.classList.contains('collapsed')) toggleSidePanelBtn?.click();
   document.querySelector('.tab-btn[data-tab="tabAttributes"]')?.click();
+  document.body.classList.remove('panel-list');
   section.classList.remove('collapsed');
   section.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
@@ -17274,6 +17327,56 @@ document.querySelectorAll('.exact-nudge-btn').forEach(btn => {
     updateTransformInputs();
     updateHandles(selectedId);
     refreshDependentCloners(entry.id);
+    pushHistory();
+  });
+});
+
+// --- Apunta hacia: la parte de arriba de la pieza mira al eje elegido ---
+// Como "Orientación" en las figuras de Cinema 4D. La pieza gira en su lugar
+// y queda apoyada a la misma altura que tenía.
+const POINT_ANGLES = { // [giro X, giro Z] en grados
+  'x1': [0, -90], 'x-1': [0, 90], 'y1': [0, 0], 'y-1': [180, 0], 'z1': [90, 0], 'z-1': [-90, 0]
+};
+// Luces, cámaras, puertas y ventanas tienen su propia manera de orientarse.
+function canPoint(entry) {
+  return !!entry && !/^(light|camera|opening)/.test(entry.kind);
+}
+function syncPointDir(entry, locked) {
+  const row = document.getElementById('pointDirRow');
+  if (!row) return;
+  row.style.display = canPoint(entry) ? '' : 'none';
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(entry.mesh.getWorldQuaternion(new THREE.Quaternion()));
+  row.querySelectorAll('.point-dir-btn').forEach(btn => {
+    const on = up[btn.dataset.pointAxis] * Number(btn.dataset.pointDir) > 0.999;
+    btn.disabled = locked;
+    btn.style.background = on ? 'var(--accent-bright)' : '';
+    btn.style.fontWeight = on ? '700' : '';
+    btn.style.filter = on ? 'brightness(1.2)' : '';
+  });
+}
+function pointEntry(entry, axis, dir) {
+  const [ax, az] = POINT_ANGLES[axis + dir].map(THREE.MathUtils.degToRad);
+  const mesh = entry.mesh;
+  const before = entryWorldBox(entry);
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(ax, 0, az));
+  if (mesh.parent) q.premultiply(mesh.parent.getWorldQuaternion(new THREE.Quaternion()).invert());
+  mesh.quaternion.copy(q);
+  const after = entryWorldBox(entry);
+  if (before.isEmpty() || after.isEmpty()) return;
+  const a = before.getCenter(new THREE.Vector3());
+  const b = after.getCenter(new THREE.Vector3());
+  moveEntryWorld(entry, a.x - b.x, before.min.y - after.min.y, a.z - b.z);
+}
+document.querySelectorAll('.point-dir-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || isLocked(entry)) return;
+    dropNested(selectionIds()).map(id => sceneObjects.get(id))
+      .filter(e => canPoint(e) && !isLocked(e))
+      .forEach(e => { pointEntry(e, btn.dataset.pointAxis, btn.dataset.pointDir); refreshDependentCloners(e.id); });
+    updateTransformInputs();
+    updateHandles(selectedId);
     pushHistory();
   });
 });

@@ -14,6 +14,10 @@ const cache = new WeakMap();
 
 const inside = (mesh, root) => { for (let m = mesh; m; m = m.parent) if (m === root) return true; return false; };
 const shown = (mesh) => { for (let m = mesh; m; m = m.parent) if (!m.visible) return false; return true; };
+// lo de adentro de un Booleano esta escondido por capas: no cuenta como pieza
+const live = (e) => !!e.mesh?.isMesh && !!e.mesh.geometry?.attributes.position && !SKIP.includes(e.kind) && (e.mesh.layers.mask & 1) !== 0 && shown(e.mesh);
+// pieza que hace de perno: rosca por fuera, herraje o helice
+const boltPiece = (e) => (e.kind === 'thread' && e.primParams?.side !== 'dentro') || e.kind === 'hardware' || !!helix(e);
 
 // Un Tubo (o curva) en helice hecho a mano: da el eje, el paso y el sentido
 function helix(e) {
@@ -60,7 +64,7 @@ function measure(sceneObjects, entry) {
   sceneObjects.forEach((e) => {
     const m = e.mesh;
     if (!m || !m.isMesh || !m.geometry?.attributes.position || SKIP.includes(e.kind)) return;
-    if (inside(m, entry.mesh)) mine.push(e);
+    if (inside(m, entry.mesh)) { if (live(e)) mine.push(e); }
     else if (shown(m)) others.push(m);
   });
   if (!mine.length) return null;
@@ -126,12 +130,21 @@ function measure(sceneObjects, entry) {
   if (main.kind === 'hardware') { dir = -1; headed = true; }
   else if (headed) dir = low > high ? 1 : -1;
   else dir = ahead(hi, 1, low * 0.7) <= ahead(lo, -1, low * 0.7) ? 1 : -1;
+  // sin cabeza y ya metido (o por meter) en un agujero: la punta es la que mira a el
+  const mate = !headed && mine.some(boltPiece) ? mateOf(sceneObjects, entry, axis, origin, Math.max(low, high), (lo + hi) / 2) : null;
+  if (mate) dir = (mate.from + mate.to) / 2 >= (lo + hi) / 2 ? 1 : -1;
   const shaft = Math.max(0.5, dir > 0 ? high : low), head = Math.max(low, high);
   const tip = dir > 0 ? hi : lo;
   let under = dir > 0 ? lo : hi; // donde apoya la cabeza
   if (headed) points.forEach(([s, r]) => { if (r > shaft * 1.25 && s * dir > under * dir) under = s; });
   const length = Math.max(1, Math.abs(tip - under));
-  const gap = headed ? ahead(under, dir, shaft + (head - shaft) * 0.6) : ahead(tip, dir, shaft * 0.7);
+  let gap = headed ? ahead(under, dir, shaft + (head - shaft) * 0.6) : ahead(tip, dir, shaft * 0.7);
+  if (mate) {
+    // entra hasta que la cola queda a ras de la tuerca (o antes, si hay fondo)
+    const face = dir > 0 ? mate.from : mate.to;
+    const room = (face - under) * dir;
+    gap = room > 1 ? Math.min(room, gap > 1 ? gap : Infinity) : 0;
+  }
 
   const p = main.primParams || {};
   let pitch = main.kind === 'thread' ? p.pitch
@@ -146,10 +159,83 @@ function measure(sceneObjects, entry) {
     hand: h ? h.hand : main.kind === 'thread' && p.hand === 'izquierda' ? -1 : 1,
     // separado: avanza desde donde esta hasta apoyar; ya puesto: sale y vuelve
     gap: Number.isFinite(gap) && gap > 1 ? gap : 0,
-    length,
+    length, headed,
     // para calzar: punta, apoyo de la cabeza, radios y con que se lee el hilo
     tip: origin.clone().addScaledVector(axis, tip), under: origin.clone().addScaledVector(axis, under),
     shaft, head, main, coil: h ? coil.e : null, mine
+  };
+}
+
+// El agujero de otra pieza que esta en el mismo eje: entre que caras va
+function mateOf(sceneObjects, entry, axis, origin, radius, middle) {
+  let best = null;
+  sceneObjects.forEach((e) => {
+    if (!live(e) || inside(e.mesh, entry.mesh)) return;
+    e.mesh.updateWorldMatrix(true, false);
+    let from = Infinity, to = -Infinity;
+    holesOf(e.mesh).forEach((h) => {
+      if (Math.abs(h.normal.dot(axis)) < 0.98 || h.radius < radius * 0.7 || h.radius > radius * 1.4) return;
+      const d = h.center.clone().sub(origin), s = d.dot(axis);
+      if (d.addScaledVector(axis, -s).length() > Math.max(1, radius * 0.2)) return;
+      from = Math.min(from, s); to = Math.max(to, s);
+    });
+    const far = Math.abs((from + to) / 2 - middle);
+    if (from <= to && (!best || far < best.far)) best = { from, to, far };
+  });
+  return best;
+}
+
+// La tuerca: lo elegido no tiene perno pero si un agujero con un perno adentro.
+// Ella gira y corre por el perno, que se queda quieto.
+function nutMeasure(sceneObjects, entry) {
+  const mine = [...sceneObjects.values()].filter((e) => e.mesh && inside(e.mesh, entry.mesh) && live(e));
+  if (!mine.length || mine.some(boltPiece)) return null;
+  const holes = [];
+  mine.forEach((e) => { e.mesh.updateWorldMatrix(true, false); holes.push(...holesOf(e.mesh)); });
+  if (!holes.length) return null;
+  let best = null;
+  sceneObjects.forEach((piece) => {
+    if (!live(piece) || inside(piece.mesh, entry.mesh) || !boltPiece(piece)) return;
+    // si el perno es un grupo (cabeza, cuerpo, hilo), se mide el grupo entero
+    let bolt = piece;
+    const up = sceneObjects.get(piece.parentId);
+    if (up?.kind === 'null' && !inside(entry.mesh, up.mesh)) bolt = up;
+    bolt.mesh.updateWorldMatrix(true, true);
+    const b = measure(sceneObjects, bolt);
+    if (!b) return;
+    const fits = holes.some((h) => {
+      if (Math.abs(h.normal.dot(b.axis)) < 0.98 || h.radius < b.shaft * 0.7 || h.radius > b.shaft * 1.4) return false;
+      const d = h.center.clone().sub(b.point);
+      return d.addScaledVector(b.axis, -d.dot(b.axis)).length() < Math.max(1, h.radius * 0.2);
+    });
+    if (!fits) return;
+    const at = (p) => p.clone().sub(b.point).dot(b.axis);
+    let n0 = Infinity, n1 = -Infinity;
+    const v = new THREE.Vector3();
+    mine.forEach((e) => {
+      const pos = e.mesh.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const s = at(v.fromBufferAttribute(pos, i).applyMatrix4(e.mesh.matrixWorld));
+        n0 = Math.min(n0, s); n1 = Math.max(n1, s);
+      }
+    });
+    const under = at(b.under), tip = at(b.tip);
+    const off = Math.max(0, under - n1, n0 - tip); // que tan lejos esta del perno
+    if (!best || off < best.off) best = { off, b, n0, n1, under, tip };
+  });
+  if (!best || best.off > 5) return null;
+  const { b, n0, n1, under, tip } = best;
+  const back = n0 - under, front = tip - n1; // cuanto perno queda a cada lado
+  // con cabeza va hacia ella; sin cabeza, hacia donde queda mas perno
+  const toward = b.headed ? -1 : front >= back ? 1 : -1;
+  const room = toward > 0 ? front : back;
+  const travel = room > 1 ? room : Math.max(1, b.headed ? front : back);
+  return {
+    axis: b.axis.clone().multiplyScalar(room > 1 ? toward : -toward),
+    point: b.point, pitch: b.pitch, hand: b.hand,
+    // si ya esta al final, parte yendo y volviendo desde el otro lado
+    gap: room > 1 ? travel : 0,
+    length: travel
   };
 }
 
@@ -160,7 +246,7 @@ function look(sceneObjects, entry) {
   let c = cache.get(entry);
   const now = performance.now();
   if (!c || c.at !== at || now - c.when > 700) {
-    c = { at, when: now, m: measure(sceneObjects, entry) };
+    c = { at, when: now, m: nutMeasure(sceneObjects, entry) || measure(sceneObjects, entry) };
     cache.set(entry, c);
   }
   return c.m;
@@ -270,6 +356,13 @@ const meshPoints = (e, keep) => {
   return out;
 };
 
+// Se ofrece «Se enrosca» de entrada: una rosca, un perno, o una tuerca puesta en uno
+export function screwable(sceneObjects, entry) {
+  const mine = [...sceneObjects.values()].filter((e) => e.mesh && inside(e.mesh, entry.mesh) && live(e));
+  if (!mine.length || mine.length > 6) return false;
+  return mine.some(boltPiece) || !!nutMeasure(sceneObjects, entry);
+}
+
 // El perno que se mueve: ni la Simetria entera ni la copia, sino el original
 export function screwSource(sceneObjects, entry) {
   if (!entry) return null;
@@ -287,6 +380,7 @@ export function seatScrew(sceneObjects, picked) {
   const entry = screwSource(sceneObjects, picked);
   if (!entry?.mesh) return { ok: false, text: 'Primero toca el perno (o su grupo).' };
   entry.mesh.updateWorldMatrix(true, true);
+  if (nutMeasure(sceneObjects, entry)) return { ok: false, text: 'La tuerca ya está en el perno: elige «Se enrosca» y toca ▶ Ver.' };
   const s = measure(sceneObjects, entry);
   if (!s) return { ok: false, text: 'Primero toca el perno (o su grupo).' };
 
@@ -311,6 +405,11 @@ export function seatScrew(sceneObjects, picked) {
     return { ok: false, text: narrow ? `El agujero más cercano mide ${(narrow.radius * 2).toFixed(1)} mm y el perno ${(s.shaft * 2).toFixed(1)} mm: es muy angosto.` : 'No encontré un agujero redondo cerca para este perno.' };
   }
 
+  // sin cabeza da lo mismo que punta: entra la que ya mira al agujero
+  if (!s.headed && best.center.clone().sub(middle).dot(s.axis) < 0) {
+    s.axis.negate();
+    [s.tip, s.under] = [s.under, s.tip];
+  }
   // derecho: la punta mirando hacia adentro; centrado: a 2 mm de la cara
   const into = best.normal.clone().negate();
   const turn = new THREE.Quaternion().setFromUnitVectors(s.axis, into);

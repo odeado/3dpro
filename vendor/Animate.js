@@ -1,5 +1,5 @@
 import * as THREE from './three.module.js';
-import { screwMatrix, seatScrew } from './Screw.js';
+import { screwMatrix, seatScrew, screwable } from './Screw.js';
 import { buildTrain, gearMatrix, isGear, teethOf, worldAxis, gearCenter, addNext, joinNearest } from './Gears.js';
 
 // ANIMAR: linea de tiempo abajo y guia del salto.
@@ -888,7 +888,7 @@ export function createAnimator(app) {
       const anim = e.anim || (e.anim = { keys: [] });
       anim.len = len;
       // si la figura ya avanza, la rueda rueda con ella
-      anim.spin = { mode: e.parentId != null && hasMotion(rootOf(e).anim) ? 'roll' : 'spin', speed: 1, dir: 1, axis: 'auto', g };
+      anim.spin = { mode: e.parentId != null && hasMotion(rootOf(e).anim) ? 'roll' : screwable(app.sceneObjects, e) ? 'screw' : 'spin', speed: 1, dir: 1, axis: 'auto', g };
     });
     app.save();
     sync();
