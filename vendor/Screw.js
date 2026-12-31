@@ -138,13 +138,22 @@ function measure(sceneObjects, entry) {
   let under = dir > 0 ? lo : hi; // donde apoya la cabeza
   if (headed) points.forEach(([s, r]) => { if (r > shaft * 1.25 && s * dir > under * dir) under = s; });
   const length = Math.max(1, Math.abs(tip - under));
-  let gap = headed ? ahead(under, dir, shaft + (head - shaft) * 0.6) : ahead(tip, dir, shaft * 0.7);
+  // con cabeza: el tope es donde de verdad choca (puede ser una helice, no un disco)
+  const wide = headed ? profile(mine, origin, axis, shaft * 1.15) : [];
+  let gap = headed ? contact(wide, origin, axis, dir, others) : ahead(tip, dir, shaft * 0.7);
+  const hole = mate || mateOf(sceneObjects, entry, axis, origin, shaft, (lo + hi) / 2);
   if (mate) {
     // entra hasta que la cola queda a ras de la tuerca (o antes, si hay fondo)
     const face = dir > 0 ? mate.from : mate.to;
     const room = (face - under) * dir;
     gap = room > 1 ? Math.min(room, gap > 1 ? gap : Infinity) : 0;
   }
+  // Animar: avanza una sola vez y se queda; 'fwd' hasta el tope, 'back' al reves
+  const fwd = Number.isFinite(gap) ? (gap > 1 ? gap : 0) : length;
+  // al reves: hasta que la punta sale del agujero (o hasta que algo la frene atras)
+  const inHole = hole ? (tip - (dir > 0 ? hole.from : hole.to)) * dir : 0;
+  let back = inHole > 0 ? inHole + 1 : length;
+  if (headed) { const stop = contact(wide, origin, axis, -dir, others); if (stop < back) back = Math.max(0, stop); }
 
   const p = main.primParams || {};
   let pitch = main.kind === 'thread' ? p.pitch
@@ -159,11 +168,62 @@ function measure(sceneObjects, entry) {
     hand: h ? h.hand : main.kind === 'thread' && p.hand === 'izquierda' ? -1 : 1,
     // separado: avanza desde donde esta hasta apoyar; ya puesto: sale y vuelve
     gap: Number.isFinite(gap) && gap > 1 ? gap : 0,
-    length, headed,
+    length, headed, fwd, back, inHole: !!hole,
     // para calzar: punta, apoyo de la cabeza, radios y con que se lee el hilo
     tip: origin.clone().addScaledVector(axis, tip), under: origin.clone().addScaledVector(axis, under),
     shaft, head, main, coil: h ? coil.e : null, mine
   };
+}
+
+// Contorno de lo que sobresale: por cada radio, el punto mas adelantado hacia cada lado
+function profile(pieces, origin, axis, from) {
+  const all = [], p = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], v = new THREE.Vector3();
+  const add = (w) => {
+    v.copy(w).sub(origin);
+    const s = v.dot(axis), r = Math.sqrt(Math.max(0, v.lengthSq() - s * s));
+    if (r > from) all.push([r, s]);
+  };
+  pieces.forEach((e) => {
+    const pos = e.mesh.geometry.attributes.position, index = e.mesh.geometry.index;
+    const count = index ? index.count : pos.count;
+    const mid = new THREE.Vector3();
+    for (let t = 0; t + 2 < count; t += 3) {
+      for (let k = 0; k < 3; k++) p[k].fromBufferAttribute(pos, index ? index.getX(t + k) : t + k).applyMatrix4(e.mesh.matrixWorld);
+      p.forEach(add);
+      for (let k = 0; k < 3; k++) add(mid.addVectors(p[k], p[(k + 1) % 3]).multiplyScalar(0.5));
+      add(mid.addVectors(p[0], p[1]).add(p[2]).divideScalar(3));
+    }
+  });
+  return all;
+}
+
+// Cuanto puede correr ese contorno hacia 'dir' antes de tocar algo. Gira mientras
+// avanza, asi que se prueba cada radio en toda la vuelta.
+function contact(points, origin, axis, dir, others) {
+  if (!points.length) return Infinity;
+  const max = points.reduce((m, [r]) => Math.max(m, r), 0), min = points.reduce((m, [r]) => Math.min(m, r), max);
+  const step = Math.max(0.5, (max - min) / 24), bins = new Map();
+  points.forEach(([r, s]) => {
+    const k = Math.floor((r - min) / step), old = bins.get(k);
+    if (!old || s * dir > old[1] * dir) bins.set(k, [r, s]);
+  });
+  const ray = new THREE.Raycaster();
+  ray.layers.set(0);
+  const side = new THREE.Vector3(Math.abs(axis.x) < 0.9 ? 1 : 0, Math.abs(axis.x) < 0.9 ? 0 : 1, 0).cross(axis).normalize();
+  const to = axis.clone().multiplyScalar(dir), from = new THREE.Vector3(), out = new THREE.Vector3();
+  let best = Infinity;
+  bins.forEach(([r, s]) => {
+    for (let i = 0; i < 24; i++) {
+      out.copy(side).applyAxisAngle(axis, (i / 24) * Math.PI * 2);
+      from.copy(origin).addScaledVector(axis, s - dir * 0.5).addScaledVector(out, r - 0.05);
+      ray.set(from, to);
+      for (const m of others) {
+        const hit = ray.intersectObject(m, false)[0];
+        if (hit) best = Math.min(best, hit.distance - 0.5);
+      }
+    }
+  });
+  return best;
 }
 
 // El agujero de otra pieza que esta en el mismo eje: entre que caras va
@@ -231,6 +291,7 @@ function nutMeasure(sceneObjects, entry) {
   const room = toward > 0 ? front : back;
   const travel = room > 1 ? room : Math.max(1, b.headed ? front : back);
   return {
+    ahead: b.axis.clone().multiplyScalar(toward), fwd: room > 1 ? room : 0, back: Math.max(0, (toward > 0 ? n1 - under : tip - n0) + 1), inHole: true,
     axis: b.axis.clone().multiplyScalar(room > 1 ? toward : -toward),
     point: b.point, pitch: b.pitch, hand: b.hand,
     // si ya esta al final, parte yendo y volviendo desde el otro lado
@@ -239,17 +300,35 @@ function nutMeasure(sceneObjects, entry) {
   };
 }
 
-// Medir cuesta (rayos contra la escena): se guarda un rato
+// Medir cuesta (rayos contra la escena): se guarda mientras nada cambie
 function look(sceneObjects, entry) {
   entry.mesh.updateWorldMatrix(true, false);
   const at = entry.mesh.matrixWorld.elements.map((n) => n.toFixed(2)).join();
+  let around = '';
+  sceneObjects.forEach((e) => {
+    if (!live(e) || inside(e.mesh, entry.mesh)) return;
+    e.mesh.updateWorldMatrix(true, false);
+    around += e.mesh.geometry.uuid + e.mesh.geometry.attributes.position.version + e.mesh.matrixWorld.elements.map((n) => n.toFixed(1)).join();
+  });
   let c = cache.get(entry);
   const now = performance.now();
-  if (!c || c.at !== at || now - c.when > 700) {
-    c = { at, when: now, m: nutMeasure(sceneObjects, entry) || measure(sceneObjects, entry) };
+  if (!c || c.at !== at || (c.around !== around && now - c.when > 700)) {
+    c = { at, around, when: now, m: nutMeasure(sceneObjects, entry) || measure(sceneObjects, entry) };
     cache.set(entry, c);
   }
   return c.m;
+}
+
+// Animar: cuanto corre y cuantos segundos tarda (una sola vez, hasta el tope)
+function run(s, opts) {
+  const pitch = opts.paso > 0 ? opts.paso : s.pitch;
+  const travel = opts.reco > 0 ? opts.reco : opts.rev ? s.back : s.fwd;
+  return { pitch, travel, go: travel / pitch / Math.max(0.1, opts.rv || 1.5) };
+}
+
+export function screwTime(sceneObjects, entry, opts) {
+  const s = look(sceneObjects, entry);
+  return s ? run(s, opts).go : 0;
 }
 
 // t = segundos desde que empezo. opts: paso y reco en mm (0 = solos), rv = vueltas por segundo
@@ -260,6 +339,18 @@ export function screwMatrix(sceneObjects, entry, t, opts = {}, source = null) {
   // un espejo tiene el hilo al reves
   const hand = like ? like.hand * (mirrored(sceneObjects, entry) !== mirrored(sceneObjects, source) ? -1 : 1) : s.hand;
   if (like) s.pitch = like.pitch;
+  const turnAbout = (axis, d, pitch) => {
+    const q = new THREE.Quaternion().setFromAxisAngle(axis, (hand * Math.PI * 2 * d) / pitch);
+    const p = s.point;
+    return new THREE.Matrix4().makeTranslation(p.x + axis.x * d, p.y + axis.y * d, p.z + axis.z * d)
+      .multiply(new THREE.Matrix4().makeRotationFromQuaternion(q))
+      .multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+  };
+  if (opts.once) {
+    const r = run(s, opts);
+    const f = r.go > 0 ? Math.min(1, t / r.go) : 0;
+    return turnAbout(s.ahead || s.axis, (opts.rev ? -1 : 1) * r.travel * f, r.pitch);
+  }
   const pitch = opts.paso > 0 ? opts.paso : s.pitch;
   const travel = opts.reco > 0 ? opts.reco : s.gap || s.length;
   const from = s.gap ? 0 : -travel;
@@ -268,11 +359,7 @@ export function screwMatrix(sceneObjects, entry, t, opts = {}, source = null) {
   const f = u < go ? u / go : u < go + WAIT ? 1 : u < 2 * go + WAIT ? 1 - (u - go - WAIT) / go : 0;
   const d = from + travel * f;
   // hilo derecho: al girar en el sentido del avance, entra
-  const q = new THREE.Quaternion().setFromAxisAngle(s.axis, (hand * Math.PI * 2 * d) / pitch);
-  const p = s.point;
-  return new THREE.Matrix4().makeTranslation(p.x + s.axis.x * d, p.y + s.axis.y * d, p.z + s.axis.z * d)
-    .multiply(new THREE.Matrix4().makeRotationFromQuaternion(q))
-    .multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+  return turnAbout(s.axis, d, pitch);
 }
 
 // ---------------- calzar en el agujero mas cercano ----------------
@@ -361,6 +448,24 @@ export function screwable(sceneObjects, entry) {
   const mine = [...sceneObjects.values()].filter((e) => e.mesh && inside(e.mesh, entry.mesh) && live(e));
   if (!mine.length || mine.length > 6) return false;
   return mine.some(boltPiece) || !!nutMeasure(sceneObjects, entry);
+}
+
+// Un grupo que trae el perno y ademas la tuerca: el que gira es el perno
+export function boltInside(sceneObjects, entry) {
+  if (entry?.kind !== 'null') return null;
+  const parts = [...sceneObjects.values()].filter((e) => e.parentId === entry.id).map((child) => {
+    const pieces = [...sceneObjects.values()].filter((e) => e.mesh && inside(e.mesh, child.mesh) && live(e));
+    return { child, pieces, bolt: pieces.some(boltPiece) };
+  });
+  const bolts = parts.filter((p) => p.bolt);
+  if (bolts.length !== 1) return null;
+  const nut = parts.some((p) => !p.bolt && p.pieces.some((e) => { e.mesh.updateWorldMatrix(true, false); return holesOf(e.mesh).length; }));
+  return nut ? bolts[0].child : null;
+}
+
+// Ya esta puesto en su agujero (perno) o en su perno (tuerca)?
+export function screwedIn(sceneObjects, entry) {
+  return !!look(sceneObjects, entry)?.inHole;
 }
 
 // El perno que se mueve: ni la Simetria entera ni la copia, sino el original
