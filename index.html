@@ -181,6 +181,13 @@
   }
   #editDragBox { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 30; display: none; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: rgba(28,28,28,0.92); border: 1px solid #b87624; color: #ffd08a; font-size: 13px; white-space: nowrap; max-width: calc(100% - 16px); }
   #editRow .context-btn.active { background: #ffb347 !important; border-color: #ffd08a !important; color: #1b1b1b !important; }
+  #editPickTabs { display: inline-flex; border: 1px solid #3c3c3c; border-radius: 5px; overflow: hidden; margin-right: 4px; }
+  #editPickTabs .context-btn { border: none; border-radius: 0; border-right: 1px solid #3c3c3c; padding: 4px 8px; background: #1e2024; }
+  #editPickTabs .context-btn:last-child { border-right: none; }
+  #editPickTabs .context-btn.active { background: #0ea5c6 !important; border-color: #38d6f5 !important; color: #07161b !important; font-weight: 600; }
+  #editDragBox .eje { display: inline-flex; gap: 3px; }
+  #editDragBox .eje button { padding: 3px 7px; border-radius: 4px; border: 1px solid #555; background: #222; color: #ddd; font-size: 11px; cursor: pointer; }
+  #editDragBox .eje button.on { background: #ffb347; border-color: #ffd08a; color: #1b1b1b; font-weight: 600; }
   #editDragBox input { width: 72px; font-size: 14px; padding: 4px 6px; border-radius: 4px; border: 1px solid #555; background: #1b1b1b; color: #fff; }
   .context-slider { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
   .context-slider input[type="range"] { width: 66px; cursor: pointer; accent-color: var(--accent); }
@@ -1286,17 +1293,23 @@
       </div>
 
       <div id="editRow" class="context-group" style="display:none; flex-wrap:wrap;">
-        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Tocalo y arrastrá: la cara sale siguiendo el lápiz (E)">Extruir</button>
-        <button id="editMoveBtn" class="context-btn" title="Tocalo y arrastrá para mover las caras (M)">Mover</button>
-        <button id="editSizeBtn" class="context-btn" title="Tocalo y arrastrá para achicar o agrandar las caras (T)">Tamaño</button>
-        <button id="editInsetBtn" class="context-btn" title="Crear marco interior (I)">Inset (I)</button>
-        <button id="editScaleDownBtn" class="context-btn" title="Achicar cara">Esc−</button>
-        <button id="editScaleUpBtn" class="context-btn" title="Agrandar cara">Esc+</button>
-        <button id="editPushInBtn" class="context-btn" title="Empujar hacia adentro">−N</button>
-        <button id="editPushOutBtn" class="context-btn" title="Sacar hacia afuera">+N</button>
-        <button id="editSubdivBtn" class="context-btn" style="background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Suavizar y subdividir la malla">Subdividir</button>
-        <button id="editDeleteFaceBtn" class="context-btn btn-danger" title="Borrar caras seleccionadas">Borrar</button>
+        <div id="editPickTabs" role="group" aria-label="Modo de selección">
+          <button id="editModePointBtn" class="context-btn" data-pick="point" title="Puntos / Vértices (1)">● Puntos</button>
+          <button id="editModeEdgeBtn" class="context-btn" data-pick="edge" title="Bordes / Aristas (2)">╱ Bordes</button>
+          <button id="editModeFaceBtn" class="context-btn active" data-pick="face" title="Caras / Polígonos (3)">▢ Caras</button>
+        </div>
+        <button id="editMoveBtn" class="context-btn" title="Mover selección (G)">Mover (G)</button>
+        <button id="editRotateBtn" class="context-btn" title="Rotar selección (R)">Rotar (R)</button>
+        <button id="editSizeBtn" class="context-btn" title="Escalar selección (S)">Escalar (S)</button>
+        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Extruir caras seleccionadas (E)">Extruir (E)</button>
+        <button id="editInsetBtn" class="context-btn" title="Marco interior interactivo (I)">Inset (I)</button>
+        <button id="editCutBtn" class="context-btn" title="Cortar anillo / Loop Cut (Ctrl+R · Rueda = cantidad)">Cortar (Ctrl+R)</button>
+        <button id="editLoopBtn" class="context-btn" title="Seleccionar vuelta entera (Alt+Clic / L)">Vuelta (L)</button>
+        <button id="editPaintBtn" class="context-btn" title="Selección con brocha">Brocha</button>
+        <button id="editSubdivBtn" class="context-btn" style="background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Aplicar subdivisión Catmull-Clark">Subdividir</button>
+        <button id="editDeleteFaceBtn" class="context-btn btn-danger" title="Borrar caras seleccionadas (Supr)">Borrar</button>
         <label class="context-slider" style="margin-left:2px;"><input id="editSymX" type="checkbox" checked> Simetría X</label>
+        <label class="context-slider" title="Vista previa suavizada en vivo (Subsurf)"><input id="editSmooth" type="checkbox"> Ver suave</label>
         <span id="editSelCount" style="color:#ffbe6b; font-size:11px;">0 caras</span>
         <button id="editExitBtn" class="context-btn" title="Volver a Objeto (Tab)">Listo (Tab)</button>
       </div>

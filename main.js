@@ -58,7 +58,7 @@ import {
   buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
-import { vertexKey, edgeId, meshSurface, faceRing, edgeLoop, loopCut, mirrorEdge, transformVertices, smoothQuads } from './vendor/EditTools.js';
+import { vertexKey, edgeId, meshSurface, faceRing, edgeLoop, loopCut, loopCutMulti, loopCutPreviewLines, mirrorEdge, transformVertices, smoothQuads } from './vendor/EditTools.js';
 import {
   MOVES, MY_MOVE, clipFrames, moveDuration, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
@@ -379,8 +379,18 @@ const centerLines = createGuideLines(scene); // guías de centro (como InDesign)
 transform.size = 1.3;
 const transformHelper = transform.getHelper ? transform.getHelper() : transform;
 scene.add(transformHelper);
+const editGizmoAnchor = new THREE.Object3D();
+editGizmoAnchor.userData.isEditorOverlay = true;
+scene.add(editGizmoAnchor);
+let editGizmoMode = 'translate';
+let editGizmoDrag = null;
 transform.addEventListener('dragging-changed', (e) => {
   orbit.enabled = !e.value;
+  if (toolMode === 'edit') {
+    if (e.value) onEditGizmoStart();
+    else onEditGizmoEnd();
+    return;
+  }
   if (!e.value) pushHistory(); // se soltó el gizmo: guardar el estado nuevo para poder deshacerlo
 });
 
@@ -722,7 +732,7 @@ const PRIM_SPECS = {
     fields: []
   },
   cube: {
-    defaults: { segX: 12, segY: 12, segZ: 12 },
+    defaults: { segX: 1, segY: 1, segZ: 1 },
     build: (p) => new THREE.BoxGeometry(66, 66, 66, p.segX, p.segY, p.segZ),
     fields: [
       { key: 'segX', label: 'Segmentos X', min: 1, max: 32, step: 1 },
@@ -740,23 +750,25 @@ const PRIM_SPECS = {
     ]
   },
   cylinder: {
-    defaults: { radiusTop: 36, radiusBottom: 36, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    defaults: { radiusTop: 36, radiusBottom: 36, height: 78, radialSegs: 24, heightSegs: 1, openEnded: false },
     build: (p) => new THREE.CylinderGeometry(p.radiusTop, p.radiusBottom, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
     fields: [
       { key: 'radiusTop', label: 'Radio Sup. (mm)', min: 0, max: 200, step: 1 },
       { key: 'radiusBottom', label: 'Radio Inf. (mm)', min: 0, max: 200, step: 1 },
       { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
       { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'heightSegs', label: 'Seg. Altura', min: 1, max: 32, step: 1 },
       { key: 'openEnded', label: 'Hueco (sin tapas)', type: 'checkbox' }
     ]
   },
   cone: {
-    defaults: { radius: 42, height: 78, radialSegs: 32, heightSegs: 16, openEnded: false },
+    defaults: { radius: 42, height: 78, radialSegs: 24, heightSegs: 1, openEnded: false },
     build: (p) => new THREE.ConeGeometry(p.radius, p.height, p.radialSegs, p.heightSegs, !!p.openEnded),
     fields: [
       { key: 'radius', label: 'Radio (mm)', min: 2, max: 200, step: 1 },
       { key: 'height', label: 'Altura (mm)', min: 2, max: 300, step: 1 },
       { key: 'radialSegs', label: 'Seg. Radiales', min: 3, max: 64, step: 1 },
+      { key: 'heightSegs', label: 'Seg. Altura', min: 1, max: 32, step: 1 },
       { key: 'openEnded', label: 'Sin base', type: 'checkbox' }
     ]
   },
@@ -771,7 +783,7 @@ const PRIM_SPECS = {
     ]
   },
   plane: {
-    defaults: { segW: 24, segH: 24 },
+    defaults: { segW: 1, segH: 1 },
     build: (p) => new THREE.PlaneGeometry(90, 90, p.segW, p.segH),
     fields: [
       { key: 'segW', label: 'Subdiv. X', min: 1, max: 64, step: 1 },
@@ -2503,6 +2515,7 @@ function updateTransformInputs() {
 
 transform.addEventListener('objectChange', () => {
   if (toolMode === 'rig') { onRigGizmoChange(); return; }
+  if (toolMode === 'edit') { onEditGizmoChange(); return; }
   if (snapEnabled && selectedId != null) {
     applyLiveFurnitureSnap(selectedId);
   }
@@ -2556,6 +2569,14 @@ function rebuildSplinePresetGeometry(entry) {
   updateTransformInputs();
   updateHandles(entry.id);
   refreshDependentCloners(entry.id);
+  if (toolMode === 'edit' && entry.id === editEntryId) {
+    editSelectedGroups = new Set();
+    editPicked = new Set();
+    editPointer = null;
+    clearEditHover();
+    if (transform.object === editGizmoAnchor) transform.detach();
+    refreshEditOverlays();
+  }
 }
 
 function renderParamFields(fields, getParams, onChange) {
@@ -2647,6 +2668,14 @@ function rebuildPrimitiveGeometry(entry) {
     if (p && p.clonerMode) updateClonerLive(p);
   }
   refreshDependentCloners(entry.id);
+  if (toolMode === 'edit' && entry.id === editEntryId) {
+    editSelectedGroups = new Set();
+    editPicked = new Set();
+    editPointer = null;
+    clearEditHover();
+    if (transform.object === editGizmoAnchor) transform.detach();
+    refreshEditOverlays();
+  }
 }
 
 function renderPrimParamsSection(entry) {
@@ -5337,7 +5366,7 @@ function hideHudBadge(key) {
 }
 
 transform.addEventListener('dragging-changed', (e) => {
-  if (toolMode === 'rig') return; // el gizmo esta girando un hueso, no la figura
+  if (toolMode === 'rig' || toolMode === 'edit') return; // el gizmo esta moviendo un hueso o sub-elementos
   orbit.enabled = !e.value;
   if (e.value) {
     if (altKeyHeld && selectedId != null && toolMode === 'translate') {
@@ -5369,7 +5398,7 @@ transform.addEventListener('dragging-changed', (e) => {
 
 // Medición de separación en vivo durante el desplazamiento (Regla estilo Moblo 3D)
 transform.addEventListener('objectChange', () => {
-  if (selectedId == null || toolMode === 'rig') return;
+  if (selectedId == null || toolMode === 'rig' || toolMode === 'edit') return;
   const entry = sceneObjects.get(selectedId);
   if (!entry) return;
 
@@ -8928,6 +8957,7 @@ window.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey) {
     if (key === 'z') { e.preventDefault(); undoBtn.click(); return; }
     if (key === 'y') { e.preventDefault(); redoBtn.click(); return; }
+    if (toolMode === 'edit' && key === 'r') { e.preventDefault(); toggleEditArm('cut'); return; }
     if (key === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSelection(); else groupSelection(); return; }
     if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('back'); return; }
     if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('left'); return; }
@@ -8964,10 +8994,49 @@ window.addEventListener('keydown', (e) => {
   }
   if (key === 'n') { e.preventDefault(); toggleSidePanelBtn.click(); return; }
   if (key === 'q') { e.preventDefault(); fourViewBtn.click(); return; }
-  if (key === '1' || e.code === 'Numpad1') { e.preventDefault(); switchCameraPreset('front'); return; }
-  if (key === '3' || e.code === 'Numpad3') { e.preventDefault(); switchCameraPreset('right'); return; }
+  if (key === '1' || e.code === 'Numpad1') {
+    e.preventDefault();
+    if (toolMode === 'edit' && !e.code.startsWith('Numpad')) { setEditPickKind('point'); return; }
+    switchCameraPreset('front'); return;
+  }
+  if (key === '2' && toolMode === 'edit' && !e.code.startsWith('Numpad')) {
+    e.preventDefault();
+    setEditPickKind('edge'); return;
+  }
+  if (key === '3' || e.code === 'Numpad3') {
+    e.preventDefault();
+    if (toolMode === 'edit' && !e.code.startsWith('Numpad')) { setEditPickKind('face'); return; }
+    switchCameraPreset('right'); return;
+  }
   if (key === '7' || e.code === 'Numpad7') { e.preventDefault(); switchCameraPreset('top'); return; }
   if (key === '5' || key === '0' || e.code === 'Numpad5' || e.code === 'Numpad0') { e.preventDefault(); switchCameraPreset('perspective'); return; }
+
+  if (toolMode === 'edit') {
+    if (e.key === 'Tab') { e.preventDefault(); setMode(lastObjectTransformMode); return; }
+    if ((key === 'x' || key === 'y' || key === 'z') && (editDrag || editArmed === 'move' || editArmed === 'size' || editArmed === 'rotate')) {
+      e.preventDefault();
+      editAxis = editAxis === key ? '' : key;
+      if (editDrag) editDrag.axis = editAxis;
+      [...editDragAxes.children].forEach(b => b.classList.toggle('on', b.dataset.eje === editAxis));
+      if (editDrag && editDrag.started) previewEditDrag();
+      else if (editArmed) showEditDragBox(`${EDIT_OPS[editArmed].name}: ${editAxis ? 'eje ' + editAxis.toUpperCase() : 'libre'}`, null, '', true);
+      return;
+    }
+    if (key === 'g') { e.preventDefault(); editGizmoMode = 'translate'; syncEditGizmo(); if (editCount()) toggleEditArm('move'); return; }
+    if (key === 'r') { e.preventDefault(); editGizmoMode = 'rotate'; syncEditGizmo(); if (editCount()) toggleEditArm('rotate'); return; }
+    if (key === 's') { e.preventDefault(); editGizmoMode = 'scale'; syncEditGizmo(); if (editCount()) toggleEditArm('size'); return; }
+    if (key === 'e') { e.preventDefault(); toggleEditArm('extrude'); return; }
+    if (key === 'i') { e.preventDefault(); toggleEditArm('inset'); return; }
+    if (key === 'c' || key === 'k') { e.preventDefault(); toggleEditArm('cut'); return; }
+    if (key === 'l') { e.preventDefault(); selectEditLoop(); return; }
+    if (key === 'a' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleSelectAllEdit(); return; }
+    if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); return; }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (editSelectedGroups.size > 0) { e.preventDefault(); runEditDelete(); }
+      return;
+    }
+    return;
+  }
 
   if (key === 'g') { e.preventDefault(); setMode('translate'); }
   else if (key === 'r') { e.preventDefault(); setMode('rotate'); }
@@ -8976,17 +9045,9 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     setMode(toolMode === 'edit' ? lastObjectTransformMode : 'edit');
   }
-  else if (toolMode === 'edit' && key === 'e') { e.preventDefault(); toggleEditArm('extrude'); }
-  else if (toolMode === 'edit' && key === 'm') { e.preventDefault(); toggleEditArm('move'); }
-  else if (toolMode === 'edit' && key === 't') { e.preventDefault(); toggleEditArm('size'); }
-  else if (toolMode === 'edit' && key === 'c') { e.preventDefault(); toggleEditArm('cut'); }
-  else if (toolMode === 'edit' && key === 'i') { e.preventDefault(); runEditInset(); }
   else if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); }
   else if (e.key === 'Delete' || e.key === 'Backspace') {
-    if (toolMode === 'edit' && editSelectedGroups.size > 0) {
-      e.preventDefault();
-      runEditDelete();
-    } else if (selectedId != null) {
+    if (selectedId != null) {
       e.preventDefault();
       deleteSelection();
     }
@@ -12145,6 +12206,14 @@ quickDepthInput.addEventListener('scrub', () => {
   if (!entry || entry.kind !== 'extrude' || !(mm > 0)) return;
   applyExtrude(entry, mm);
   refreshDependentCloners(entry.id);
+  if (toolMode === 'edit' && entry.id === editEntryId) {
+    editSelectedGroups = new Set();
+    editPicked = new Set();
+    editPointer = null;
+    clearEditHover();
+    if (transform.object === editGizmoAnchor) transform.detach();
+    refreshEditOverlays();
+  }
 });
 cornerRadiusNum.addEventListener('scrub', () => {
   setCornerRadius(parseFloat(cornerRadiusNum.value) * (displayUnit === 'cm' ? 10 : 1));
@@ -13326,7 +13395,7 @@ window.addEventListener('pointerup', (e) => {
   const t = tap;
   tap = null;
   if (!isTap(t, e) || (t.onGizmo && altKeyHeld)) return;
-  if (t.face) { if (toolMode === 'edit') handleEditModePick(t.x, t.y); return; }
+  if (t.face) { if (toolMode === 'edit') handleEditModePick(t.x, t.y, e); return; }
   if (!fur?.painting()) onPick(t.x, t.y, e, t.onGizmo);
 });
 window.addEventListener('pointercancel', () => { tap = null; snapPaused = false; });
@@ -14150,8 +14219,12 @@ document.getElementById('monoGuideClose').addEventListener('click', () => showMo
 const editRow = document.getElementById('editRow');
 const editExtrudeBtn = document.getElementById('editExtrudeBtn');
 const editMoveBtn = document.getElementById('editMoveBtn');
+const editRotateBtn = document.getElementById('editRotateBtn');
 const editSizeBtn = document.getElementById('editSizeBtn');
 const editInsetBtn = document.getElementById('editInsetBtn');
+const editModePointBtn = document.getElementById('editModePointBtn');
+const editModeEdgeBtn = document.getElementById('editModeEdgeBtn');
+const editModeFaceBtn = document.getElementById('editModeFaceBtn');
 const editPickMode = document.getElementById('editPickMode');
 const editPaintBtn = document.getElementById('editPaintBtn');
 const editLoopBtn = document.getElementById('editLoopBtn');
@@ -14169,11 +14242,26 @@ let editSelectedGroups = new Set();
 let editWireMesh = null;
 let editHighlightMesh = null;
 let editBorderMesh = null;
+let editHoverMesh = null;
+let editCutCount = 1;
+let editLastHoverPt = null;
 let editPickKind = 'face';     // 'face' | 'edge' | 'point'
 let editPicked = new Set();    // bordes (id) o puntos (clave) elegidos
 let editPointer = null;        // lo ultimo tocado, para "Vuelta"
 let editSmoothMesh = null;
 let editSurface = null;
+
+function clearEditHover() {
+  if (!editHoverMesh) return;
+  editHoverMesh.removeFromParent();
+  editHoverMesh.traverse?.(o => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) o.material.dispose();
+  });
+  if (editHoverMesh.geometry) editHoverMesh.geometry.dispose();
+  if (editHoverMesh.material) editHoverMesh.material.dispose();
+  editHoverMesh = null;
+}
 
 function clearEditSmooth() {
   if (!editSmoothMesh) return;
@@ -14186,6 +14274,7 @@ function clearEditSmooth() {
 
 function clearEditOverlays() {
   clearEditSmooth();
+  clearEditHover();
   if (editWireMesh) {
     editWireMesh.removeFromParent();
     if (editWireMesh.geometry) editWireMesh.geometry.dispose();
@@ -14213,11 +14302,19 @@ function updateEditSelLabel() {
   editSelCount.textContent = `${n} ${n === 1 ? one : many}`;
 }
 
-function refreshEditOverlays() {
+function refreshEditOverlays(updateGizmo = true) {
   clearEditOverlays();
-  if (toolMode !== 'edit' || editEntryId == null) { updateEditSelLabel(); return; }
+  if (toolMode !== 'edit' || editEntryId == null) {
+    if (updateGizmo && transform.object === editGizmoAnchor) transform.detach();
+    updateEditSelLabel();
+    return;
+  }
   const entry = sceneObjects.get(editEntryId);
-  if (!entry || !entry.mesh || !entry.mesh.geometry) { updateEditSelLabel(); return; }
+  if (!entry || !entry.mesh || !entry.mesh.geometry) {
+    if (updateGizmo && transform.object === editGizmoAnchor) transform.detach();
+    updateEditSelLabel();
+    return;
+  }
 
   editTopo = buildFaceGroups(entry.mesh.geometry);
   editSurface = null;
@@ -14275,6 +14372,149 @@ function refreshEditOverlays() {
     entry.mesh.add(editBorderMesh);
   }
   updateEditSelLabel();
+  if (updateGizmo) syncEditGizmo();
+}
+
+function getEditSelectionCenterLocal(entry) {
+  if (!entry || !editTopo) return null;
+  const set = editSet();
+  if (!set.size) return null;
+  const at = new Map();
+  editTopo.tris.forEach(tr => tr.keys.forEach((k, i) => { if (!at.has(k)) at.set(k, tr.verts[i]); }));
+  const keys = new Set();
+  if (editPickKind === 'face') {
+    set.forEach(gid => {
+      const g = editTopo.groups[gid];
+      if (g) g.tris.forEach(ti => editTopo.tris[ti].keys.forEach(k => keys.add(k)));
+    });
+  } else {
+    set.forEach(id => id.split('|').forEach(k => keys.add(k)));
+  }
+  if (!keys.size) return null;
+  const box = new THREE.Box3();
+  keys.forEach(k => { const v = at.get(k); if (v) box.expandByPoint(v); });
+  return box.isEmpty() ? null : box.getCenter(new THREE.Vector3());
+}
+
+function syncEditGizmo() {
+  if (toolMode !== 'edit' || editEntryId == null || editArmed || editDrag || editGizmoDrag) {
+    if (transform.object === editGizmoAnchor) transform.detach();
+    return;
+  }
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !editCount()) {
+    if (transform.object === editGizmoAnchor) transform.detach();
+    return;
+  }
+  const centerLocal = getEditSelectionCenterLocal(entry);
+  if (!centerLocal) {
+    if (transform.object === editGizmoAnchor) transform.detach();
+    return;
+  }
+  entry.mesh.updateWorldMatrix(true, false);
+  const worldPos = centerLocal.clone().applyMatrix4(entry.mesh.matrixWorld);
+  const worldQuat = entry.mesh.getWorldQuaternion(new THREE.Quaternion());
+  editGizmoAnchor.position.copy(worldPos);
+  editGizmoAnchor.quaternion.copy(worldQuat);
+  editGizmoAnchor.scale.set(1, 1, 1);
+  editGizmoAnchor.updateMatrixWorld(true);
+  transform.setMode(editGizmoMode);
+  if (transform.object !== editGizmoAnchor) transform.attach(editGizmoAnchor);
+}
+
+function onEditGizmoStart() {
+  const entry = editEntryId != null ? sceneObjects.get(editEntryId) : null;
+  if (!entry || !entry.mesh || !editTopo || !editCount()) { editGizmoDrag = null; return; }
+  entry.mesh.updateWorldMatrix(true, false);
+  const set = editSet();
+  const ids = [...set];
+  const sym = editSym();
+  const centerLocal = getEditSelectionCenterLocal(entry) || new THREE.Vector3();
+  const side = Math.sign(centerLocal.x) || 1;
+  const linear = new THREE.Matrix3().setFromMatrix4(entry.mesh.matrixWorld);
+  const invLinear = linear.clone().invert();
+  const meshWorldQuat = entry.mesh.getWorldQuaternion(new THREE.Quaternion());
+  const meshWorldQuatInv = meshWorldQuat.clone().invert();
+  const worldScale = entry.mesh.getWorldScale(new THREE.Vector3());
+  editGizmoDrag = {
+    entry,
+    mode: editGizmoMode,
+    base: entry.mesh.geometry,
+    previewGeo: null,
+    baseSel: new Set(set),
+    pick: editPickKind,
+    ids: new Set(ids),
+    lists: editLists(ids, side),
+    sym,
+    side,
+    startPos: editGizmoAnchor.position.clone(),
+    startQuatInv: editGizmoAnchor.quaternion.clone().invert(),
+    startScale: editGizmoAnchor.scale.clone(),
+    invLinear,
+    meshWorldQuat,
+    meshWorldQuatInv,
+    mmScale: Math.max(1e-4, (Math.abs(worldScale.x) + Math.abs(worldScale.y) + Math.abs(worldScale.z)) / 3)
+  };
+  clearEditHover();
+}
+
+function onEditGizmoChange() {
+  const g = editGizmoDrag;
+  if (!g || !transform.dragging) return;
+  let op = null;
+  let readout = null;
+  if (g.mode === 'translate') {
+    const worldDelta = editGizmoAnchor.position.clone().sub(g.startPos);
+    if (worldDelta.lengthSq() < 1e-8) return;
+    const localDelta = worldDelta.clone().applyMatrix3(g.invLinear);
+    op = { move: localDelta };
+    readout = ['Mover', Math.round(worldDelta.length()), 'mm', false];
+  } else if (g.mode === 'scale') {
+    const sx = Math.max(0.01, editGizmoAnchor.scale.x / (g.startScale.x || 1));
+    const sy = Math.max(0.01, editGizmoAnchor.scale.y / (g.startScale.y || 1));
+    const sz = Math.max(0.01, editGizmoAnchor.scale.z / (g.startScale.z || 1));
+    op = { scaleVec: new THREE.Vector3(sx, sy, sz) };
+    const avgPct = Math.round(((sx + sy + sz) / 3) * 100);
+    readout = ['Escalar', avgPct, '%', false];
+  } else if (g.mode === 'rotate') {
+    const worldDeltaQ = editGizmoAnchor.quaternion.clone().multiply(g.startQuatInv);
+    const localQ = g.meshWorldQuatInv.clone().multiply(worldDeltaQ).multiply(g.meshWorldQuat).normalize();
+    op = { rotate: localQ };
+    const angleDeg = Math.round(2 * Math.acos(Math.max(-1, Math.min(1, localQ.w))) * 180 / Math.PI);
+    readout = ['Rotar', angleDeg, '°', false];
+  }
+  if (!op) return;
+  const res = transformVertices(g.base, g.lists, op, { sym: g.sym, side: g.side });
+  if (!res) return;
+  clearEditOverlays();
+  if (g.previewGeo && g.previewGeo !== g.base) g.previewGeo.dispose();
+  g.previewGeo = res.geometry;
+  g.entry.mesh.geometry = res.geometry;
+  const now = (k) => res.moved.get(k) || k;
+  const nextSel = g.pick === 'face' ? new Set(g.baseSel)
+    : new Set([...g.baseSel].map(id => { const [a, b] = id.split('|'); return b ? edgeId(now(a), now(b)) : now(a); }));
+  if (g.pick === 'face') editSelectedGroups = nextSel;
+  else editPicked = nextSel;
+  refreshEditOverlays(false);
+  if (readout) showEditDragBox(readout[0], readout[1], readout[2], readout[3]);
+}
+
+function onEditGizmoEnd() {
+  const g = editGizmoDrag;
+  editGizmoDrag = null;
+  if (!g) return;
+  if (g.previewGeo && g.previewGeo !== g.base) {
+    g.base.dispose();
+    g.entry.sculpted = true;
+    g.entry.primParams = undefined;
+    renderPrimParamsSection(g.entry);
+    updateTransformInputs();
+    updateHandles(g.entry.id);
+    refreshDependentCloners(g.entry.id);
+    pushHistory();
+  }
+  hideEditDragBox();
+  syncEditGizmo();
 }
 
 function enterEditMode(entry) {
@@ -14291,6 +14531,8 @@ function enterEditMode(entry) {
 
 function exitEditMode() {
   cancelEditDrag();
+  editGizmoDrag = null;
+  if (transform.object === editGizmoAnchor) transform.detach();
   armEditDrag(null);
   hideEditDragBox();
   clearEditOverlays();
@@ -14357,7 +14599,9 @@ function runEditSubdiv() {
 // Con el dedo y sin herramienta elegida, arrastrar sigue girando la vista.
 const EDIT_OPS = {
   extrude: { name: 'Extruir', unit: 'mm', btn: editExtrudeBtn },
+  inset: { name: 'Inset', unit: '%', btn: editInsetBtn },
   move: { name: 'Mover', unit: 'mm', btn: editMoveBtn },
+  rotate: { name: 'Rotar', unit: '°', btn: editRotateBtn },
   size: { name: 'Tamaño', unit: '%', btn: editSizeBtn },
   cut: { name: 'Cortar', unit: '%', btn: editCutBtn },
   paint: { name: 'Pasar', unit: '', btn: editPaintBtn }
@@ -14387,7 +14631,7 @@ function showEditDragBox(text, value, unit, axes) {
   editDragAxes.style.display = axes ? '' : 'none';
   [...editDragAxes.children].forEach(b => b.classList.toggle('on', b.dataset.eje === editAxis));
 }
-const showEditOp = (kind, value) => showEditDragBox(EDIT_OPS[kind].name, value, EDIT_OPS[kind].unit, kind === 'move' || kind === 'size');
+const showEditOp = (kind, value) => showEditDragBox(EDIT_OPS[kind].name, value, EDIT_OPS[kind].unit, kind === 'move' || kind === 'size' || kind === 'rotate');
 function hideEditDragBox() {
   editDragBox.style.display = 'none';
   editLast = null;
@@ -14401,17 +14645,22 @@ const editSet = () => (editPickKind === 'face' ? editSelectedGroups : editPicked
 function armEditDrag(kind) {
   editArmed = kind;
   if (kind) editAxis = '';
+  if (kind === 'cut') editCutCount = 1;
+  else clearEditHover();
   Object.entries(EDIT_OPS).forEach(([k, op]) => op.btn?.classList.toggle('active', k === kind));
+  syncEditGizmo();
 }
 function toggleEditArm(kind) {
   if (toolMode !== 'edit') return;
-  if (editPickKind !== 'face' && (kind === 'extrude' || kind === 'cut')) return;
+  if (editPickKind !== 'face' && (kind === 'extrude' || kind === 'inset')) return;
+  if (editPickKind === 'point' && kind === 'cut') return;
   if (editArmed === kind) { armEditDrag(null); hideEditDragBox(); return; }
   armEditDrag(kind);
   editLast = null;
-  const hint = kind === 'cut' ? 'toca un borde' : kind === 'paint' ? 'pasa por encima de lo que quieres elegir'
+  const hint = kind === 'cut' ? `pasa sobre un borde (${editCutCount} corte · Rueda = cant.)`
+    : kind === 'paint' ? 'pasa por encima de lo que quieres elegir'
     : editCount() ? 'arrastra' : 'arrastra desde la pieza';
-  showEditDragBox(`${EDIT_OPS[kind].name}: ${hint}`, null, '', kind === 'move' || kind === 'size');
+  showEditDragBox(`${EDIT_OPS[kind].name}: ${hint}`, null, '', kind === 'move' || kind === 'size' || kind === 'rotate');
 }
 
 // ---- Que hay bajo el lapiz ----
@@ -14457,9 +14706,9 @@ function editHit(clientX, clientY) {
   return best;
 }
 
-// Un toque suma lo tocado (o lo quita si ya estaba): en la tablet no hay Shift.
-// Un toque fuera de la pieza suelta todo.
-function handleEditModePick(clientX, clientY) {
+// En mouse: clic reemplaza, Shift+clic alterna, Alt+clic elige vuelta entera.
+// En tablet/lápiz (sin Shift): tocar suma o quita. Clic afuera suelta todo.
+function handleEditModePick(clientX, clientY, ev = null) {
   if (editEntryId == null) return false;
   const hit = editHit(clientX, clientY);
   const set = editSet();
@@ -14469,8 +14718,22 @@ function handleEditModePick(clientX, clientY) {
     refreshEditOverlays();
     return false;
   }
-  if (set.has(hit.id)) set.delete(hit.id);
-  else { set.add(hit.id); editPointer = { x: clientX, y: clientY, id: hit.id }; }
+  const isMouse = !ev || ev.pointerType === 'mouse' || ev.pointerType === '';
+  if (ev && ev.altKey && editPickKind !== 'point') {
+    editPointer = { x: clientX, y: clientY, id: hit.id };
+    if (!ev.shiftKey) set.clear();
+    set.add(hit.id);
+    selectEditLoop();
+    return true;
+  }
+  if (isMouse && !(ev && ev.shiftKey)) {
+    set.clear();
+    set.add(hit.id);
+    editPointer = { x: clientX, y: clientY, id: hit.id };
+  } else {
+    if (set.has(hit.id)) set.delete(hit.id);
+    else { set.add(hit.id); editPointer = { x: clientX, y: clientY, id: hit.id }; }
+  }
   refreshEditOverlays();
   return true;
 }
@@ -14538,7 +14801,7 @@ function startEditCut(d) {
   });
   Object.assign(d, best, {
     entry: sceneObjects.get(editEntryId), base: sceneObjects.get(editEntryId).mesh.geometry,
-    sym: editSym(), baseSel: new Set(editSelectedGroups), started: true
+    sym: editSym(), baseSel: new Set(editSelectedGroups), cuts: editCutCount, started: true
   });
   d.value = cutValue(d, d.x, d.y);
   return true;
@@ -14601,7 +14864,8 @@ function startEditDrag(d) {
   Object.assign(d, {
     entry, sym, side, pick: editPickKind, ids: new Set(ids), lists: editLists(ids, side),
     baseSel: new Set(set), base: entry.mesh.geometry, c2, right, up, pxPerMm, inverse, along, mmPerLocal, clear,
-    value: d.kind === 'size' ? 100 : 0, moveVec: new THREE.Vector3(), moveLength: 0, started: true
+    camDirLocal: cam.getWorldDirection(new THREE.Vector3()).applyMatrix3(inverse).normalize(),
+    value: d.kind === 'size' ? 100 : d.kind === 'inset' ? 20 : 0, moveVec: new THREE.Vector3(), moveLength: 0, started: true
   });
   return true;
 }
@@ -14610,11 +14874,12 @@ function startEditDrag(d) {
 // Devuelve { geometry, select } o null si no cambia nada.
 function editOpResult(op, value) {
   if (op.kind === 'cut') {
-    const first = loopCut(op.base, op.a, op.b, value / 100);
+    const cuts = op.cuts || 1;
+    const first = loopCutMulti(op.base, op.a, op.b, cuts, value / 100);
     if (!first) return null;
     let geometry = first.geometry;
     const mirror = op.sym && mirrorEdge(geometry, op.a, op.b);
-    const second = mirror && loopCut(geometry, mirror.a, mirror.b, value / 100);
+    const second = mirror && loopCutMulti(geometry, mirror.a, mirror.b, cuts, value / 100);
     if (second) { geometry.dispose(); geometry = second.geometry; }
     return { geometry, select: new Set() };
   }
@@ -14622,10 +14887,22 @@ function editOpResult(op, value) {
     const res = extrudeSelectedFaces(op.base, op.ids, value / op.mmPerLocal, op.sym);
     return res && { geometry: res.geometry, select: res.selectedGroupIds };
   }
+  if (op.kind === 'inset') {
+    const ratio = Math.max(0.05, Math.min(0.85, value / 100));
+    const res = insetSelectedFaces(op.base, op.ids, ratio, op.sym);
+    return res && { geometry: res.geometry, select: res.selectedGroupIds };
+  }
   let change;
   if (op.kind === 'size') {
     if (value === 100) return null;
     change = { scale: Math.max(0, value) / 100 };
+  } else if (op.kind === 'rotate') {
+    if (!value) return null;
+    const ax = op.axis === 'x' ? new THREE.Vector3(1, 0, 0)
+      : op.axis === 'y' ? new THREE.Vector3(0, 1, 0)
+      : op.axis === 'z' ? new THREE.Vector3(0, 0, 1)
+      : (op.camDirLocal ? op.camDirLocal.clone().normalize() : new THREE.Vector3(0, 0, 1));
+    change = { rotate: new THREE.Quaternion().setFromAxisAngle(ax, value * Math.PI / 180) };
   } else {
     if (!value || !op.moveLength) return null;
     change = { move: op.moveVec.clone().multiplyScalar(value / op.moveLength) };
@@ -14641,6 +14918,8 @@ function editOpResult(op, value) {
 
 function dragValue(d, x, y) {
   if (d.kind === 'cut') return cutValue(d, x, y);
+  if (d.kind === 'inset') return Math.round(Math.max(5, Math.min(85, 20 + ((d.x - x) + (y - d.y)) * 0.35)));
+  if (d.kind === 'rotate') return Math.round((x - d.x) * 0.6);
   if (d.kind === 'size') {
     const pull = (x - d.x) - (y - d.y); // derecha o arriba agranda
     // En un eje, achicar llega hasta 0 para poder aplanar.
@@ -14762,9 +15041,99 @@ function paintEditAt(d, x, y) {
   if (set.size !== before && !d.frame) d.frame = requestAnimationFrame(() => { d.frame = 0; refreshEditOverlays(); });
 }
 
+function updateEditHoverPreview(clientX, clientY) {
+  clearEditHover();
+  if (toolMode !== 'edit' || editEntryId == null || editDrag || transform.dragging) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !editTopo) return;
+  editLastHoverPt = { x: clientX, y: clientY };
+
+  if (editArmed === 'cut') {
+    const { rect, cam, toScreen } = editCamera(clientX, clientY);
+    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, cam);
+    const hit = raycaster.intersectObject(entry.mesh, false)[0];
+    if (!hit || hit.faceIndex == null) return;
+    const gid = editTopo.triToGroup[hit.faceIndex];
+    const surf = editSurfaceNow();
+    const poly = surf.polys[gid];
+    if (!poly || poly.length !== 4) return;
+    const at = new THREE.Vector2(clientX, clientY);
+    let best = null;
+    poly.forEach((p, i) => {
+      const q = poly[(i + 1) % 4], a = toScreen(p.v), b = toScreen(q.v);
+      const t = segmentT(at, a, b), dist = a.clone().lerp(b, t).distanceTo(at);
+      if (!best || dist < best.dist) best = { dist, a: p.k, b: q.k, t };
+    });
+    if (!best) return;
+    const tVal = Math.abs(best.t - 0.5) <= 0.08 ? 0.5 : Math.max(0.05, Math.min(0.95, best.t));
+    const lines = loopCutPreviewLines(entry.mesh.geometry, best.a, best.b, editCutCount, tVal);
+    if (editSym()) {
+      const m = mirrorEdge(entry.mesh.geometry, best.a, best.b);
+      if (m) lines.push(...loopCutPreviewLines(entry.mesh.geometry, m.a, m.b, editCutCount, tVal));
+    }
+    if (!lines.length) return;
+    const pts = [];
+    lines.forEach(([p1, p2]) => pts.push(p1.x, p1.y, p1.z, p2.x, p2.y, p2.z));
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const mat = new THREE.LineBasicMaterial({ color: 0xffdd33, depthTest: false, transparent: true, opacity: 0.95 });
+    editHoverMesh = new THREE.LineSegments(geo, mat);
+    editHoverMesh.userData.isEditorOverlay = true;
+    editHoverMesh.renderOrder = 20;
+    editHoverMesh.raycast = () => {};
+    entry.mesh.add(editHoverMesh);
+    showEditDragBox(`Cortar anillo (${editCutCount} ${editCutCount === 1 ? 'corte' : 'cortes'}) · Rueda = cant.`, null, '', false);
+    return;
+  }
+
+  if (transform.axis || editArmed) return;
+  const h = editHit(clientX, clientY);
+  if (!h) return;
+  if (editPickKind === 'face') {
+    const g = editTopo.groups[h.group];
+    if (!g) return;
+    const pos = [];
+    g.tris.forEach(ti => {
+      const tr = editTopo.tris[ti];
+      const push = tr.normal.clone().multiplyScalar(0.22);
+      tr.verts.forEach(v => pos.push(v.x + push.x, v.y + push.y, v.z + push.z));
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    editHoverMesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+      color: 0xffd08a, transparent: true, opacity: 0.24, side: THREE.DoubleSide,
+      depthTest: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
+    }));
+  } else if (editPickKind === 'edge') {
+    const surf = editSurfaceNow();
+    const e = surf.edges.get(h.id);
+    if (!e) return;
+    const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([
+      e.va.x, e.va.y, e.va.z, e.vb.x, e.vb.y, e.vb.z
+    ], 3));
+    editHoverMesh = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xffd08a, depthTest: false }));
+  } else {
+    let v = null;
+    for (const tr of editTopo.tris) {
+      const i = tr.keys.indexOf(h.id);
+      if (i >= 0) { v = tr.verts[i]; break; }
+    }
+    if (!v) return;
+    const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([v.x, v.y, v.z], 3));
+    editHoverMesh = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffd08a, size: 11, sizeAttenuation: false, depthTest: false }));
+  }
+  editHoverMesh.userData.isEditorOverlay = true;
+  editHoverMesh.renderOrder = 14;
+  editHoverMesh.raycast = () => {};
+  entry.mesh.add(editHoverMesh);
+}
+
 // En captura sobre #canvasWrap: llega antes que la camara y que el toque comun.
 wrap.addEventListener('pointerdown', (e) => {
   if (toolMode !== 'edit' || e.target !== renderer.domElement) return;
+  if (transform.axis || transform.dragging) return;
   if (editDrag) { // otro dedo o la palma mientras se arrastra
     e.stopPropagation();
     if (editDrag.type === 'touch') cancelEditDrag();
@@ -14772,18 +15141,30 @@ wrap.addEventListener('pointerdown', (e) => {
   }
   if (e.button !== 0 || e.altKey || editEntryId == null) return;
   const hit = editHit(e.clientX, e.clientY);
-  const chosen = hit && editSet().has(hit.id);
-  let kind = editArmed;
-  if (!kind && e.pointerType !== 'touch' && hit) {
-    kind = chosen ? (editPickKind === 'face' ? 'extrude' : 'move') : 'paint';
-  }
+  const kind = editArmed;
+  if (!kind) return;
   const startsOnPiece = kind === 'paint' || kind === 'cut';
-  if (!kind || (!hit && (startsOnPiece || !editCount()))) return;
+  if (!hit && (startsOnPiece || !editCount())) return;
   e.stopPropagation();
   e.preventDefault();
-  if (!editArmed) editAxis = ''; // el eje vale solo para lo que se esta haciendo
+  clearEditHover();
   editDrag = { kind, id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, hit, axis: editAxis, started: false, frame: 0 };
 }, { capture: true });
+
+wrap.addEventListener('pointermove', (e) => {
+  if (toolMode !== 'edit' || editDrag || transform.dragging || e.target !== renderer.domElement) return;
+  updateEditHoverPreview(e.clientX, e.clientY);
+});
+
+wrap.addEventListener('wheel', (e) => {
+  if (toolMode !== 'edit' || editArmed !== 'cut') return;
+  e.preventDefault();
+  e.stopPropagation();
+  const delta = e.deltaY < 0 ? 1 : -1;
+  editCutCount = Math.max(1, Math.min(10, editCutCount + delta));
+  showEditDragBox(`Cortar anillo (${editCutCount} ${editCutCount === 1 ? 'corte' : 'cortes'}) · Rueda = cant.`, null, '', false);
+  if (editLastHoverPt) updateEditHoverPreview(editLastHoverPt.x, editLastHoverPt.y);
+}, { passive: false, capture: true });
 
 window.addEventListener('pointermove', (e) => {
   const d = editDrag;
@@ -14853,28 +15234,63 @@ function selectEditLoop() {
   refreshEditOverlays();
 }
 
-if (editPickMode) editPickMode.addEventListener('change', () => {
-  editPickKind = editPickMode.value;
+function setEditPickKind(kind) {
+  if (!['point', 'edge', 'face'].includes(kind)) return;
+  editPickKind = kind;
   editSelectedGroups = new Set();
   editPicked = new Set();
   editPointer = null;
   armEditDrag(null);
   hideEditDragBox();
-  for (const id of ['editExtrudeBtn', 'editCutBtn', 'editInsetBtn', 'editDeleteFaceBtn']) {
-    document.getElementById(id).style.display = editPickKind === 'face' ? '' : 'none';
+  clearEditHover();
+  if (editPickMode) editPickMode.value = kind;
+  if (editModePointBtn) editModePointBtn.classList.toggle('active', kind === 'point');
+  if (editModeEdgeBtn) editModeEdgeBtn.classList.toggle('active', kind === 'edge');
+  if (editModeFaceBtn) editModeFaceBtn.classList.toggle('active', kind === 'face');
+  for (const id of ['editExtrudeBtn', 'editInsetBtn', 'editDeleteFaceBtn']) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = kind === 'face' ? '' : 'none';
   }
-  editLoopBtn.style.display = editPickKind === 'point' ? 'none' : '';
-  editPickMode.blur();
+  if (editCutBtn) editCutBtn.style.display = kind === 'point' ? 'none' : '';
+  if (editLoopBtn) editLoopBtn.style.display = kind === 'point' ? 'none' : '';
   refreshEditOverlays();
+}
+
+function toggleSelectAllEdit() {
+  if (toolMode !== 'edit' || !editTopo) return;
+  const set = editSet();
+  if (editPickKind === 'face') {
+    if (set.size >= editTopo.groups.length) set.clear();
+    else editTopo.groups.forEach(g => set.add(g.id));
+  } else if (editPickKind === 'edge') {
+    const surf = editSurfaceNow();
+    if (set.size >= surf.edges.size) set.clear();
+    else surf.edges.forEach((_, id) => set.add(id));
+  } else {
+    const allKeys = new Set();
+    editTopo.tris.forEach(tr => tr.keys.forEach(k => allKeys.add(k)));
+    if (set.size >= allKeys.size) set.clear();
+    else allKeys.forEach(k => set.add(k));
+  }
+  refreshEditOverlays();
+}
+
+if (editModePointBtn) editModePointBtn.addEventListener('click', () => setEditPickKind('point'));
+if (editModeEdgeBtn) editModeEdgeBtn.addEventListener('click', () => setEditPickKind('edge'));
+if (editModeFaceBtn) editModeFaceBtn.addEventListener('click', () => setEditPickKind('face'));
+if (editPickMode) editPickMode.addEventListener('change', () => {
+  setEditPickKind(editPickMode.value);
+  editPickMode.blur();
 });
 if (editLoopBtn) editLoopBtn.addEventListener('click', selectEditLoop);
 if (editSmooth) editSmooth.addEventListener('change', refreshEditOverlays);
 if (editPaintBtn) editPaintBtn.addEventListener('click', () => toggleEditArm('paint'));
 if (editCutBtn) editCutBtn.addEventListener('click', () => toggleEditArm('cut'));
 if (editExtrudeBtn) editExtrudeBtn.addEventListener('click', () => toggleEditArm('extrude'));
-if (editMoveBtn) editMoveBtn.addEventListener('click', () => toggleEditArm('move'));
-if (editSizeBtn) editSizeBtn.addEventListener('click', () => toggleEditArm('size'));
-if (editInsetBtn) editInsetBtn.addEventListener('click', runEditInset);
+if (editMoveBtn) editMoveBtn.addEventListener('click', () => { editGizmoMode = 'translate'; toggleEditArm('move'); });
+if (editRotateBtn) editRotateBtn.addEventListener('click', () => { editGizmoMode = 'rotate'; toggleEditArm('rotate'); });
+if (editSizeBtn) editSizeBtn.addEventListener('click', () => { editGizmoMode = 'scale'; toggleEditArm('size'); });
+if (editInsetBtn) editInsetBtn.addEventListener('click', () => toggleEditArm('inset'));
 if (editSubdivBtn) editSubdivBtn.addEventListener('click', runEditSubdiv);
 if (editDeleteFaceBtn) editDeleteFaceBtn.addEventListener('click', runEditDelete);
 if (editSymX) editSymX.addEventListener('change', refreshEditOverlays);
@@ -17672,6 +18088,7 @@ if (lockToggleBtn) {
 }
 
 transform.addEventListener('mouseDown', () => {
+  if (toolMode === 'edit') return;
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
   if (entry && entry.locked) { transform.detach(); }

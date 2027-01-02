@@ -180,15 +180,54 @@ export function createParticles(THREE) {
     em.ownMat?.dispose();
   }
 
-  // e = { mesh, c, unit, template, glowColor, beat }; ctx = { group, glowPass, t, dt, factor, boxes, floor }
+  // Marcos paralelos a lo largo de una curva para confinar particulas dentro del tubo
+  function buildTubeFrame(pts) {
+    const count = pts.length;
+    const cum = new Float32Array(count);
+    const tan = new Array(count);
+    const norm = new Array(count);
+    const binorm = new Array(count);
+    const q = new THREE.Quaternion();
+    for (let i = 1; i < count; i++) cum[i] = cum[i - 1] + pts[i].distanceTo(pts[i - 1]);
+    const totalLen = Math.max(cum[count - 1], 1e-4);
+    for (let i = 0; i < count; i++) {
+      const a = pts[Math.max(0, i - 1)], b = pts[Math.min(count - 1, i + 1)];
+      const t = b.clone().sub(a);
+      if (t.lengthSq() < 1e-10) t.set(0, 1, 0);
+      else t.normalize();
+      tan[i] = t;
+    }
+    const ref = Math.abs(tan[0].y) < 0.9 ? V().set(0, 1, 0) : V().set(1, 0, 0);
+    norm[0] = V().crossVectors(tan[0], ref).normalize();
+    binorm[0] = V().crossVectors(tan[0], norm[0]).normalize();
+    for (let i = 1; i < count; i++) {
+      q.setFromUnitVectors(tan[i - 1], tan[i]);
+      norm[i] = norm[i - 1].clone().applyQuaternion(q).normalize();
+      binorm[i] = V().crossVectors(tan[i], norm[i]).normalize();
+    }
+    const sample = (u, outPos, outTan, outN, outB) => {
+      const s = Math.max(0, Math.min(1, u)) * totalLen;
+      let i = 1;
+      while (i < count - 1 && cum[i] < s) i++;
+      const seg = cum[i] - cum[i - 1];
+      const f = seg > 1e-6 ? (s - cum[i - 1]) / seg : 0;
+      outPos.copy(pts[i - 1]).lerp(pts[i], f);
+      outTan.copy(tan[i - 1]).lerp(tan[i], f).normalize();
+      outN.copy(norm[i - 1]).lerp(norm[i], f).normalize();
+      outB.copy(binorm[i - 1]).lerp(binorm[i], f).normalize();
+    };
+    return { totalLen, sample };
+  }
+
+  // e = { mesh, c, unit, template, glowColor, beat, tubePath }; ctx = { group, glowPass, t, dt, factor, boxes, floor }
   function update(em, e, ctx) {
     const { mesh, c } = e, preset = PRESETS[c.type] || PRESETS.fire, unit = e.unit;
     let n = Math.max(1, Math.round(preset.n * c.amount / 100 * ctx.factor));
     if (e.template) n = Math.min(PIECES, Math.max(1, Math.round(n * 0.35)));
-    const key = [c.type, n, e.template ? e.template.geometry.uuid + (e.glowColor || '') : '', c.from, c.follow].join();
+    const key = [c.type, n, e.template ? e.template.geometry.uuid + (e.glowColor || '') : '', c.from, c.follow, c.inside ? 1 : 0].join();
     if (!em || em.key !== key) {
       dropEmitter(em, ctx.group);
-      em = { key, n, pos: new Float32Array(n * 3), vel: new Float32Array(n * 3), age: new Float32Array(n), life: new Float32Array(n), seed: new Float32Array(n), fresh: true };
+      em = { key, n, pos: new Float32Array(n * 3), vel: new Float32Array(n * 3), age: new Float32Array(n), life: new Float32Array(n), seed: new Float32Array(n), u: new Float32Array(n), rad: new Float32Array(n), ang: new Float32Array(n), spd: new Float32Array(n), fresh: true };
       if (e.template) {
         em.template = e.template;
         if (e.glowColor) em.ownMat = new THREE.MeshBasicMaterial({ color: e.glowColor });
@@ -279,7 +318,64 @@ export function createParticles(THREE) {
       }
     };
 
-    if (em.fresh) {
+    const inTube = !!(c.inside && e.tubePath && e.tubePath.points && e.tubePath.points.length >= 2);
+    const sz = preset.s * unit * c.size / 100 * (0.7 + 0.3 * e.beat);
+
+    if (inTube) {
+      const frame = buildTubeFrame(e.tubePath.points);
+      const tubeR = Math.max(0.01, e.tubePath.radius || unit * 0.25);
+      const flowDir = c.reverse ? -1 : 1;
+      const flowSpeed = Math.max(0.05, preset.v) * unit * (c.speed / 100) * (0.55 + 0.45 * e.beat);
+      const halfPart = em.template ? sz * 0.55 : sz * 0.35;
+      const maxR = Math.max(0, tubeR * 0.85 - halfPart);
+      const tC = V(), tT = V(), tN = V(), tB = V();
+
+      const spawnTube = (i, initialU = null) => {
+        em.seed[i] = rnd();
+        em.rad[i] = Math.sqrt(rnd());
+        em.ang[i] = rnd() * Math.PI * 2;
+        em.spd[i] = 0.65 + rnd() * 0.7;
+        em.u[i] = initialU != null ? initialU : (flowDir > 0 ? 0 : 1);
+        em.life[i] = 1;
+      };
+      const placeTube = (i) => {
+        const j = i * 3;
+        frame.sample(em.u[i], tC, tT, tN, tB);
+        const a = em.ang[i] + ctx.t * (0.35 + preset.turb * 2.2) * (em.seed[i] - 0.5);
+        const r = em.rad[i] * maxR;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        em.pos[j] = tC.x + (tN.x * ca + tB.x * sa) * r;
+        em.pos[j + 1] = tC.y + (tN.y * ca + tB.y * sa) * r;
+        em.pos[j + 2] = tC.z + (tN.z * ca + tB.z * sa) * r;
+        const vMag = flowDir * flowSpeed * em.spd[i];
+        em.vel[j] = tT.x * vMag;
+        em.vel[j + 1] = tT.y * vMag;
+        em.vel[j + 2] = tT.z * vMag;
+        em.age[i] = flowDir > 0 ? em.u[i] : 1 - em.u[i];
+      };
+
+      if (em.fresh) {
+        for (let i = 0; i < n; i++) {
+          spawnTube(i, (i + rnd()) / n);
+          placeTube(i);
+        }
+        em.fresh = false;
+      } else if (ctx.dt > 0) {
+        const invLen = 1 / Math.max(frame.totalLen, 1e-3);
+        for (let i = 0; i < n; i++) {
+          let u = em.u[i] + flowDir * (flowSpeed * em.spd[i] * invLen) * ctx.dt;
+          if (u > 1 || u < 0) {
+            const wrapped = ((u % 1) + 1) % 1;
+            spawnTube(i, wrapped);
+            u = wrapped;
+          }
+          em.u[i] = u;
+          placeTube(i);
+        }
+      } else {
+        for (let i = 0; i < n; i++) placeTube(i);
+      }
+    } else if (em.fresh) {
       // que se vea lleno desde el primer cuadro
       for (let i = 0; i < n; i++) {
         spawn(i);
@@ -296,7 +392,6 @@ export function createParticles(THREE) {
       }
     }
 
-    const sz = preset.s * unit * c.size / 100 * (0.7 + 0.3 * e.beat);
     if (em.template) {
       const geo = em.template.geometry;
       if (!geo.boundingBox) geo.computeBoundingBox();
@@ -307,7 +402,7 @@ export function createParticles(THREE) {
       for (let i = 0; i < n; i++) {
         const s = em.seed[i], a = em.age[i] / em.life[i];
         eu.set(s * 6 + ctx.t * (s - 0.5) * 3, s * 13 + ctx.t * (s - 0.3) * 2, s * 23);
-        const grow = Math.min(1, a * 8, (1 - a) * 6);
+        const grow = inTube ? Math.min(1, a * 10, (1 - a) * 10) : Math.min(1, a * 8, (1 - a) * 6);
         sc.copy(ts).multiplyScalar(fit * (0.7 + s * 0.6) * Math.max(0.001, grow));
         m.compose(P.fromArray(em.pos, i * 3), q.setFromEuler(eu), sc).multiply(off);
         em.obj.setMatrixAt(i, m);
@@ -315,7 +410,7 @@ export function createParticles(THREE) {
       em.obj.instanceMatrix.needsUpdate = true;
     } else {
       const at = em.obj.geometry.attributes, col = new THREE.Color(), party = c.type === 'confetti' && /^#f{6}$/i.test(c.color);
-      const windV = [windX, 0, windZ];
+      const windV = inTube ? [0, 0, 0] : [windX, 0, windZ];
       for (let i = 0; i < n; i++) {
         const s = em.seed[i], a = Math.min(1, em.age[i] / em.life[i]), j = i * 3;
         at.iPos.array.set(em.pos.subarray(j, j + 3), j);

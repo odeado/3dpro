@@ -103,41 +103,95 @@ export function edgeLoop(topo, a, b) {
   return loop;
 }
 
+function cutFractions(cuts = 1, slide = 0.5) {
+  const n = Math.max(1, Math.min(10, Math.round(cuts)));
+  const s = Number.isFinite(slide) ? slide : 0.5;
+  if (n === 1) return [Math.max(0.05, Math.min(0.95, s))];
+  const shift = (s - 0.5) * (0.8 / (n + 1));
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    out.push(Math.max(0.03, Math.min(0.97, (k + 1) / (n + 1) + shift)));
+  }
+  return out;
+}
+
 /**
- * Corta la tira que cruza el borde (a,b) a la altura t (0 = en "a", 1 = en "b").
- * Devuelve { geometry, lines } (lines: pares de puntos para dibujar el corte).
+ * Devuelve pares de puntos [[p1, p2], ...] para previsualizar el corte en anillo
+ * (Loop Cut) a 60 FPS sin reconstruir la malla.
  */
-export function loopCut(geometry, a, b, t) {
+export function loopCutPreviewLines(geometry, a, b, cuts = 1, slide = 0.5) {
   const topo = buildFaceGroups(geometry);
   const surf = surface(topo);
-  const { faces, cuts } = faceRing(topo, a, b, surf);
+  const { faces, cuts: cutEdges } = faceRing(topo, a, b, surf);
+  if (!faces.length) return [];
+  const tList = cutFractions(cuts, slide);
+  const lines = [];
+  tList.forEach(t => {
+    const points = new Map();
+    cutEdges.forEach((c, id) => {
+      const e = surf.edges.get(id);
+      if (!e) return;
+      const va = e.a === c.a ? e.va : e.vb, vb = e.a === c.a ? e.vb : e.va;
+      points.set(id, va.clone().lerp(vb, t));
+    });
+    faces.forEach(gid => {
+      const poly = surf.polys[gid];
+      if (!poly || poly.length !== 4) return;
+      const marked = poly.map((p, i) => points.get(edgeId(p.k, poly[(i + 1) % 4].k)));
+      const i = marked.findIndex((m, n) => m && marked[(n + 2) % 4]);
+      if (i >= 0) lines.push([marked[i], marked[(i + 2) % 4]]);
+    });
+  });
+  return lines;
+}
+
+/**
+ * Corta la tira que cruza el borde (a,b) con "cuts" anillos centrados en "slide" (0..1).
+ * Devuelve { geometry, lines } (lines: pares de puntos para dibujar el corte).
+ */
+export function loopCutMulti(geometry, a, b, cuts = 1, slide = 0.5) {
+  const topo = buildFaceGroups(geometry);
+  const surf = surface(topo);
+  const { faces, cuts: cutEdges } = faceRing(topo, a, b, surf);
   if (!faces.length) return null;
-  const points = new Map();
-  cuts.forEach((c, id) => {
+  const tList = cutFractions(cuts, slide);
+  const edgePts = new Map(); // edgeId -> [Vector3, ...] en orden a->b del corte
+  cutEdges.forEach((c, id) => {
     const e = surf.edges.get(id);
     const va = e.a === c.a ? e.va : e.vb, vb = e.a === c.a ? e.vb : e.va;
-    points.set(id, va.clone().lerp(vb, t));
+    edgePts.set(id, tList.map(t => va.clone().lerp(vb, t)));
   });
+  // Orientar la lista de puntos de un borde segun el sentido (from -> to) del poligono
+  const orientedPts = (fromK, toK) => {
+    const id = edgeId(fromK, toK);
+    const list = edgePts.get(id);
+    if (!list) return null;
+    const c = cutEdges.get(id);
+    return fromK === c.a ? list : [...list].reverse();
+  };
   const tris = [], lines = [];
   const quad = (a1, b1, c1, d1) => { const q = {}; tris.push({ verts: [a1, b1, c1], q }, { verts: [a1, c1, d1], q }); };
   const inRing = new Set(faces);
   surf.polys.forEach((poly, gid) => {
-    const marked = poly.map((p, i) => points.get(edgeId(p.k, poly[(i + 1) % poly.length].k)));
-    if (inRing.has(gid)) {
-      // Dos bordes enfrentados tienen punto de corte: el cuadro se parte en dos.
-      let i = marked.findIndex((m, n) => m && marked[(n + 2) % 4]);
+    const marked = poly.map((p, i) => orientedPts(p.k, poly[(i + 1) % poly.length].k));
+    if (inRing.has(gid) && poly.length === 4) {
+      // Dos bordes enfrentados tienen lista de puntos de corte: el cuadro se parte en (cuts + 1) franjas.
+      const i = marked.findIndex((m, n) => m && marked[(n + 2) % 4]);
       if (i >= 0) {
-        const [p0, p1, p2, p3] = [0, 1, 2, 3].map(n => poly[(i + n) % 4].v);
-        const m = marked[i], o = marked[(i + 2) % 4];
-        quad(m, p1, p2, o);
-        quad(p0, m, o, p3);
-        lines.push([m, o]);
+        const p0 = poly[i].v, p1 = poly[(i + 1) % 4].v, p2 = poly[(i + 2) % 4].v, p3 = poly[(i + 3) % 4].v;
+        // Edge i va p0 -> p1; edge i+2 va p2 -> p3, asi que invertimos i+2 para que vaya p3 -> p2.
+        const railA = [p0, ...marked[i], p1];
+        const railB = [p3, ...[...marked[(i + 2) % 4]].reverse(), p2];
+        for (let k = 0; k < railA.length - 1; k++) {
+          quad(railA[k], railA[k + 1], railB[k + 1], railB[k]);
+          if (k > 0) lines.push([railA[k], railB[k]]);
+        }
         return;
       }
     }
     if (marked.some(Boolean)) { // vecino de la punta de la tira: sin huecos
       const ring = [];
-      poly.forEach((p, i) => { ring.push(p.v); if (marked[i]) ring.push(marked[i]); });
+      poly.forEach((p, i) => { ring.push(p.v); if (marked[i]) ring.push(...marked[i]); });
       const c = ring.reduce((s, v) => s.add(v), new THREE.Vector3()).divideScalar(ring.length);
       ring.forEach((v, i) => tris.push({ verts: [c, v, ring[(i + 1) % ring.length]] }));
       return;
@@ -145,6 +199,14 @@ export function loopCut(geometry, a, b, t) {
     topo.groups[gid].tris.forEach(ti => tris.push(topo.tris[ti]));
   });
   return { geometry: buildGeometryFromTriangles(tris), lines };
+}
+
+/**
+ * Corta la tira que cruza el borde (a,b) a la altura t (0 = en "a", 1 = en "b").
+ * Devuelve { geometry, lines } (lines: pares de puntos para dibujar el corte).
+ */
+export function loopCut(geometry, a, b, t) {
+  return loopCutMulti(geometry, a, b, 1, t);
 }
 
 const mirrorKey = (key) => {
@@ -176,8 +238,9 @@ function clustersOf(lists) {
 }
 
 /**
- * Mueve o cambia el tamaño de los puntos elegidos.
- *   op: { move: Vector3 } o { scale: factor }; axis: '', 'x', 'y' o 'z'.
+ * Mueve, rota o cambia el tamaño de los puntos elegidos.
+ *   op: { move: Vector3 }, { scale: factor }, { scaleVec: Vector3 } o { rotate: Quaternion };
+ *   axis: '', 'x', 'y' o 'z'.
  *   lists: grupos de claves que van juntos; side: lado que manda con Simetria.
  * Devuelve { geometry, moved } (moved: clave vieja -> clave nueva).
  */
@@ -203,6 +266,10 @@ export function transformVertices(geometry, lists, op, { sym = false, axis = '',
         const d = op.move.clone();
         if (axis) ['x', 'y', 'z'].forEach(c => { if (c !== axis) d[c] = 0; });
         p.add(d);
+      } else if (op.rotate) {
+        p.sub(center).applyQuaternion(op.rotate).add(center);
+      } else if (op.scaleVec) {
+        ['x', 'y', 'z'].forEach(c => { if (!axis || c === axis) p[c] = center[c] + (p[c] - center[c]) * op.scaleVec[c]; });
       } else {
         ['x', 'y', 'z'].forEach(c => { if (!axis || c === axis) p[c] = center[c] + (p[c] - center[c]) * op.scale; });
       }

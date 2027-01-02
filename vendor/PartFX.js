@@ -44,11 +44,13 @@ export const PIECE_FX = {
   // 'more': lo que queda escondido en "Más opciones"
   parts: { title: '🎉 Partículas', fields: [
     select('type', 'Cuáles', Object.entries(PRESETS).map(([k, v]) => [k, v.name])),
+    check('inside', 'Por dentro del tubo', false),
     range('amount', 'Cantidad (%)', 5, 300, 100), range('size', 'Tamaño (%)', 10, 400, 100), range('speed', 'Velocidad (%)', 0, 300, 100),
     color('color', 'Color', PRESETS.fire.color),
     ...[range('gravity', 'Gravedad (+ cae, − sube)', -100, 100, 0), range('wind', 'Viento (%)', 0, 100, 0), range('windDir', 'Hacia dónde sopla (°)', 0, 345, 0, 15),
       select('from', 'Salen de', [['auto', 'Automático'], ['top', 'La parte de arriba'], ['all', 'Toda la pieza'], ['bottom', 'La parte de abajo']]),
       check('follow', 'El chorro sigue el giro de la pieza'), check('bounce', 'Rebotan en las piezas'),
+      check('reverse', 'Invertir sentido en el tubo', false),
       select('piece', 'Usar una pieza como partícula', [['', 'No']]), check('lit', 'Que alumbren', true), ...music()].map(f => ({ ...f, more: true }))] },
   holo: { title: '👻 Holograma', fields: [
     color('color', 'Color', '#35d6ff'), range('clear', 'Transparencia (%)', 0, 100, 45), range('lines', 'Líneas que suben (%)', 0, 100, 60),
@@ -836,8 +838,10 @@ export function initPartFX(app) {
     const long = dims.indexOf(Math.max(...dims));
     if (curve && curve.length > 1) {
       const world = curve.map(p => p.clone().applyMatrix4(mesh.matrixWorld));
+      const avgScale = (Math.abs(ws.x) + Math.abs(ws.y) + Math.abs(ws.z)) / 3 || 1;
+      const rFromApp = (app.radiusOf(e) || 0) * avgScale;
       const radius = Math.max(0.01, Math.min(...dims) * 0.35);
-      return { radius: Math.min(radius, app.radiusOf(e) || radius), points: world };
+      return { radius: rFromApp > 0 ? Math.min(radius, rFromApp) : radius, points: world };
     }
     const a = center.clone(), z = center.clone();
     const axis = 'xyz'[long];
@@ -1487,8 +1491,9 @@ export function initPartFX(app) {
         }
         const centre = f.c;
         const near = c.bounce ? boxes.filter(b => b.id !== e.id && !b.box.containsPoint(centre)).map(b => b.box).slice(0, 200) : [];
+        const tubePath = c.inside ? pathInside(e) : null;
         const em = particles.update(emitters.get(e.id), {
-          mesh: e.mesh, c, unit, beat: beatOf(c), template: t && t !== e && t.mesh?.isMesh ? t.mesh : null, glowColor: neon ? neon.color : ''
+          mesh: e.mesh, c, unit, beat: beatOf(c), template: t && t !== e && t.mesh?.isMesh ? t.mesh : null, glowColor: neon ? neon.color : '', tubePath
         }, { group: fxGroup, glowPass, t: clock, dt: step, factor, boxes: near, floor: floor.y });
         emitters.set(e.id, em);
         seen.add(e.id);
@@ -1517,6 +1522,8 @@ export function initPartFX(app) {
     const rows = [...box.querySelectorAll(':scope > .fx-row')];
     const def = PIECE_FX.parts.fields;
     rows.find(r => r.dataset.k === 'type').style.display = 'none';
+    const insideRow = rows.find(r => r.dataset.k === 'inside');
+    if (insideRow) insideRow.style.display = 'none';
     const grid = document.createElement('div');
     grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:6px;margin:0 0 10px';
     Object.entries(PRESETS).forEach(([id, preset]) => {
@@ -1534,6 +1541,30 @@ export function initPartFX(app) {
       grid.appendChild(b);
     });
     box.insertBefore(grid, rows[0]);
+
+    const insideOn = !!(current && current.inside);
+    const tubeWrap = document.createElement('div');
+    tubeWrap.style.cssText = 'display:flex;flex-direction:column;gap:5px;margin:6px 0 8px';
+    const insideBtn = document.createElement('button');
+    insideBtn.type = 'button';
+    insideBtn.dataset.role = 'partsInsideBtn';
+    insideBtn.className = 'context-btn';
+    insideBtn.style.cssText = `width:100%;justify-content:center;font-weight:600;${insideOn ? 'background:#183848;border-color:#38bdf8;color:#9ef0ff;' : 'background:#23262e;border-color:#3f4450;color:#d6dce6;'}`;
+    insideBtn.textContent = insideOn ? '✓ 🫧 Por dentro del tubo: ON' : '🫧 Meter partículas dentro del tubo';
+    insideBtn.addEventListener('click', () => { write({ on: true, inside: !insideOn }); redraw(); });
+    tubeWrap.appendChild(insideBtn);
+    if (insideOn) {
+      const seeBtn = document.createElement('button');
+      seeBtn.type = 'button';
+      seeBtn.dataset.role = 'partsSeeThroughBtn';
+      seeBtn.className = 'context-btn';
+      seeBtn.style.cssText = 'width:100%;justify-content:center;';
+      seeBtn.textContent = '👁️ Hacer tubo transparente';
+      seeBtn.addEventListener('click', () => app.makeSeeThrough(app.targets()));
+      tubeWrap.appendChild(seeBtn);
+    }
+    box.appendChild(tubeWrap);
+
     const more = document.createElement('details');
     more.innerHTML = '<summary>Más opciones</summary>';
     more.style.marginBottom = '8px';
