@@ -9,23 +9,25 @@ const DRAG_START = 3;
 const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
 
 const CSS = `
-.stepper { display:inline-flex; align-items:stretch; min-width:0; }
-.stepper > input { min-width:0; cursor:ns-resize; touch-action:none; }
+.stepper { display:inline-flex; align-items:stretch; min-width:0; height:24px; flex:none; }
+.stepper > input { min-width:0; height:24px; box-sizing:border-box; cursor:ns-resize; touch-action:none; }
 .stepper > input:focus { cursor:text; }
-.axis-input-wrap > .stepper, .modal-field > .stepper { flex:1; display:flex; }
+.axis-input-wrap > .stepper, .modal-field > .stepper { flex:1; display:flex; height:auto; }
+.axis-input-wrap > .stepper > input, .modal-field > .stepper > input { height:auto; }
+.axis-input-wrap > .stepper .stepper-arrows, .modal-field > .stepper .stepper-arrows { height:auto; }
 .modal-field > .stepper { flex:none; }
 .modal-field > .stepper > input { flex:1; }
-.stepper-arrows { display:flex; flex-direction:column; flex:none; width:13px; }
+.stepper-arrows { display:flex; flex-direction:column; flex:none; width:14px; height:24px; }
 .stepper-arrows button { flex:1; min-height:0; margin:0; padding:0; border:0; border-left:1px solid #1c1c1c; background:#3a3a3a; color:#bdbdbd; font-size:6px; line-height:1; cursor:ns-resize; touch-action:none; user-select:none; }
 .stepper-arrows button:first-child { border-bottom:1px solid #1c1c1c; border-radius:0 3px 0 0; }
 .stepper-arrows button:last-child { border-radius:0 0 3px 0; }
 .stepper-arrows button:hover { background:#555; color:#fff; }
 .stepper:has(input:disabled) { opacity:.45; }
 .stepper:has(input:disabled) * { cursor:default; }
-.stepper-slider { display:flex; align-items:center; gap:5px; min-width:0; }
+.stepper-slider { display:flex; align-items:center; gap:6px; min-width:0; flex:1; }
 .prop-row .stepper-slider { width:100%; }
 .stepper-slider > input[type="range"] { flex:1; min-width:0; }
-.stepper-slider .stepper > input { width:42px; padding:2px 3px; background:#1b1b1b; border:1px solid #3c3c3c; border-radius:4px 0 0 4px; color:#e2e2e2; font-size:11px; text-align:right; }
+.stepper-slider .stepper > input { width:44px; height:24px; padding:2px 4px; background:#1b1b1b; border:1px solid #3c3c3c; border-radius:4px 0 0 4px; color:#e2e2e2; font-size:11px; text-align:right; }
 body.stepper-dragging, body.stepper-dragging * { cursor:ns-resize !important; user-select:none !important; }
 @media (pointer: coarse) { .stepper-arrows { width:18px; } .stepper-arrows button { font-size:8px; } }
 `;

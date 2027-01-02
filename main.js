@@ -168,11 +168,24 @@ const propIconRailBtns = document.querySelectorAll('.prop-rail-btn[data-prop-cat
 const propsPanelEl = document.getElementById('propsPanel');
 const tabAttributesEl = document.getElementById('tabAttributes');
 const tabEnvironmentEl = document.getElementById('tabEnvironment');
-let activePropCategory = 'all';
+const propCatTitleEl = document.getElementById('propCatTitle');
+const propCatDotEl = document.getElementById('propCatDot');
+const PROP_CAT_META = {
+  object: { label: 'Objeto y Transformación', color: 'var(--blender-orange)' },
+  modifiers: { label: 'Modificadores y Datos', color: 'var(--blender-blue)' },
+  material: { label: 'Material y Texturas', color: '#ff7b7b' },
+  fx: { label: 'Efectos y Partículas', color: '#c084fc' },
+  environment: { label: 'Entorno e Iluminación', color: 'var(--blender-green)' },
+  all: { label: 'Todo del objeto', color: 'var(--accent-bright)' }
+};
+let activePropCategory = 'object';
 
 function setPropCategory(cat) {
   document.body.classList.remove('panel-list'); // en tablet: deja la lista y muestra propiedades
-  activePropCategory = cat || 'all';
+  activePropCategory = PROP_CAT_META[cat] ? cat : 'object';
+  const meta = PROP_CAT_META[activePropCategory];
+  if (propCatTitleEl) propCatTitleEl.textContent = meta.label;
+  if (propCatDotEl) propCatDotEl.style.background = meta.color;
   propIconRailBtns.forEach(b => b.classList.toggle('active', b.dataset.propCat === activePropCategory));
   if (activePropCategory === 'environment') {
     if (tabAttributesEl) tabAttributesEl.classList.remove('active');
@@ -181,7 +194,7 @@ function setPropCategory(cat) {
     if (tabEnvironmentEl) tabEnvironmentEl.classList.remove('active');
     if (tabAttributesEl) tabAttributesEl.classList.add('active');
     if (propsPanelEl) {
-      propsPanelEl.classList.remove('cat-object', 'cat-modifiers', 'cat-material');
+      propsPanelEl.classList.remove('cat-object', 'cat-modifiers', 'cat-material', 'cat-fx');
       if (activePropCategory !== 'all') propsPanelEl.classList.add('cat-' + activePropCategory);
     }
   }
@@ -190,6 +203,7 @@ function setPropCategory(cat) {
 propIconRailBtns.forEach(btn => {
   btn.addEventListener('click', () => setPropCategory(btn.dataset.propCat));
 });
+setPropCategory('object');
 
 // Collapsible Blender property section headers
 document.querySelectorAll('.prop-section-header').forEach(hdr => {
@@ -7167,7 +7181,7 @@ function activateRightMobileTab(targetId) {
   } else if (targetId === 'tabAttributes') {
     if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
     if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
-    if (activePropCategory === 'environment') setPropCategory('all');
+    if (activePropCategory === 'environment') setPropCategory('object');
   } else if (targetId === 'tabEnvironment') {
     if (outlinerPaneEl) outlinerPaneEl.classList.remove('mobile-active');
     if (propertiesDockEl) propertiesDockEl.classList.add('mobile-active');
@@ -17192,7 +17206,7 @@ partFX = initPartFX({
   },
   radiusOf: e => e.kind === 'tube' ? (e.tubeRootRadius || 0) * 0.8 : 0,
   makeSeeThrough(list) {
-    list.forEach(e => forEachMaterial(e, m => { m.opacity = 0.28; m.transparent = true; m.needsUpdate = true; }));
+    list.forEach(e => forEachMaterial(e, m => { m.opacity = 0.28; m.transparent = true; m.depthWrite = false; m.needsUpdate = true; }));
     if (selectedId != null) selectObject(selectedId);
     pushHistory();
   },

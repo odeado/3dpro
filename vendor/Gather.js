@@ -259,26 +259,28 @@ export function createGather(ctx) {
   // ---------- panel ----------
   const style = document.createElement('style');
   style.textContent = `
-    #gatherSection .gather-row { display:flex; align-items:center; gap:8px; font-size:12px; }
-    #gatherSection .gather-row > span { width:78px; flex:none; }
+    #gatherSection .gather-row { display:flex; align-items:center; gap:7px; font-size:11.5px; color:#cfcfcf; }
+    #gatherSection .gather-row > span { width:66px; flex:none; color:#a8a8a8; font-size:11px; }
     #gatherSection .gather-row select, #gatherSection .gather-row input[type=range] { flex:1; min-width:0; }
-    #gatherSection select { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:4px; padding:5px; }
-    #gatherSection button { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:6px; padding:9px; cursor:pointer; font-size:13px; }
-    #gatherSection button[data-a=play] { border-color:#3b82f6; font-weight:600; }
-    #gatherSection .gather-note { font-size:11px; opacity:0.7; }`;
+    #gatherSection .gather-row input[type=checkbox] { width:15px; height:15px; flex:none; accent-color:var(--accent); cursor:pointer; }
+    #gatherSection select { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:4px; padding:3px 6px; height:26px; box-sizing:border-box; font-size:11px; }
+    #gatherSection button { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:5px; padding:6px 10px; min-height:28px; cursor:pointer; font-size:11.5px; font-weight:600; box-sizing:border-box; }
+    #gatherSection button:hover { background:#333740; }
+    #gatherSection button[data-a=play] { border-color:#3b82f6; background:#1c2d4a; color:#cfe2ff; }
+    #gatherSection .gather-note { font-size:10.5px; color:#8e949f; line-height:1.35; }`;
   document.head.appendChild(style);
   const section = document.createElement('div');
   section.id = 'gatherSection';
-  section.className = 'prop-section-block prop-cat-material';
+  section.className = 'prop-section-block prop-cat-fx';
   const select = (key, label, entries) => `<label class="gather-row"><span>${label}</span><select data-k="${key}">${entries.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select></label>`;
   section.innerHTML = `
     <div class="prop-section-header"><span>🧩 Formar con partículas</span><span class="prop-section-caret">▼</span></div>
-    <div class="prop-group" style="display:flex; flex-direction:column; gap:8px;">
+    <div class="prop-group" style="display:flex; flex-direction:column; gap:7px;">
       <button type="button" data-a="play">▶ Formar</button>
       ${select('style', 'Llegan', Object.entries(STYLES))}
       ${select('count', 'Cantidad', Object.entries(COUNTS).map(([k, v]) => [k, v[0]]))}
       <label class="gather-row"><span>Tamaño</span><input type="range" data-k="size" min="40" max="250" step="10"></label>
-      <label class="gather-row"><span>Demora</span><input type="range" data-k="seconds" min="2" max="15" step="1"><b data-sec></b></label>
+      <label class="gather-row"><span>Demora (s)</span><input type="range" data-k="seconds" min="2" max="15" step="1"></label>
       ${select('end', 'Al final', [['modelo', 'Aparece el modelo'], ['puntos', 'Quedan las partículas']])}
       <label class="gather-row"><input type="checkbox" data-k="loop"> Repetir sin parar</label>
       <button type="button" data-a="video">🎬 Guardar video</button>
@@ -289,7 +291,8 @@ export function createGather(ctx) {
 
   function refresh() {
     section.querySelectorAll('[data-k]').forEach(i => { if (i.type === 'checkbox') i.checked = !!opts[i.dataset.k]; else i.value = opts[i.dataset.k]; });
-    section.querySelector('[data-sec]').textContent = opts.seconds + ' s';
+    const secEl = section.querySelector('[data-sec]');
+    if (secEl) secEl.textContent = opts.seconds + ' s';
     section.querySelector('[data-a=play]').textContent = run ? '■ Parar' : '▶ Formar';
   }
   section.querySelectorAll('[data-k]').forEach(input => input.addEventListener('change', () => {

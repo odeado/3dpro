@@ -47,6 +47,7 @@ export const PIECE_FX = {
     check('inside', 'Por dentro del tubo', false),
     range('amount', 'Cantidad (%)', 5, 300, 100), range('size', 'Tamaño (%)', 10, 400, 100), range('speed', 'Velocidad (%)', 0, 300, 100),
     color('color', 'Color', PRESETS.fire.color),
+    range('bright', 'Brillo (%)', 20, 400, 100),
     ...[range('gravity', 'Gravedad (+ cae, − sube)', -100, 100, 0), range('wind', 'Viento (%)', 0, 100, 0), range('windDir', 'Hacia dónde sopla (°)', 0, 345, 0, 15),
       select('from', 'Salen de', [['auto', 'Automático'], ['top', 'La parte de arriba'], ['all', 'Toda la pieza'], ['bottom', 'La parte de abajo']]),
       check('follow', 'El chorro sigue el giro de la pieza'), check('bounce', 'Rebotan en las piezas'),
@@ -1492,6 +1493,15 @@ export function initPartFX(app) {
         const centre = f.c;
         const near = c.bounce ? boxes.filter(b => b.id !== e.id && !b.box.containsPoint(centre)).map(b => b.box).slice(0, 200) : [];
         const tubePath = c.inside ? pathInside(e) : null;
+        if (c.inside && e.mesh && e.mesh.material) {
+          const mats = Array.isArray(e.mesh.material) ? e.mesh.material : [e.mesh.material];
+          mats.forEach(m => {
+            if (m && m.transparent && m.opacity < 0.95 && m.depthWrite !== false) {
+              m.depthWrite = false;
+              m.needsUpdate = true;
+            }
+          });
+        }
         const em = particles.update(emitters.get(e.id), {
           mesh: e.mesh, c, unit, beat: beatOf(c), template: t && t !== e && t.mesh?.isMesh ? t.mesh : null, glowColor: neon ? neon.color : '', tubePath
         }, { group: fxGroup, glowPass, t: clock, dt: step, factor, boxes: near, floor: floor.y });
@@ -1551,7 +1561,16 @@ export function initPartFX(app) {
     insideBtn.className = 'context-btn';
     insideBtn.style.cssText = `width:100%;justify-content:center;font-weight:600;${insideOn ? 'background:#183848;border-color:#38bdf8;color:#9ef0ff;' : 'background:#23262e;border-color:#3f4450;color:#d6dce6;'}`;
     insideBtn.textContent = insideOn ? '✓ 🫧 Por dentro del tubo: ON' : '🫧 Meter partículas dentro del tubo';
-    insideBtn.addEventListener('click', () => { write({ on: true, inside: !insideOn }); redraw(); });
+    insideBtn.addEventListener('click', () => {
+      if (!insideOn) {
+        const patch = { on: true, inside: true };
+        if (!(current && current.bright > 100)) patch.bright = 240;
+        write(patch);
+      } else {
+        write({ on: true, inside: false });
+      }
+      redraw();
+    });
     tubeWrap.appendChild(insideBtn);
     if (insideOn) {
       const seeBtn = document.createElement('button');
@@ -2347,16 +2366,18 @@ export function initPartFX(app) {
   function buildUI() {
     const style = document.createElement('style');
     style.textContent = `
-      #fxSection details, #fxEnvPanel details { border:1px solid #3a3a3a; border-radius:6px; padding:2px 8px; }
-      #fxSection summary, #fxEnvPanel summary { display:flex; align-items:center; gap:8px; cursor:pointer; padding:7px 0; font-size:12px; list-style:none; }
-      #fxSection summary::after, #fxEnvPanel summary::after { content:'▸'; margin-left:auto; opacity:.6; }
+      #fxSection details, #fxEnvPanel details { border:1px solid #383b42; border-radius:6px; padding:2px 8px; background:#23252a; }
+      #fxSection summary, #fxEnvPanel summary { display:flex; align-items:center; gap:7px; cursor:pointer; padding:6px 0; font-size:11.5px; font-weight:600; color:#e2e6ee; list-style:none; }
+      #fxSection summary::after, #fxEnvPanel summary::after { content:'▸'; margin-left:auto; opacity:.6; font-size:10px; }
       #fxSection details[open] > summary::after, #fxEnvPanel details[open] > summary::after { content:'▾'; }
-      #fxSection summary input, #fxEnvPanel summary input { width:18px; height:18px; flex:none; }
-      .fx-row { display:flex; flex-direction:column; gap:3px; margin:0 0 8px; font-size:11px; color:#b8bec8; }
+      #fxSection summary input, #fxEnvPanel summary input { width:15px; height:15px; flex:none; accent-color:var(--accent); cursor:pointer; }
+      .fx-row { display:flex; flex-direction:column; gap:3px; margin:0 0 7px; font-size:11px; color:#b8bec8; }
       .fx-row input[type=range] { width:100%; }
-      .fx-row select { background:var(--bg-input,#222); color:inherit; border:1px solid #3f3f3f; border-radius:4px; padding:4px; }
-      .fx-row input[type=color] { width:100%; height:26px; background:none; border:1px solid #444; border-radius:4px; padding:0; }
-      .fx-row.fx-check { flex-direction:row; align-items:center; gap:8px; }
+      .fx-row select { background:var(--bg-input,#222); color:inherit; border:1px solid #3f3f3f; border-radius:4px; padding:3px 6px; height:26px; box-sizing:border-box; font-size:11px; }
+      .fx-row input[type=color] { width:100%; height:24px; background:none; border:1px solid #444; border-radius:4px; padding:0; cursor:pointer; }
+      .fx-row.fx-check { flex-direction:row; align-items:center; gap:7px; }
+      .fx-row.fx-check input[type=checkbox] { width:15px; height:15px; flex:none; accent-color:var(--accent); cursor:pointer; }
+      #fxSection .context-btn { min-height:26px; padding:4px 8px; font-size:11px; box-sizing:border-box; }
       #fxEnvPanel { position:absolute; top:52px; right:10px; width:260px; max-height:calc(100% - 70px); overflow:auto; z-index:30; display:none; flex-direction:column; gap:6px; background:rgba(30,32,36,.97); border:1px solid #444; border-radius:10px; padding:10px; color:#ddd; }
       #fxEnvPanel h4 { margin:0; font-size:13px; display:flex; justify-content:space-between; align-items:center; }`;
     document.head.appendChild(style);
@@ -2416,7 +2437,7 @@ export function initPartFX(app) {
     // --- seccion de la pieza, en el panel de la derecha
     const section = document.createElement('div');
     section.id = 'fxSection';
-    section.className = 'prop-section-block prop-cat-material';
+    section.className = 'prop-section-block prop-cat-fx';
     section.style.display = 'none';
     section.innerHTML = '<div class="prop-section-header"><span>Efectos ✨</span><span class="prop-section-caret">▼</span></div><div class="prop-group"></div>';
     section.firstChild.addEventListener('click', () => section.classList.toggle('collapsed'));

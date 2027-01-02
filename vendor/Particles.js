@@ -61,12 +61,12 @@ export function createParticles(THREE) {
   const V = () => new THREE.Vector3();
   const rnd = Math.random;
 
-  const material = (preset, glowPass) => new THREE.ShaderMaterial({
+  const material = (preset, glowPass, forceAdd = false) => new THREE.ShaderMaterial({
     transparent: true, depthWrite: false,
-    blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: preset.add ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
+    blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: (preset.add || forceAdd) ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
     blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
     defines: { SHAPE: preset.shape },
-    uniforms: { t: { value: 0 }, uPass: glowPass },
+    uniforms: { t: { value: 0 }, uPass: glowPass, uBright: { value: 1 } },
     vertexShader: `
       attribute vec3 iPos, iVel, iCol; attribute vec4 iInfo; uniform float t;
       varying vec2 vUv; varying vec3 vCol; varying float vAge, vSeed, vAlpha, vFlip;
@@ -94,7 +94,7 @@ export function createParticles(THREE) {
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: `
-      uniform float t, uPass; varying vec2 vUv; varying vec3 vCol; varying float vAge, vSeed, vAlpha, vFlip;
+      uniform float t, uPass, uBright; varying vec2 vUv; varying vec3 vCol; varying float vAge, vSeed, vAlpha, vFlip;
       float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
       float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
         return mix(mix(h21(i), h21(i+vec2(1,0)), f.x), mix(h21(i+vec2(0,1)), h21(i+vec2(1,1)), f.x), f.y); }
@@ -134,9 +134,12 @@ export function createParticles(THREE) {
           a = (glow * 1.1 + star * 0.7) * tw * fade;
           col = mix(vCol, vec3(1.0), clamp(pow(glow, 2.0) * 1.3, 0.0, 1.0));
         #endif
-        a *= vAlpha * mix(1.0, 0.55, uPass);
+        float br = max(0.2, uBright);
+        col = mix(col, vec3(1.0), clamp((br - 1.0) * 0.28 * max(0.0, 1.0 - d), 0.0, 0.72));
+        col *= mix(1.0, br, 0.85);
+        a = clamp(a * vAlpha * mix(1.0, br, 0.6) * mix(1.0, clamp(0.65 * br, 0.55, 2.2), uPass), 0.0, 1.0);
         if (a < 0.004) discard;
-        gl_FragColor = vec4(col, clamp(a, 0.0, 1.0));
+        gl_FragColor = vec4(col, a);
         #include <colorspace_fragment>
       }`
   });
@@ -224,17 +227,27 @@ export function createParticles(THREE) {
     const { mesh, c } = e, preset = PRESETS[c.type] || PRESETS.fire, unit = e.unit;
     let n = Math.max(1, Math.round(preset.n * c.amount / 100 * ctx.factor));
     if (e.template) n = Math.min(PIECES, Math.max(1, Math.round(n * 0.35)));
-    const key = [c.type, n, e.template ? e.template.geometry.uuid + (e.glowColor || '') : '', c.from, c.follow, c.inside ? 1 : 0].join();
+    const bright = Math.max(0.2, (c.bright ?? 100) / 100);
+    const brightAdd = (c.inside && (c.bright ?? 100) > 130) ? 1 : 0;
+    const tplGlowTag = (e.template && c.inside && (c.bright ?? 100) > 115) ? 'g' : '';
+    const key = [c.type, n, e.template ? e.template.geometry.uuid + (e.glowColor || '') + tplGlowTag : '', c.from, c.follow, c.inside ? 1 : 0, brightAdd].join();
     if (!em || em.key !== key) {
       dropEmitter(em, ctx.group);
       em = { key, n, pos: new Float32Array(n * 3), vel: new Float32Array(n * 3), age: new Float32Array(n), life: new Float32Array(n), seed: new Float32Array(n), u: new Float32Array(n), rad: new Float32Array(n), ang: new Float32Array(n), spd: new Float32Array(n), fresh: true };
       if (e.template) {
         em.template = e.template;
-        if (e.glowColor) em.ownMat = new THREE.MeshBasicMaterial({ color: e.glowColor });
-        const src = em.ownMat || (Array.isArray(e.template.material) ? e.template.material[0] : e.template.material);
+        const tplSrcMat = Array.isArray(e.template.material) ? e.template.material[0] : e.template.material;
+        if (e.glowColor) {
+          em.ownBaseCol = new THREE.Color(e.glowColor);
+          em.ownMat = new THREE.MeshBasicMaterial({ color: em.ownBaseCol.clone().multiplyScalar(Math.min(2.4, Math.max(1, bright))) });
+        } else if (c.inside && bright > 1.15) {
+          em.ownBaseCol = (tplSrcMat && tplSrcMat.color) ? tplSrcMat.color.clone() : new THREE.Color(0xffffff);
+          em.ownMat = new THREE.MeshBasicMaterial({ color: em.ownBaseCol.clone().multiplyScalar(Math.min(2.4, bright)) });
+        }
+        const src = em.ownMat || tplSrcMat;
         em.obj = new THREE.InstancedMesh(e.template.geometry, src, n);
         em.obj.userData.shared = true;
-        if (e.glowColor) em.obj.userData.fxGlow = true;
+        if (e.glowColor || (c.inside && bright > 1.15)) em.obj.userData.fxGlow = true;
       } else {
         const g = new THREE.InstancedBufferGeometry();
         g.index = quad.index.clone();
@@ -242,12 +255,12 @@ export function createParticles(THREE) {
         for (const [name, size] of [['iPos', 3], ['iVel', 3], ['iCol', 3], ['iInfo', 4]]) g.setAttribute(name, new THREE.InstancedBufferAttribute(new Float32Array(n * size), size).setUsage(THREE.DynamicDrawUsage));
         g.instanceCount = n;
         g.boundingSphere = new THREE.Sphere(V(), 1e9);
-        em.obj = new THREE.Mesh(g, material(preset, ctx.glowPass));
-        if (preset.add) em.obj.userData.fxGlow = true;
+        em.obj = new THREE.Mesh(g, material(preset, ctx.glowPass, !!brightAdd));
+        if (preset.add || c.inside || bright > 1.2) em.obj.userData.fxGlow = true;
       }
       em.obj.frustumCulled = false;
       em.obj.raycast = () => {};
-      em.obj.renderOrder = 3;
+      em.obj.renderOrder = c.inside ? 6 : 3;
       ctx.group.add(em.obj);
     }
 
@@ -408,6 +421,11 @@ export function createParticles(THREE) {
         em.obj.setMatrixAt(i, m);
       }
       em.obj.instanceMatrix.needsUpdate = true;
+      if (em.ownMat && em.ownBaseCol) {
+        em.ownMat.color.copy(em.ownBaseCol).multiplyScalar(Math.min(2.4, Math.max(0.2, bright)));
+      }
+      em.obj.userData.fxGlow = !!(e.glowColor || (c.inside && bright > 1.15));
+      em.obj.renderOrder = c.inside ? 6 : 3;
     } else {
       const at = em.obj.geometry.attributes, col = new THREE.Color(), party = c.type === 'confetti' && /^#f{6}$/i.test(c.color);
       const windV = inTube ? [0, 0, 0] : [windX, 0, windZ];
@@ -424,6 +442,9 @@ export function createParticles(THREE) {
       }
       at.iPos.needsUpdate = at.iVel.needsUpdate = at.iCol.needsUpdate = at.iInfo.needsUpdate = true;
       em.obj.material.uniforms.t.value = ctx.t;
+      em.obj.material.uniforms.uBright.value = bright;
+      em.obj.userData.fxGlow = !!(preset.add || c.inside || bright > 1.2);
+      em.obj.renderOrder = c.inside ? 6 : 3;
     }
     em.center = V().copy(mid).setY(preset.dir === 'up' ? box.max.y + unit * 0.35 : mid.y);
     return em;
