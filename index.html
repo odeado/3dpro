@@ -179,6 +179,9 @@
     width: 14px; height: 14px; fill: none; stroke: currentColor;
     stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
   }
+  #editDragBox { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 30; display: none; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: rgba(28,28,28,0.92); border: 1px solid #b87624; color: #ffd08a; font-size: 13px; white-space: nowrap; max-width: calc(100% - 16px); }
+  #editRow .context-btn.active { background: #ffb347 !important; border-color: #ffd08a !important; color: #1b1b1b !important; }
+  #editDragBox input { width: 72px; font-size: 14px; padding: 4px 6px; border-radius: 4px; border: 1px solid #555; background: #1b1b1b; color: #fff; }
   .context-slider { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
   .context-slider input[type="range"] { width: 66px; cursor: pointer; accent-color: var(--accent); }
   .shape-num { width: 58px !important; padding: 3px 5px; background: #1b1b1b; border: 1px solid #3c3c3c; border-radius: 4px; }
@@ -1283,8 +1286,9 @@
       </div>
 
       <div id="editRow" class="context-group" style="display:none; flex-wrap:wrap;">
-        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Extruir caras seleccionadas (E)">Extruir (E)</button>
-        <label class="context-slider">Dist<input id="editExtrudeDist" type="range" min="-60" max="80" step="2" value="20"><span id="editExtrudeDistVal" class="context-slider-value">20 mm</span></label>
+        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Tocalo y arrastrá: la cara sale siguiendo el lápiz (E)">Extruir</button>
+        <button id="editMoveBtn" class="context-btn" title="Tocalo y arrastrá para mover las caras (M)">Mover</button>
+        <button id="editSizeBtn" class="context-btn" title="Tocalo y arrastrá para achicar o agrandar las caras (T)">Tamaño</button>
         <button id="editInsetBtn" class="context-btn" title="Crear marco interior (I)">Inset (I)</button>
         <button id="editScaleDownBtn" class="context-btn" title="Achicar cara">Esc−</button>
         <button id="editScaleUpBtn" class="context-btn" title="Agrandar cara">Esc+</button>

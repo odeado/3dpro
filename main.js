@@ -53,12 +53,12 @@ import {
   extrudeSelectedFaces,
   insetSelectedFaces,
   scaleSelectedFaces,
-  nudgeSelectedFacesNormal,
   deleteSelectedFaces,
   buildEditHighlightGeometry,
   buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
+import { vertexKey, edgeId, meshSurface, faceRing, edgeLoop, loopCut, mirrorEdge, transformVertices, smoothQuads } from './vendor/EditTools.js';
 import {
   MOVES, MY_MOVE, clipFrames, moveDuration, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
@@ -680,7 +680,8 @@ function serializeGeometry(geo) {
     normal: geo.attributes.normal ? Array.from(geo.attributes.normal.array) : null,
     uv: geo.attributes.uv ? Array.from(geo.attributes.uv.array) : null,
     index: geo.index ? Array.from(geo.index.array) : null,
-    ...(geo.userData.parts ? { parts: geo.userData.parts } : {}) // cara, bisel y costado
+    ...(geo.userData.parts ? { parts: geo.userData.parts } : {}), // cara, bisel y costado
+    ...(geo.userData.quads ? { quads: geo.userData.quads } : {}) // que triangulos forman cada cuadro (Edicion)
   };
 }
 
@@ -691,6 +692,7 @@ function geometryFromSerialized(data) {
   if (data.uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
   if (data.index) geo.setIndex(data.index);
   if (data.parts) geo.userData.parts = data.parts;
+  if (data.quads) geo.userData.quads = data.quads;
   geo.computeBoundingSphere();
   return geo;
 }
@@ -8974,7 +8976,10 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     setMode(toolMode === 'edit' ? lastObjectTransformMode : 'edit');
   }
-  else if (toolMode === 'edit' && key === 'e') { e.preventDefault(); runEditExtrude(); }
+  else if (toolMode === 'edit' && key === 'e') { e.preventDefault(); toggleEditArm('extrude'); }
+  else if (toolMode === 'edit' && key === 'm') { e.preventDefault(); toggleEditArm('move'); }
+  else if (toolMode === 'edit' && key === 't') { e.preventDefault(); toggleEditArm('size'); }
+  else if (toolMode === 'edit' && key === 'c') { e.preventDefault(); toggleEditArm('cut'); }
   else if (toolMode === 'edit' && key === 'i') { e.preventDefault(); runEditInset(); }
   else if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); }
   else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -14144,13 +14149,14 @@ document.getElementById('monoGuideClose').addEventListener('click', () => showMo
 // --- Edit Mode (Caras / Quads / Extrusión / Inset) ---
 const editRow = document.getElementById('editRow');
 const editExtrudeBtn = document.getElementById('editExtrudeBtn');
-const editExtrudeDist = document.getElementById('editExtrudeDist');
-const editExtrudeDistVal = document.getElementById('editExtrudeDistVal');
+const editMoveBtn = document.getElementById('editMoveBtn');
+const editSizeBtn = document.getElementById('editSizeBtn');
 const editInsetBtn = document.getElementById('editInsetBtn');
-const editScaleDownBtn = document.getElementById('editScaleDownBtn');
-const editScaleUpBtn = document.getElementById('editScaleUpBtn');
-const editPushInBtn = document.getElementById('editPushInBtn');
-const editPushOutBtn = document.getElementById('editPushOutBtn');
+const editPickMode = document.getElementById('editPickMode');
+const editPaintBtn = document.getElementById('editPaintBtn');
+const editLoopBtn = document.getElementById('editLoopBtn');
+const editCutBtn = document.getElementById('editCutBtn');
+const editSmooth = document.getElementById('editSmooth');
 const editSubdivBtn = document.getElementById('editSubdivBtn');
 const editDeleteFaceBtn = document.getElementById('editDeleteFaceBtn');
 const editSymX = document.getElementById('editSymX');
@@ -14163,8 +14169,23 @@ let editSelectedGroups = new Set();
 let editWireMesh = null;
 let editHighlightMesh = null;
 let editBorderMesh = null;
+let editPickKind = 'face';     // 'face' | 'edge' | 'point'
+let editPicked = new Set();    // bordes (id) o puntos (clave) elegidos
+let editPointer = null;        // lo ultimo tocado, para "Vuelta"
+let editSmoothMesh = null;
+let editSurface = null;
+
+function clearEditSmooth() {
+  if (!editSmoothMesh) return;
+  const owner = editSmoothMesh.parent;
+  if (owner) [owner.material].flat().forEach(m => { m.visible = true; });
+  editSmoothMesh.removeFromParent();
+  editSmoothMesh.geometry.dispose();
+  editSmoothMesh = null;
+}
 
 function clearEditOverlays() {
+  clearEditSmooth();
   if (editWireMesh) {
     editWireMesh.removeFromParent();
     if (editWireMesh.geometry) editWireMesh.geometry.dispose();
@@ -14187,8 +14208,9 @@ function clearEditOverlays() {
 
 function updateEditSelLabel() {
   if (!editSelCount) return;
-  const n = editSelectedGroups.size;
-  editSelCount.textContent = n === 1 ? '1 cara' : `${n} caras`;
+  const n = editPickKind === 'face' ? editSelectedGroups.size : editPicked.size;
+  const [one, many] = { face: ['cara', 'caras'], edge: ['borde', 'bordes'], point: ['punto', 'puntos'] }[editPickKind];
+  editSelCount.textContent = `${n} ${n === 1 ? one : many}`;
 }
 
 function refreshEditOverlays() {
@@ -14198,7 +14220,24 @@ function refreshEditOverlays() {
   if (!entry || !entry.mesh || !entry.mesh.geometry) { updateEditSelLabel(); return; }
 
   editTopo = buildFaceGroups(entry.mesh.geometry);
+  editSurface = null;
   const sym = editSymX ? editSymX.checked : true;
+
+  // "Ver suave": se ve la pieza suavizada y encima la malla que se edita.
+  if (editSmooth?.checked) {
+    let smooth = smoothQuads(entry.mesh.geometry);
+    const twice = smooth && smoothQuads(smooth);
+    if (twice) { smooth.dispose(); smooth = twice; }
+    const material = [entry.mesh.material].flat()[0];
+    if (smooth && material) {
+      const copy = material.clone();
+      editSmoothMesh = new THREE.Mesh(smooth, copy);
+      editSmoothMesh.userData.isEditorOverlay = true;
+      editSmoothMesh.raycast = () => {};
+      entry.mesh.add(editSmoothMesh);
+      [entry.mesh.material].flat().forEach(m => { m.visible = false; });
+    }
+  }
 
   const wireGeo = buildCleanQuadWireGeometry(editTopo);
   const wireMat = new THREE.LineBasicMaterial({ color: 0x161920, transparent: true, opacity: 0.85, depthTest: true });
@@ -14208,7 +14247,8 @@ function refreshEditOverlays() {
   editWireMesh.raycast = () => {};
   entry.mesh.add(editWireMesh);
 
-  if (editSelectedGroups.size > 0) {
+  if (editPickKind !== 'face') drawEditPicked(entry, sym);
+  if (editPickKind === 'face' && editSelectedGroups.size > 0) {
     const hiGeo = buildEditHighlightGeometry(editTopo, editSelectedGroups, sym);
     const hiMat = new THREE.MeshBasicMaterial({
       color: 0x00e5ff,
@@ -14250,10 +14290,15 @@ function enterEditMode(entry) {
 }
 
 function exitEditMode() {
+  cancelEditDrag();
+  armEditDrag(null);
+  hideEditDragBox();
   clearEditOverlays();
   editEntryId = null;
   editTopo = null;
   editSelectedGroups = new Set();
+  editPicked = new Set();
+  editPointer = null;
   updateEditSelLabel();
 }
 
@@ -14276,16 +14321,6 @@ function applyEditResult(res, label) {
   return true;
 }
 
-function runEditExtrude() {
-  if (toolMode !== 'edit' || editEntryId == null) return;
-  const entry = sceneObjects.get(editEntryId);
-  if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para extruir.', 'info'); return; }
-  const dist = editExtrudeDist ? (parseFloat(editExtrudeDist.value) || 20) : 20;
-  const sym = editSymX ? editSymX.checked : true;
-  const res = extrudeSelectedFaces(entry.mesh.geometry, editSelectedGroups, dist, sym);
-  applyEditResult(res, `Extruir ${dist} mm`);
-}
-
 function runEditInset() {
   if (toolMode !== 'edit' || editEntryId == null) return;
   const entry = sceneObjects.get(editEntryId);
@@ -14293,24 +14328,6 @@ function runEditInset() {
   const sym = editSymX ? editSymX.checked : true;
   const res = insetSelectedFaces(entry.mesh.geometry, editSelectedGroups, 0.28, sym);
   applyEditResult(res, 'Inset aplicado');
-}
-
-function runEditScale(factor) {
-  if (toolMode !== 'edit' || editEntryId == null) return;
-  const entry = sceneObjects.get(editEntryId);
-  if (!entry || !editSelectedGroups.size) return;
-  const sym = editSymX ? editSymX.checked : true;
-  const res = scaleSelectedFaces(entry.mesh.geometry, editSelectedGroups, factor, sym);
-  applyEditResult(res);
-}
-
-function runEditNormalNudge(dist) {
-  if (toolMode !== 'edit' || editEntryId == null) return;
-  const entry = sceneObjects.get(editEntryId);
-  if (!entry || !editSelectedGroups.size) return;
-  const sym = editSymX ? editSymX.checked : true;
-  const res = nudgeSelectedFacesNormal(entry.mesh.geometry, editSelectedGroups, dist, sym);
-  applyEditResult(res);
 }
 
 function runEditDelete() {
@@ -14326,47 +14343,538 @@ function runEditSubdiv() {
   if (toolMode !== 'edit' || editEntryId == null) return;
   const entry = sceneObjects.get(editEntryId);
   if (!entry) return;
-  applySubdivisionSurface(entry);
-  editSelectedGroups = new Set();
-  refreshEditOverlays();
+  const smooth = smoothQuads(entry.mesh.geometry);
+  if (!smooth) { showToast('La malla ya tiene demasiados polígonos.', 'info'); return; }
+  editPicked = new Set();
+  hideEditDragBox();
+  applyEditResult({ geometry: smooth, selectedGroupIds: new Set() }, 'Subdividida');
 }
 
-// Cada toque suma la cara (o la quita si ya estaba): en la tablet no hay Shift.
-// Un toque fuera de la pieza suelta todas.
-function handleEditModePick(clientX, clientY) {
-  if (editEntryId == null) return false;
+// ---- Extruir / Mover / Tamaño arrastrando ----
+// Como en Blender: se elige la herramienta y la cara sigue al lapiz. Con lapiz o
+// mouse, arrastrar desde algo ya elegido lo extruye (o lo mueve, si son bordes
+// o puntos) y arrastrar desde algo sin elegir va eligiendo por donde pasa.
+// Con el dedo y sin herramienta elegida, arrastrar sigue girando la vista.
+const EDIT_OPS = {
+  extrude: { name: 'Extruir', unit: 'mm', btn: editExtrudeBtn },
+  move: { name: 'Mover', unit: 'mm', btn: editMoveBtn },
+  size: { name: 'Tamaño', unit: '%', btn: editSizeBtn },
+  cut: { name: 'Cortar', unit: '%', btn: editCutBtn },
+  paint: { name: 'Pasar', unit: '', btn: editPaintBtn }
+};
+let editArmed = null;  // herramienta esperando un arrastre
+let editDrag = null;   // el arrastre en curso
+let editLast = null;   // lo ultimo hecho, para corregir el numero
+let editAxis = '';     // Mover y Tamaño: libre o en un eje
+
+const editDragBox = document.createElement('div');
+editDragBox.id = 'editDragBox';
+editDragBox.innerHTML = '<span></span><input type="number" step="1"><span></span><span class="eje"><button type="button" data-eje="">Libre</button><button type="button" data-eje="x">X</button><button type="button" data-eje="y">Y</button><button type="button" data-eje="z">Z</button></span>';
+wrap.appendChild(editDragBox);
+const editDragText = editDragBox.children[0];
+const editDragInput = editDragBox.querySelector('input');
+const editDragUnit = editDragBox.children[2];
+const editDragAxes = editDragBox.querySelector('.eje');
+
+function showEditDragBox(text, value, unit, axes) {
+  editDragBox.style.display = 'flex';
+  editDragText.textContent = text;
+  const withValue = value != null;
+  // Las flechitas envuelven al campo: se esconde todo junto.
+  const field = editDragInput.parentElement === editDragBox ? editDragInput : editDragInput.parentElement;
+  field.style.display = editDragUnit.style.display = withValue ? '' : 'none';
+  if (withValue) { editDragInput.value = value; editDragUnit.textContent = unit; }
+  editDragAxes.style.display = axes ? '' : 'none';
+  [...editDragAxes.children].forEach(b => b.classList.toggle('on', b.dataset.eje === editAxis));
+}
+const showEditOp = (kind, value) => showEditDragBox(EDIT_OPS[kind].name, value, EDIT_OPS[kind].unit, kind === 'move' || kind === 'size');
+function hideEditDragBox() {
+  editDragBox.style.display = 'none';
+  editLast = null;
+}
+
+const editSym = () => (editSymX ? editSymX.checked : true);
+const editSurfaceNow = () => (editSurface ||= meshSurface(editTopo));
+const editCount = () => (editPickKind === 'face' ? editSelectedGroups.size : editPicked.size);
+const editSet = () => (editPickKind === 'face' ? editSelectedGroups : editPicked);
+
+function armEditDrag(kind) {
+  editArmed = kind;
+  if (kind) editAxis = '';
+  Object.entries(EDIT_OPS).forEach(([k, op]) => op.btn?.classList.toggle('active', k === kind));
+}
+function toggleEditArm(kind) {
+  if (toolMode !== 'edit') return;
+  if (editPickKind !== 'face' && (kind === 'extrude' || kind === 'cut')) return;
+  if (editArmed === kind) { armEditDrag(null); hideEditDragBox(); return; }
+  armEditDrag(kind);
+  editLast = null;
+  const hint = kind === 'cut' ? 'toca un borde' : kind === 'paint' ? 'pasa por encima de lo que quieres elegir'
+    : editCount() ? 'arrastra' : 'arrastra desde la pieza';
+  showEditDragBox(`${EDIT_OPS[kind].name}: ${hint}`, null, '', kind === 'move' || kind === 'size');
+}
+
+// ---- Que hay bajo el lapiz ----
+function editCamera(clientX, clientY) {
   const entry = sceneObjects.get(editEntryId);
-  if (!entry || !entry.mesh) return false;
   const { rect, cam } = getPointerRayContext(clientX, clientY);
+  entry.mesh.updateWorldMatrix(true, false);
+  const toScreen = (v) => { // de coordenadas de la pieza a la pantalla
+    const p = v.clone().applyMatrix4(entry.mesh.matrixWorld).project(cam);
+    return new THREE.Vector2((p.x + 1) * rect.width / 2 + rect.left, (1 - p.y) * rect.height / 2 + rect.top);
+  };
+  return { entry, rect, cam, toScreen };
+}
+const segmentT = (p, a, b) => {
+  const d = b.clone().sub(a);
+  return d.lengthSq() ? Math.max(0, Math.min(1, p.clone().sub(a).dot(d) / d.lengthSq())) : 0;
+};
+
+// { group, id, point } de la cara, borde o punto que se toca; null si nada.
+function editHit(clientX, clientY) {
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !editTopo) return null;
+  const { rect, cam, toScreen } = editCamera(clientX, clientY);
   pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointer, cam);
-  const hits = raycaster.intersectObject(entry.mesh, false);
-  if (!hits.length || hits[0].faceIndex == null) {
-    editSelectedGroups.clear();
+  const hit = raycaster.intersectObject(entry.mesh, false)[0];
+  const at = new THREE.Vector2(clientX, clientY);
+  const group = hit && hit.faceIndex != null ? editTopo.triToGroup[hit.faceIndex] : null;
+  if (editPickKind === 'face') return group == null ? null : { group, id: group, point: hit.point };
+  const surf = editSurfaceNow();
+  // Dentro de una cara: lo mas cercano de esa cara. Apenas afuera: lo mas cercano a la vista.
+  let best = null, bestDist = group == null ? 18 : Infinity;
+  const polys = group == null ? surf.polys : [surf.polys[group]];
+  polys.forEach(poly => poly.forEach((p, i) => {
+    const q = poly[(i + 1) % poly.length];
+    const a = toScreen(p.v);
+    let d, id;
+    if (editPickKind === 'point') { d = a.distanceTo(at); id = p.k; }
+    else { const b = toScreen(q.v); d = a.clone().lerp(b, segmentT(at, a, b)).distanceTo(at); id = edgeId(p.k, q.k); }
+    if (d < bestDist) { bestDist = d; best = { group, id }; }
+  }));
+  return best;
+}
+
+// Un toque suma lo tocado (o lo quita si ya estaba): en la tablet no hay Shift.
+// Un toque fuera de la pieza suelta todo.
+function handleEditModePick(clientX, clientY) {
+  if (editEntryId == null) return false;
+  const hit = editHit(clientX, clientY);
+  const set = editSet();
+  if (!hit) {
+    set.clear();
+    editPointer = null;
     refreshEditOverlays();
     return false;
   }
-  if (!editTopo) editTopo = buildFaceGroups(entry.mesh.geometry);
-  const gid = editTopo.triToGroup[hits[0].faceIndex];
-  if (gid == null || gid < 0) return false;
-  if (editSelectedGroups.has(gid)) editSelectedGroups.delete(gid);
-  else editSelectedGroups.add(gid);
+  if (set.has(hit.id)) set.delete(hit.id);
+  else { set.add(hit.id); editPointer = { x: clientX, y: clientY, id: hit.id }; }
   refreshEditOverlays();
   return true;
 }
 
-if (editExtrudeDist) {
-  editExtrudeDist.addEventListener('input', () => {
-    if (editExtrudeDistVal) editExtrudeDistVal.textContent = `${editExtrudeDist.value} mm`;
+// Lo elegido de bordes y puntos, dibujado encima de la malla.
+function drawEditPicked(entry, sym) {
+  const surf = editSurfaceNow();
+  const at = new Map();
+  editTopo.tris.forEach(tr => tr.keys.forEach((k, i) => at.set(k, tr.verts[i])));
+  const mirrored = (k) => {
+    const [x, y, z] = k.split(',').map(Number);
+    return `${-x || 0},${y},${z}`;
+  };
+  const dots = [], lines = [];
+  const push = (list, k) => { const v = at.get(k); if (v) list.push(v.x, v.y, v.z); };
+  editPicked.forEach(id => {
+    if (editPickKind === 'point') { push(dots, id); if (sym) push(dots, mirrored(id)); return; }
+    const e = surf.edges.get(id);
+    if (!e) return;
+    const pairs = [[e.a, e.b]];
+    if (sym && surf.edges.has(edgeId(mirrored(e.a), mirrored(e.b)))) pairs.push([mirrored(e.a), mirrored(e.b)]);
+    pairs.forEach(([a, b]) => { push(lines, a); push(lines, b); push(dots, a); push(dots, b); });
   });
+  const group = new THREE.Group();
+  const geoOf = (data) => new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(data, 3));
+  const add = (obj) => { obj.userData.isEditorOverlay = true; obj.raycast = () => {}; obj.renderOrder = 13; group.add(obj); };
+  if (editPickKind === 'point') {
+    add(new THREE.Points(geoOf([...at.values()].flatMap(v => [v.x, v.y, v.z])), new THREE.PointsMaterial({ color: 0x101216, size: 6, sizeAttenuation: false })));
+  }
+  if (lines.length) add(new THREE.LineSegments(geoOf(lines), new THREE.LineBasicMaterial({ color: 0x00e5ff, depthTest: false })));
+  if (dots.length) add(new THREE.Points(geoOf(dots), new THREE.PointsMaterial({ color: 0x00e5ff, size: 10, sizeAttenuation: false, depthTest: false })));
+  group.userData.isEditorOverlay = true;
+  group.raycast = () => {};
+  entry.mesh.add(group);
+  editHighlightMesh = group;
 }
-if (editExtrudeBtn) editExtrudeBtn.addEventListener('click', runEditExtrude);
+
+// Puntos de cada cosa elegida (para mover y cambiar tamaño).
+function editLists(ids, side) {
+  if (editPickKind === 'face') {
+    return ids.map(i => [...new Set(editTopo.groups[i].tris.flatMap(t => editTopo.tris[t].keys))]);
+  }
+  const keys = [...new Set(ids.flatMap(id => id.split('|')))];
+  const x = (k) => Number(k.split(',')[0]) / 200;
+  if (editSym() && keys.every(k => Math.abs(x(k)) > 0.25)) {
+    return [keys.filter(k => x(k) * side > 0), keys.filter(k => x(k) * side < 0)].filter(l => l.length);
+  }
+  return [keys];
+}
+
+// ---- Cortar: que borde y a que altura ----
+function startEditCut(d) {
+  const hit = d.hit;
+  if (!hit || hit.group == null) return false;
+  const surf = editSurfaceNow();
+  const poly = surf.polys[hit.group];
+  if (poly.length !== 4) { showToast('Ahí no hay un cuadro para cortar.', 'info'); return false; }
+  const { toScreen } = editCamera(d.x, d.y);
+  const at = new THREE.Vector2(d.x, d.y);
+  let best = null;
+  poly.forEach((p, i) => {
+    const q = poly[(i + 1) % 4], a = toScreen(p.v), b = toScreen(q.v);
+    const t = segmentT(at, a, b), dist = a.clone().lerp(b, t).distanceTo(at);
+    if (!best || dist < best.dist) best = { dist, a: p.k, b: q.k, sa: a, sb: b };
+  });
+  Object.assign(d, best, {
+    entry: sceneObjects.get(editEntryId), base: sceneObjects.get(editEntryId).mesh.geometry,
+    sym: editSym(), baseSel: new Set(editSelectedGroups), started: true
+  });
+  d.value = cutValue(d, d.x, d.y);
+  return true;
+}
+function cutValue(d, x, y) {
+  const t = Math.round(segmentT(new THREE.Vector2(x, y), d.sa, d.sb) * 100);
+  return Math.abs(t - 50) <= 8 ? 50 : Math.max(5, Math.min(95, t)); // se pega al medio
+}
+
+// Prepara las cuentas para pasar del arrastre en pantalla a milimetros.
+function startEditDrag(d) {
+  if (d.kind === 'paint') { d.started = true; d.px = d.x; d.py = d.y; paintEditAt(d, d.x, d.y); return true; }
+  if (d.kind === 'cut') return startEditCut(d);
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !entry.mesh || !editTopo) return false;
+  const set = editSet();
+  if (!set.size) {
+    if (!d.hit) return false;
+    set.add(d.hit.id);
+  }
+  const sym = editSym();
+  const ids = [...set];
+  const touched = d.hit && set.has(d.hit.id) ? d.hit.id : null;
+  const center = new THREE.Vector3(), normal = new THREE.Vector3();
+  let side = 1;
+  if (editPickKind === 'face') {
+    const ref = touched != null ? editTopo.groups[touched] : null;
+    const faces = ref ? [ref] : ids.map(i => editTopo.groups[i]);
+    faces.forEach(g => { center.add(g.center); normal.add(g.normal); });
+    center.divideScalar(faces.length);
+    normal.divideScalar(faces.length);
+    side = Math.sign((ref || faces[0]).center.x) || 1;
+  } else {
+    const keys = (touched || ids[0]).split('|');
+    const at = new Map();
+    editTopo.tris.forEach(tr => tr.keys.forEach((k, i) => at.set(k, tr.verts[i])));
+    keys.forEach(k => center.add(at.get(k) || new THREE.Vector3()));
+    center.divideScalar(keys.length);
+    side = Math.sign(center.x) || 1;
+  }
+
+  const { rect, cam, toScreen } = editCamera(d.x, d.y);
+  const c2 = toScreen(center);
+  const world = center.clone().applyMatrix4(entry.mesh.matrixWorld);
+  const onScreen = (v) => {
+    const p = v.clone().project(cam);
+    return new THREE.Vector2((p.x + 1) * rect.width / 2 + rect.left, (1 - p.y) * rect.height / 2 + rect.top);
+  };
+  const right = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+  const up = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+  const pxPerMm = Math.max(1e-6, onScreen(world.clone().addScaledVector(right, 10)).distanceTo(c2) / 10);
+  const linear = new THREE.Matrix3().setFromMatrix4(entry.mesh.matrixWorld);
+  const inverse = linear.clone().invert();
+  const clear = normal.length() > 0.3; // caras enfrentadas (dos brazos) no tienen "un" frente
+  const worldNormal = normal.clone().normalize().applyMatrix3(linear);
+  const mmPerLocal = clear ? worldNormal.length() || 1 : entry.mesh.getWorldScale(new THREE.Vector3()).x || 1;
+  worldNormal.normalize();
+  const along = onScreen(world.clone().addScaledVector(worldNormal, 10)).sub(c2).divideScalar(10);
+
+  Object.assign(d, {
+    entry, sym, side, pick: editPickKind, ids: new Set(ids), lists: editLists(ids, side),
+    baseSel: new Set(set), base: entry.mesh.geometry, c2, right, up, pxPerMm, inverse, along, mmPerLocal, clear,
+    value: d.kind === 'size' ? 100 : 0, moveVec: new THREE.Vector3(), moveLength: 0, started: true
+  });
+  return true;
+}
+
+// La operacion sobre la malla de partida. value: mm, % de tamaño o % del corte.
+// Devuelve { geometry, select } o null si no cambia nada.
+function editOpResult(op, value) {
+  if (op.kind === 'cut') {
+    const first = loopCut(op.base, op.a, op.b, value / 100);
+    if (!first) return null;
+    let geometry = first.geometry;
+    const mirror = op.sym && mirrorEdge(geometry, op.a, op.b);
+    const second = mirror && loopCut(geometry, mirror.a, mirror.b, value / 100);
+    if (second) { geometry.dispose(); geometry = second.geometry; }
+    return { geometry, select: new Set() };
+  }
+  if (op.kind === 'extrude') {
+    const res = extrudeSelectedFaces(op.base, op.ids, value / op.mmPerLocal, op.sym);
+    return res && { geometry: res.geometry, select: res.selectedGroupIds };
+  }
+  let change;
+  if (op.kind === 'size') {
+    if (value === 100) return null;
+    change = { scale: Math.max(0, value) / 100 };
+  } else {
+    if (!value || !op.moveLength) return null;
+    change = { move: op.moveVec.clone().multiplyScalar(value / op.moveLength) };
+  }
+  const res = transformVertices(op.base, op.lists, change, { sym: op.sym, axis: op.axis, side: op.side });
+  if (!res) return null;
+  // Las caras conservan su numero; bordes y puntos se buscan en su lugar nuevo.
+  const now = (k) => res.moved.get(k) || k;
+  const select = op.pick === 'face' ? new Set(op.baseSel)
+    : new Set([...op.baseSel].map(id => { const [a, b] = id.split('|'); return b ? edgeId(now(a), now(b)) : now(a); }));
+  return { geometry: res.geometry, select };
+}
+
+function dragValue(d, x, y) {
+  if (d.kind === 'cut') return cutValue(d, x, y);
+  if (d.kind === 'size') {
+    const pull = (x - d.x) - (y - d.y); // derecha o arriba agranda
+    // En un eje, achicar llega hasta 0 para poder aplanar.
+    const pct = d.axis && pull < 0 ? 100 + pull / 2 : 100 * Math.exp(pull / 200);
+    return Math.round(Math.max(d.axis ? 0 : 5, Math.min(1000, pct)));
+  }
+  const delta = new THREE.Vector2(x - d.x, y - d.y);
+  if (d.kind === 'move') {
+    const w = new THREE.Vector3().addScaledVector(d.right, delta.x / d.pxPerMm).addScaledVector(d.up, -delta.y / d.pxPerMm);
+    w.applyMatrix3(d.inverse);
+    if (d.axis) ['x', 'y', 'z'].forEach(c => { if (c !== d.axis) w[c] = 0; });
+    const mm = Math.round(w.length() * d.mmPerLocal);
+    d.moveLength = mm;
+    d.moveVec.copy(w.setLength(mm / d.mmPerLocal));
+    return mm;
+  }
+  if (!d.clear) { // dos lados opuestos: alejarse del centro saca, acercarse mete
+    return Math.round((Math.hypot(x - d.c2.x, y - d.c2.y) - Math.hypot(d.x - d.c2.x, d.y - d.c2.y)) / d.pxPerMm);
+  }
+  const len = d.along.length();
+  // Cara mirando a la camara: su frente no se ve en pantalla, arriba saca y abajo mete.
+  if (len < d.pxPerMm * 0.25) return Math.round(-delta.y / d.pxPerMm);
+  return Math.round(delta.dot(d.along) / (len * len));
+}
+
+function showEditGeometry(d, res) {
+  const old = d.entry.mesh.geometry;
+  clearEditOverlays(); // "Ver suave" vuelve a mostrar el material antes de cambiar la malla
+  d.entry.mesh.geometry = res ? res.geometry : d.base;
+  if (old !== d.base) old.dispose();
+}
+
+function previewEditDrag() {
+  const d = editDrag;
+  if (!d || !d.started || d.kind === 'paint') return;
+  d.frame = 0;
+  const res = editOpResult(d, d.value);
+  showEditGeometry(d, res);
+  const keep = res ? res.select : new Set(d.baseSel);
+  if (editPickKind === 'face') editSelectedGroups = keep; else editPicked = keep;
+  refreshEditOverlays();
+}
+
+// Deja la pieza como estaba antes del arrastre.
+function restoreEditDrag(d) {
+  if (d.frame) cancelAnimationFrame(d.frame);
+  if (!d.started || d.kind === 'paint') return;
+  showEditGeometry(d, null);
+  if (editPickKind === 'face') editSelectedGroups = new Set(d.baseSel); else editPicked = new Set(d.baseSel);
+}
+
+function cancelEditDrag() {
+  const d = editDrag;
+  if (!d) return;
+  editDrag = null;
+  restoreEditDrag(d);
+  if (d.started) refreshEditOverlays();
+}
+
+function commitEditOp(op) {
+  const base = op.base.clone(); // applyEditResult descarta la malla vieja
+  const res = editOpResult(op, op.value);
+  if (!res) return false;
+  if (editPickKind !== 'face') editPicked = res.select;
+  applyEditResult({ geometry: res.geometry, selectedGroupIds: editPickKind === 'face' ? res.select : new Set() });
+  editLast = { ...op, base, result: res.geometry, entryId: editEntryId };
+  showEditOp(op.kind, op.value);
+  return true;
+}
+
+// Corregir el numero o el eje despues de soltar: rehace lo ultimo.
+function redoEditLast(changes) {
+  const op = editLast;
+  const entry = op && sceneObjects.get(op.entryId);
+  if (!entry || entry.mesh.geometry !== op.result) { hideEditDragBox(); return; }
+  const next = { ...op, ...changes };
+  const res = editOpResult(next, next.value);
+  clearEditOverlays();
+  entry.mesh.geometry.dispose();
+  entry.mesh.geometry = res ? res.geometry : op.base.clone();
+  const keep = res ? res.select : new Set(op.baseSel);
+  if (editPickKind === 'face') editSelectedGroups = keep; else editPicked = keep;
+  refreshEditOverlays();
+  pushHistory();
+  editLast = { ...next, result: entry.mesh.geometry };
+  showEditOp(next.kind, next.value);
+}
+editDragInput.addEventListener('change', () => {
+  const value = parseFloat(editDragInput.value);
+  if (Number.isFinite(value) && editLast) redoEditLast({ value });
+});
+editDragAxes.addEventListener('click', (e) => {
+  const axis = e.target.dataset.eje;
+  if (axis === undefined) return;
+  editAxis = axis;
+  [...editDragAxes.children].forEach(b => b.classList.toggle('on', b.dataset.eje === axis));
+  if (!editLast) return;
+  // Con un eje, mover se queda solo con lo que habia en esa direccion.
+  const changes = { axis };
+  if (editLast.kind === 'move' && axis) {
+    const v = editLast.moveVec.clone();
+    ['x', 'y', 'z'].forEach(c => { if (c !== axis) v[c] = 0; });
+    const mm = Math.round(v.length() * editLast.mmPerLocal);
+    Object.assign(changes, { moveVec: v, moveLength: mm, value: mm });
+  }
+  redoEditLast(changes);
+});
+
+// Pasar el lapiz: va sumando todo lo que se cruza.
+function paintEditAt(d, x, y) {
+  const set = editSet();
+  const before = set.size;
+  const steps = Math.max(1, Math.ceil(Math.hypot(x - d.px, y - d.py) / 5));
+  for (let i = 1; i <= steps; i++) {
+    const hit = editHit(d.px + (x - d.px) * i / steps, d.py + (y - d.py) * i / steps);
+    if (hit) { set.add(hit.id); editPointer = { x, y, id: hit.id }; }
+  }
+  d.px = x; d.py = y;
+  if (set.size !== before && !d.frame) d.frame = requestAnimationFrame(() => { d.frame = 0; refreshEditOverlays(); });
+}
+
+// En captura sobre #canvasWrap: llega antes que la camara y que el toque comun.
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode !== 'edit' || e.target !== renderer.domElement) return;
+  if (editDrag) { // otro dedo o la palma mientras se arrastra
+    e.stopPropagation();
+    if (editDrag.type === 'touch') cancelEditDrag();
+    return;
+  }
+  if (e.button !== 0 || e.altKey || editEntryId == null) return;
+  const hit = editHit(e.clientX, e.clientY);
+  const chosen = hit && editSet().has(hit.id);
+  let kind = editArmed;
+  if (!kind && e.pointerType !== 'touch' && hit) {
+    kind = chosen ? (editPickKind === 'face' ? 'extrude' : 'move') : 'paint';
+  }
+  const startsOnPiece = kind === 'paint' || kind === 'cut';
+  if (!kind || (!hit && (startsOnPiece || !editCount()))) return;
+  e.stopPropagation();
+  e.preventDefault();
+  if (!editArmed) editAxis = ''; // el eje vale solo para lo que se esta haciendo
+  editDrag = { kind, id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, hit, axis: editAxis, started: false, frame: 0 };
+}, { capture: true });
+
+window.addEventListener('pointermove', (e) => {
+  const d = editDrag;
+  if (!d || e.pointerId !== d.id) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) <= (TAP_SLOP[d.type] || 10)) return;
+    if (!startEditDrag(d)) { editDrag = null; return; }
+  }
+  if (d.kind === 'paint') { paintEditAt(d, e.clientX, e.clientY); return; }
+  d.value = dragValue(d, e.clientX, e.clientY);
+  showEditOp(d.kind, d.value);
+  if (!d.frame) d.frame = requestAnimationFrame(previewEditDrag);
+});
+
+window.addEventListener('pointerup', (e) => {
+  const d = editDrag;
+  if (!d || e.pointerId !== d.id) return;
+  editDrag = null;
+  if (!d.started) {
+    // Un toque: con Cortar corta ahi mismo; si no, elige o suelta.
+    if (d.kind !== 'cut' || !startEditCut(d)) { handleEditModePick(d.x, d.y); return; }
+    d.value = cutValue(d, d.x, d.y);
+  }
+  if (d.kind === 'paint') { refreshEditOverlays(); return; }
+  if (d.kind !== 'cut') d.value = dragValue(d, e.clientX, e.clientY);
+  restoreEditDrag(d);
+  if (d.kind !== 'cut') armEditDrag(null); // un uso: despues el dedo vuelve a girar la vista
+  if (!commitEditOp(d)) { refreshEditOverlays(); hideEditDragBox(); }
+});
+window.addEventListener('pointercancel', (e) => { if (editDrag && e.pointerId === editDrag.id) cancelEditDrag(); });
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || toolMode !== 'edit') return;
+  cancelEditDrag();
+  armEditDrag(null);
+  hideEditDragBox();
+});
+
+// ---- La vuelta entera desde lo ultimo que se toco ----
+function selectEditLoop() {
+  if (!editPointer || !editTopo) { showToast('Primero toca un borde o una cara.', 'info'); return; }
+  const set = editSet();
+  if (editPickKind === 'face') {
+    // La tira que cruza el borde de la cara mas cercano a donde se toco.
+    const surf = editSurfaceNow();
+    const poly = surf.polys[editPointer.id];
+    if (!poly || poly.length !== 4) { showToast('La vuelta sale desde un cuadro.', 'info'); return; }
+    const { toScreen } = editCamera(editPointer.x, editPointer.y);
+    const at = new THREE.Vector2(editPointer.x, editPointer.y);
+    // Con dos caras vecinas elegidas, sigue la direccion de esas dos.
+    const other = [...set].find(g => g !== editPointer.id && surf.polys[g]?.filter(p => poly.some(q => q.k === p.k)).length === 2);
+    let best = null;
+    poly.forEach((p, i) => {
+      const q = poly[(i + 1) % 4];
+      const shared = other != null && surf.edges.get(edgeId(p.k, q.k))?.faces.includes(other);
+      const a = toScreen(p.v), b = toScreen(q.v);
+      const dist = shared ? -1 : a.clone().lerp(b, segmentT(at, a, b)).distanceTo(at);
+      if (!best || dist < best.dist) best = { dist, a: p.k, b: q.k };
+    });
+    faceRing(editTopo, best.a, best.b, surf).faces.forEach(g => set.add(g));
+  } else if (editPickKind === 'edge') {
+    const [a, b] = editPointer.id.split('|');
+    edgeLoop(editTopo, a, b).forEach(id => set.add(id));
+  } else {
+    showToast('La vuelta es para caras o bordes.', 'info');
+    return;
+  }
+  refreshEditOverlays();
+}
+
+if (editPickMode) editPickMode.addEventListener('change', () => {
+  editPickKind = editPickMode.value;
+  editSelectedGroups = new Set();
+  editPicked = new Set();
+  editPointer = null;
+  armEditDrag(null);
+  hideEditDragBox();
+  for (const id of ['editExtrudeBtn', 'editCutBtn', 'editInsetBtn', 'editDeleteFaceBtn']) {
+    document.getElementById(id).style.display = editPickKind === 'face' ? '' : 'none';
+  }
+  editLoopBtn.style.display = editPickKind === 'point' ? 'none' : '';
+  editPickMode.blur();
+  refreshEditOverlays();
+});
+if (editLoopBtn) editLoopBtn.addEventListener('click', selectEditLoop);
+if (editSmooth) editSmooth.addEventListener('change', refreshEditOverlays);
+if (editPaintBtn) editPaintBtn.addEventListener('click', () => toggleEditArm('paint'));
+if (editCutBtn) editCutBtn.addEventListener('click', () => toggleEditArm('cut'));
+if (editExtrudeBtn) editExtrudeBtn.addEventListener('click', () => toggleEditArm('extrude'));
+if (editMoveBtn) editMoveBtn.addEventListener('click', () => toggleEditArm('move'));
+if (editSizeBtn) editSizeBtn.addEventListener('click', () => toggleEditArm('size'));
 if (editInsetBtn) editInsetBtn.addEventListener('click', runEditInset);
-if (editScaleDownBtn) editScaleDownBtn.addEventListener('click', () => runEditScale(0.82));
-if (editScaleUpBtn) editScaleUpBtn.addEventListener('click', () => runEditScale(1.18));
-if (editPushInBtn) editPushInBtn.addEventListener('click', () => runEditNormalNudge(-6));
-if (editPushOutBtn) editPushOutBtn.addEventListener('click', () => runEditNormalNudge(6));
 if (editSubdivBtn) editSubdivBtn.addEventListener('click', runEditSubdiv);
 if (editDeleteFaceBtn) editDeleteFaceBtn.addEventListener('click', runEditDelete);
 if (editSymX) editSymX.addEventListener('change', refreshEditOverlays);
@@ -14406,6 +14914,7 @@ function setMode(mode) {
     if (!enterRigMode(entry)) return;
   }
   toolMode = mode;
+  if (mode === 'edit') refreshEditOverlays(); // la malla se ve apenas entras
   showGuidesState();
   if (mode === 'translate' || mode === 'rotate' || mode === 'scale') {
     lastObjectTransformMode = mode;

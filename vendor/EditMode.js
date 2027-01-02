@@ -47,7 +47,9 @@ function getTrianglesFromGeometry(geometry) {
   return tris;
 }
 
-function buildGeometryFromTriangles(tris) {
+// Los dos triangulos con la misma marca "q" son un cuadro: se anota para que
+// siga siendolo aunque despues se tuerza.
+export function buildGeometryFromTriangles(tris) {
   const positions = new Float32Array(tris.length * 9);
   for (let i = 0; i < tris.length; i++) {
     const [a, b, c] = tris[i].verts;
@@ -61,6 +63,14 @@ function buildGeometryFromTriangles(tris) {
   geo.computeVertexNormals();
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
+  const quads = new Array(tris.length).fill(-1), first = new Map();
+  tris.forEach((t, i) => {
+    if (!t.q) return;
+    const j = first.get(t.q);
+    if (j === undefined) first.set(t.q, i);
+    else { quads[i] = j; quads[j] = i; }
+  });
+  geo.userData.quads = quads;
   return geo;
 }
 
@@ -85,6 +95,8 @@ export function buildFaceGroups(geometry) {
   const groups = [];
   const triToGroup = new Int32Array(tris.length);
 
+  const known = geometry.userData.quads?.length === tris.length ? geometry.userData.quads : null;
+
   for (let i = 0; i < tris.length; i++) {
     if (used[i]) continue;
     used[i] = 1;
@@ -97,7 +109,9 @@ export function buildFaceGroups(geometry) {
       [k1, k2, tA.verts[1].distanceToSquared(tA.verts[2])],
       [k2, k0, tA.verts[2].distanceToSquared(tA.verts[0])]
     ];
-    for (const [ea, eb, lenSq] of edges) {
+    const kept = known ? known[i] : -1;
+    if (kept >= 0 && !used[kept] && tris[kept].keys.filter(k => tA.keys.includes(k)).length === 2) paired = kept;
+    for (const [ea, eb, lenSq] of (known ? [] : edges)) {
       const list = edgeToTris.get(edgeKey(ea, eb));
       if (!list || list.length !== 2) continue;
       const other = list[0] === i ? list[1] : list[0];
@@ -115,6 +129,7 @@ export function buildFaceGroups(geometry) {
       const tB = tris[paired];
       const center = new THREE.Vector3().add(tA.center).add(tB.center).multiplyScalar(0.5);
       const normal = new THREE.Vector3().add(tA.normal).add(tB.normal).normalize();
+      tA.q = tB.q = groups[gid] || { gid };
       groups.push({ id: gid, tris: [i, paired], center, normal });
       triToGroup[i] = gid;
       triToGroup[paired] = gid;
@@ -306,8 +321,9 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
       const b0 = edge.vb.clone();
       const a1 = moved(a0);
       const b1 = moved(b0);
-      newTris.push({ verts: [a0, b0, b1] });
-      newTris.push({ verts: [a0, b1, a1] });
+      const q = {};
+      newTris.push({ verts: [a0, b0, b1], q });
+      newTris.push({ verts: [a0, b1, a1], q });
     }
 
     // Extruded cap faces
@@ -316,7 +332,7 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
       const na = moved(a);
       const nb = moved(b);
       const nc = moved(c);
-      newTris.push({ verts: [na, nb, nc] });
+      newTris.push({ verts: [na, nb, nc], q: topo.tris[ti].q });
       capCenters.push(new THREE.Vector3().add(na).add(nb).add(nc).multiplyScalar(1 / 3));
     }
   }
@@ -368,14 +384,15 @@ export function insetSelectedFaces(geometry, selectedGroupIds, ratio = 0.25, sym
       const b0 = edge.vb.clone();
       const a1 = shrink(a0);
       const b1 = shrink(b0);
-      newTris.push({ verts: [a0, b0, b1] });
-      newTris.push({ verts: [a0, b1, a1] });
+      const q = {};
+      newTris.push({ verts: [a0, b0, b1], q });
+      newTris.push({ verts: [a0, b1, a1], q });
     }
 
     for (const ti of comp) {
       const [a, b, c] = topo.tris[ti].verts;
       const na = shrink(a), nb = shrink(b), nc = shrink(c);
-      newTris.push({ verts: [na, nb, nc] });
+      newTris.push({ verts: [na, nb, nc], q: topo.tris[ti].q });
       innerCenters.push(new THREE.Vector3().add(na).add(nb).add(nc).multiplyScalar(1 / 3));
     }
   }
