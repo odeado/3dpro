@@ -14591,7 +14591,7 @@ function runEditInset() {
   const entry = sceneObjects.get(editEntryId);
   if (!entry || !editSelectedGroups.size) { showToast('Tocá al menos una cara para hacer Inset.', 'info'); return; }
   const sym = editSymX ? editSymX.checked : true;
-  const res = insetSelectedFaces(entry.mesh.geometry, editSelectedGroups, 0.28, sym);
+  const res = insetSelectedFaces(entry.mesh.geometry, editSelectedGroups, 5, sym, { inMm: true, worldScale: entry.mesh.getWorldScale(new THREE.Vector3()) });
   applyEditResult(res, 'Inset aplicado');
 }
 
@@ -14622,8 +14622,8 @@ function runEditSubdiv() {
 // Con el dedo y sin herramienta elegida, arrastrar sigue girando la vista.
 const EDIT_OPS = {
   extrude: { name: 'Extruir', unit: 'mm', btn: editExtrudeBtn },
-  inset: { name: 'Inset', unit: '%', btn: editInsetBtn },
-  bevel: { name: 'Biselar', unit: '%', btn: editBevelBtn },
+  inset: { name: 'Inset', unit: 'mm', btn: editInsetBtn },
+  bevel: { name: 'Biselar', unit: 'mm', btn: editBevelBtn },
   move: { name: 'Mover', unit: 'mm', btn: editMoveBtn },
   rotate: { name: 'Rotar', unit: '°', btn: editRotateBtn },
   size: { name: 'Tamaño', unit: '%', btn: editSizeBtn },
@@ -14655,7 +14655,10 @@ function showEditDragBox(text, value, unit, axes) {
   editDragAxes.style.display = axes ? '' : 'none';
   [...editDragAxes.children].forEach(b => b.classList.toggle('on', b.dataset.eje === editAxis));
 }
-const showEditOp = (kind, value) => showEditDragBox(EDIT_OPS[kind].name, value, EDIT_OPS[kind].unit, kind === 'move' || kind === 'size' || kind === 'rotate');
+const showEditOp = (kind, value) => {
+  editDragInput.step = (kind === 'inset' || kind === 'bevel') ? '0.5' : '1';
+  showEditDragBox(EDIT_OPS[kind].name, value, EDIT_OPS[kind].unit, kind === 'move' || kind === 'size' || kind === 'rotate');
+};
 function hideEditDragBox() {
   editDragBox.style.display = 'none';
   editLast = null;
@@ -14888,8 +14891,9 @@ function startEditDrag(d) {
   Object.assign(d, {
     entry, sym, side, pick: editPickKind, ids: new Set(ids), lists: editLists(ids, side),
     baseSel: new Set(set), base: entry.mesh.geometry, c2, right, up, pxPerMm, inverse, along, mmPerLocal, clear,
+    worldScale: entry.mesh.getWorldScale(new THREE.Vector3()),
     camDirLocal: cam.getWorldDirection(new THREE.Vector3()).applyMatrix3(inverse).normalize(),
-    value: d.kind === 'size' ? 100 : (d.kind === 'inset' ? 20 : d.kind === 'bevel' ? 22 : 0), moveVec: new THREE.Vector3(), moveLength: 0, started: true
+    value: d.kind === 'size' ? 100 : (d.kind === 'inset' ? 5 : d.kind === 'bevel' ? 4 : 0), moveVec: new THREE.Vector3(), moveLength: 0, started: true
   });
   return true;
 }
@@ -14912,14 +14916,14 @@ function editOpResult(op, value) {
     return res && { geometry: res.geometry, select: res.selectedGroupIds };
   }
   if (op.kind === 'inset') {
-    const ratio = Math.max(0.05, Math.min(0.85, value / 100));
-    const res = insetSelectedFaces(op.base, op.ids, ratio, op.sym);
+    if (!(value > 0)) return null;
+    const res = insetSelectedFaces(op.base, op.ids, value, op.sym, { inMm: true, worldScale: op.worldScale });
     return res && { geometry: res.geometry, select: res.selectedGroupIds };
   }
   if (op.kind === 'bevel') {
-    const ratio = Math.max(0.05, Math.min(0.6, value / 100));
-    const depth = (ratio * 14) / op.mmPerLocal;
-    const res = bevelSelectedFaces(op.base, op.ids, ratio, depth, op.sym);
+    if (!(value > 0)) return null;
+    const depthLocal = (value * 0.75) / op.mmPerLocal;
+    const res = bevelSelectedFaces(op.base, op.ids, value, depthLocal, op.sym, { inMm: true, worldScale: op.worldScale });
     return res && { geometry: res.geometry, select: res.selectedGroupIds };
   }
   let change;
@@ -14948,8 +14952,8 @@ function editOpResult(op, value) {
 
 function dragValue(d, x, y) {
   if (d.kind === 'cut') return cutValue(d, x, y);
-  if (d.kind === 'inset') return Math.round(Math.max(5, Math.min(85, 20 + ((d.x - x) + (y - d.y)) * 0.35)));
-  if (d.kind === 'bevel') return Math.round(Math.max(5, Math.min(60, 22 + ((d.x - x) + (y - d.y)) * 0.28)));
+  if (d.kind === 'inset') return Math.max(0.5, Math.round((5 + ((d.x - x) + (y - d.y)) / Math.max(0.4, d.pxPerMm * 1.2)) * 2) / 2);
+  if (d.kind === 'bevel') return Math.max(0.5, Math.round((4 + ((d.x - x) + (y - d.y)) / Math.max(0.4, d.pxPerMm * 1.2)) * 2) / 2);
   if (d.kind === 'rotate') return Math.round((x - d.x) * 0.6);
   if (d.kind === 'size') {
     const pull = (x - d.x) - (y - d.y); // derecha o arriba agranda

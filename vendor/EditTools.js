@@ -356,10 +356,10 @@ export function smoothQuads(geometry) {
 /**
  * Bisela (Bevel) las caras elegidas: hace Inset suave + leve empuje por la normal.
  */
-export function bevelSelectedFaces(geometry, selectedGroupIds, ratio = 0.22, depth = 4, symX = false) {
+export function bevelSelectedFaces(geometry, selectedGroupIds, amount = 0.22, depth = 4, symX = false, opts = null) {
   if (!selectedGroupIds || !selectedGroupIds.size) return null;
-  const r = Math.max(0.05, Math.min(0.6, ratio));
-  const insetRes = insetSelectedFaces(geometry, selectedGroupIds, r, symX);
+  const val = (opts && opts.inMm) ? Math.max(0.1, amount) : Math.max(0.05, Math.min(0.6, amount));
+  const insetRes = insetSelectedFaces(geometry, selectedGroupIds, val, symX, opts);
   if (!insetRes) return null;
   if (Math.abs(depth) <= 1e-4) return insetRes;
   const pushed = nudgeSelectedFacesNormal(insetRes.geometry, insetRes.selectedGroupIds, depth, symX);

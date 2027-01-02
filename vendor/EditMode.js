@@ -347,9 +347,18 @@ export function extrudeSelectedFaces(geometry, selectedGroupIds, distance = 20, 
  * Insets selected face(s) toward each component centroid, creating a clean ring
  * of quad side faces ready to be extruded inward (mouth/eye) or outward (limb).
  */
-export function insetSelectedFaces(geometry, selectedGroupIds, ratio = 0.25, symX = false) {
+export function insetSelectedFaces(geometry, selectedGroupIds, amount = 0.25, symX = false, opts = null) {
   if (!selectedGroupIds || selectedGroupIds.size === 0) return null;
-  const r = Math.max(0.05, Math.min(0.85, ratio));
+  const inMm = !!(opts && opts.inMm);
+  const r = inMm ? 0 : Math.max(0.05, Math.min(0.85, amount));
+  const distMm = inMm ? Math.max(0.05, amount) : 0;
+  const wsRaw = (opts && opts.worldScale) || { x: 1, y: 1, z: 1 };
+  const wsX = Math.abs(wsRaw.x) > 1e-5 ? Math.abs(wsRaw.x) : 1;
+  const wsY = Math.abs(wsRaw.y) > 1e-5 ? Math.abs(wsRaw.y) : 1;
+  const wsZ = Math.abs(wsRaw.z) > 1e-5 ? Math.abs(wsRaw.z) : 1;
+  const toWorld = (p) => new THREE.Vector3(p.x * wsX, p.y * wsY, p.z * wsZ);
+  const toLocal = (p) => new THREE.Vector3(p.x / wsX, p.y / wsY, p.z / wsZ);
+
   const topo = buildFaceGroups(geometry);
   const { triSet } = getEffectiveTriSet(topo, selectedGroupIds, symX);
   if (triSet.size === 0) return null;
@@ -376,9 +385,65 @@ export function insetSelectedFaces(geometry, selectedGroupIds, ratio = 0.25, sym
       }
     }
     if (count > 0) center.multiplyScalar(1 / count);
-    const shrink = (pt) => pt.clone().lerp(center, r);
-
     const boundary = getBoundaryDirectedEdges(topo.tris, comp);
+
+    let shrink;
+    if (inMm) {
+      const wCenter = toWorld(center);
+      const faceNormal = new THREE.Vector3();
+      for (const ti of comp) {
+        const tn = topo.tris[ti].normal;
+        faceNormal.x += tn.x / wsX;
+        faceNormal.y += tn.y / wsY;
+        faceNormal.z += tn.z / wsZ;
+      }
+      if (faceNormal.lengthSq() > 1e-10) faceNormal.normalize();
+      else faceNormal.set(0, 1, 0);
+
+      let minCenterDist = Infinity;
+      const vertInwards = new Map();
+      const pushInward = (k, dir) => {
+        let list = vertInwards.get(k);
+        if (!list) { list = []; vertInwards.set(k, list); }
+        if (!list.some(d => d.dot(dir) > 0.995)) list.push(dir);
+      };
+
+      for (const edge of boundary) {
+        const wA = toWorld(edge.va);
+        const wB = toWorld(edge.vb);
+        const wE = wB.clone().sub(wA);
+        if (wE.lengthSq() < 1e-10) continue;
+        const inward = new THREE.Vector3().crossVectors(faceNormal, wE);
+        if (inward.lengthSq() < 1e-10) continue;
+        inward.normalize();
+        const dist = Math.abs(wCenter.clone().sub(wA).dot(inward));
+        if (dist > 1e-4 && dist < minCenterDist) minCenterDist = dist;
+        pushInward(edge.ka, inward);
+        pushInward(edge.kb, inward);
+      }
+
+      const effMm = Number.isFinite(minCenterDist)
+        ? Math.min(distMm, Math.max(0.05, minCenterDist * 0.92))
+        : distMm;
+
+      const localOffsets = new Map();
+      vertInwards.forEach((dirs, k) => {
+        const o = new THREE.Vector3();
+        for (let it = 0; it < 30; it++) {
+          for (const d of dirs) o.addScaledVector(d, effMm - o.dot(d));
+        }
+        o.clampLength(0, effMm * 2.5);
+        localOffsets.set(k, toLocal(o));
+      });
+
+      shrink = (pt) => {
+        const off = localOffsets.get(vKey(pt.x, pt.y, pt.z));
+        return off ? pt.clone().add(off) : pt.clone();
+      };
+    } else {
+      shrink = (pt) => pt.clone().lerp(center, r);
+    }
+
     for (const edge of boundary) {
       const a0 = edge.va.clone();
       const b0 = edge.vb.clone();
