@@ -2,7 +2,7 @@
 // (libre o en un eje, con espejo en X), cortar una vuelta para agregar
 // divisiones, elegir la vuelta entera y suavizar (Catmull-Clark).
 import * as THREE from './three.module.js';
-import { buildFaceGroups, buildGeometryFromTriangles } from './EditMode.js';
+import { buildFaceGroups, buildGeometryFromTriangles, findMirrorGroupIndices, insetSelectedFaces, nudgeSelectedFacesNormal } from './EditMode.js';
 
 const Q = 200; // el mismo redondeo que EditMode: 0.005 mm
 export const vertexKey = (p) => `${Math.round(p.x * Q)},${Math.round(p.y * Q)},${Math.round(p.z * Q)}`;
@@ -345,5 +345,302 @@ export function smoothQuads(geometry) {
     const n = normal.get(k).clone().normalize();
     attr.setXYZ(i * 3 + j, n.x, n.y, n.z);
   }));
+  attr.needsUpdate = true;
   return out;
+}
+
+// =====================================================================
+// HERRAMIENTAS PRO DE MODELADO (estilo Cinema 4D / Blender)
+// =====================================================================
+
+/**
+ * Bisela (Bevel) las caras elegidas: hace Inset suave + leve empuje por la normal.
+ */
+export function bevelSelectedFaces(geometry, selectedGroupIds, ratio = 0.22, depth = 4, symX = false) {
+  if (!selectedGroupIds || !selectedGroupIds.size) return null;
+  const r = Math.max(0.05, Math.min(0.6, ratio));
+  const insetRes = insetSelectedFaces(geometry, selectedGroupIds, r, symX);
+  if (!insetRes) return null;
+  if (Math.abs(depth) <= 1e-4) return insetRes;
+  const pushed = nudgeSelectedFacesNormal(insetRes.geometry, insetRes.selectedGroupIds, depth, symX);
+  if (!pushed) return insetRes;
+  insetRes.geometry.dispose();
+  return pushed;
+}
+
+function getBoundaryLoopsFromTris(tris, subset = null) {
+  const counts = new Map();
+  const directed = [];
+  const source = subset ? tris.filter(tr => subset.has(tr.index)) : tris;
+  for (const tr of source) {
+    for (let e = 0; e < 3; e++) {
+      const a = e, b = (e + 1) % 3;
+      const ka = tr.keys[a], kb = tr.keys[b];
+      const ek = edgeId(ka, kb);
+      counts.set(ek, (counts.get(ek) || 0) + 1);
+      directed.push({ ka, kb, va: tr.verts[a], vb: tr.verts[b], ek });
+    }
+  }
+  const nextMap = new Map();
+  directed.forEach(d => {
+    if (counts.get(d.ek) === 1) {
+      if (!nextMap.has(d.ka)) nextMap.set(d.ka, []);
+      nextMap.get(d.ka).push(d);
+    }
+  });
+  const loops = [];
+  const visitedEdges = new Set();
+  nextMap.forEach(list => {
+    list.forEach(startEdge => {
+      if (visitedEdges.has(startEdge.ek)) return;
+      const loop = [];
+      let cur = startEdge;
+      let guard = 0;
+      while (cur && !visitedEdges.has(cur.ek) && guard++ < 4000) {
+        visitedEdges.add(cur.ek);
+        loop.push({ k: cur.ka, v: cur.va.clone() });
+        const outs = nextMap.get(cur.kb) || [];
+        cur = outs.find(e => !visitedEdges.has(e.ek)) || null;
+      }
+      if (loop.length >= 3) loops.push(loop);
+    });
+  });
+  return loops;
+}
+
+/**
+ * Cierra huecos abiertos en la malla (Close Polygon Hole). Si no hay huecos
+ * y se eligieron 3 o 4 puntos, crea una cara nueva entre ellos.
+ */
+export function closePolygonHole(geometry, selectedIds = null, pickKind = 'face') {
+  const topo = buildFaceGroups(geometry);
+  const loops = getBoundaryLoopsFromTris(topo.tris, null);
+  const nextTris = topo.tris.map(tr => ({ verts: tr.verts.map(v => v.clone()), q: tr.q }));
+  let targetLoops = loops;
+
+  if (selectedIds && selectedIds.size > 0 && loops.length > 0 && pickKind !== 'face') {
+    const selVerts = new Set();
+    selectedIds.forEach(id => id.split('|').forEach(k => selVerts.add(k)));
+    const touched = loops.filter(lp => lp.some(p => selVerts.has(p.k)));
+    if (touched.length > 0) targetLoops = touched;
+  }
+
+  let filledCount = 0;
+  for (const rawLoop of targetLoops) {
+    // Invertimos el sentido del borde abierto para que la tapa mire hacia afuera
+    const loop = [...rawLoop].reverse();
+    if (loop.length === 3) {
+      nextTris.push({ verts: [loop[0].v, loop[1].v, loop[2].v] });
+      filledCount++;
+    } else if (loop.length === 4) {
+      const q = {};
+      nextTris.push({ verts: [loop[0].v, loop[1].v, loop[2].v], q });
+      nextTris.push({ verts: [loop[0].v, loop[2].v, loop[3].v], q });
+      filledCount++;
+    } else if (loop.length > 4) {
+      const c = loop.reduce((s, p) => s.add(p.v), new THREE.Vector3()).divideScalar(loop.length);
+      for (let i = 0; i < loop.length; i++) {
+        nextTris.push({ verts: [c.clone(), loop[i].v, loop[(i + 1) % loop.length].v] });
+      }
+      filledCount++;
+    }
+  }
+
+  if (filledCount === 0 && pickKind === 'point' && selectedIds && (selectedIds.size === 3 || selectedIds.size === 4)) {
+    const at = new Map();
+    topo.tris.forEach(tr => tr.keys.forEach((k, i) => { if (!at.has(k)) at.set(k, tr.verts[i].clone()); }));
+    const pts = [...selectedIds].map(k => at.get(k)).filter(Boolean);
+    if (pts.length >= 3) {
+      const c = pts.reduce((s, p) => s.add(p), new THREE.Vector3()).divideScalar(pts.length);
+      const n = new THREE.Vector3().subVectors(pts[1], pts[0]).cross(new THREE.Vector3().subVectors(pts[2], pts[0])).normalize();
+      const u = new THREE.Vector3().subVectors(pts[0], c).normalize();
+      const v = new THREE.Vector3().crossVectors(n, u).normalize();
+      pts.sort((pa, pb) => {
+        const da = pa.clone().sub(c), db = pb.clone().sub(c);
+        return Math.atan2(da.dot(v), da.dot(u)) - Math.atan2(db.dot(v), db.dot(u));
+      });
+      if (pts.length === 3) nextTris.push({ verts: [pts[0], pts[1], pts[2]] });
+      else {
+        const q = {};
+        nextTris.push({ verts: [pts[0], pts[1], pts[2]], q });
+        nextTris.push({ verts: [pts[0], pts[2], pts[3]], q });
+      }
+      filledCount = 1;
+    }
+  }
+
+  if (filledCount === 0) return null;
+  return { geometry: buildGeometryFromTriangles(nextTris), filledCount };
+}
+
+/**
+ * Conecta exactamente 2 caras (o 2 islas de caras) con un túnel de quads (Bridge).
+ */
+export function bridgeSelectedFaces(geometry, selectedGroupIds) {
+  if (!selectedGroupIds || selectedGroupIds.size < 2) return null;
+  const topo = buildFaceGroups(geometry);
+  const triSet = new Set();
+  selectedGroupIds.forEach(gid => {
+    const g = topo.groups[gid];
+    if (g) g.tris.forEach(ti => triSet.add(ti));
+  });
+  if (triSet.size < 2) return null;
+
+  // Separar triangulos elegidos en componentes conectados por arista
+  const edgeToTris = new Map();
+  triSet.forEach(ti => {
+    const tr = topo.tris[ti];
+    for (let e = 0; e < 3; e++) {
+      const ek = edgeId(tr.keys[e], tr.keys[(e + 1) % 3]);
+      if (!edgeToTris.has(ek)) edgeToTris.set(ek, []);
+      edgeToTris.get(ek).push(ti);
+    }
+  });
+  const seen = new Set();
+  const comps = [];
+  triSet.forEach(start => {
+    if (seen.has(start)) return;
+    const comp = new Set();
+    const stack = [start];
+    seen.add(start);
+    while (stack.length) {
+      const cur = stack.pop();
+      comp.add(cur);
+      const tr = topo.tris[cur];
+      for (let e = 0; e < 3; e++) {
+        const ek = edgeId(tr.keys[e], tr.keys[(e + 1) % 3]);
+        for (const nb of edgeToTris.get(ek) || []) {
+          if (!seen.has(nb)) { seen.add(nb); stack.push(nb); }
+        }
+      }
+    }
+    comps.push(comp);
+  });
+
+  if (comps.length !== 2) return null;
+  const loopsA = getBoundaryLoopsFromTris(topo.tris, comps[0]);
+  const loopsB = getBoundaryLoopsFromTris(topo.tris, comps[1]);
+  if (loopsA.length !== 1 || loopsB.length !== 1) return null;
+  const loopA = loopsA[0];
+  const loopB = [...loopsB[0]].reverse(); // paralelo a loopA para evitar torsión
+  const L = loopA.length;
+  if (L < 3 || loopB.length !== L) return null;
+
+  // Buscar el desplazamiento cíclico con distancia total mínima (sin retorcer)
+  let bestShift = 0, bestDist = Infinity;
+  for (let shift = 0; shift < L; shift++) {
+    let sum = 0;
+    for (let i = 0; i < L; i++) {
+      sum += loopA[i].v.distanceToSquared(loopB[(i + shift) % L].v);
+    }
+    if (sum < bestDist) { bestDist = sum; bestShift = shift; }
+  }
+
+  const nextTris = [];
+  for (let i = 0; i < topo.tris.length; i++) {
+    if (!triSet.has(i)) nextTris.push({ verts: topo.tris[i].verts.map(v => v.clone()), q: topo.tris[i].q });
+  }
+  for (let i = 0; i < L; i++) {
+    const j = (i + 1) % L;
+    const a0 = loopA[i].v.clone();
+    const a1 = loopA[j].v.clone();
+    const b0 = loopB[(i + bestShift) % L].v.clone();
+    const b1 = loopB[(j + bestShift) % L].v.clone();
+    const q = {};
+    nextTris.push({ verts: [a0, b0, b1], q });
+    nextTris.push({ verts: [a0, b1, a1], q });
+  }
+  return { geometry: buildGeometryFromTriangles(nextTris), selectedGroupIds: new Set() };
+}
+
+/**
+ * Suelda (Weld) los vértices elegidos al punto promedio de cada grupo conectado.
+ */
+export function weldSelectedVertices(geometry, lists, sym = false) {
+  const topo = buildFaceGroups(geometry);
+  const at = new Map();
+  topo.tris.forEach(tr => tr.keys.forEach((k, i) => { if (!at.has(k)) at.set(k, tr.verts[i].clone()); }));
+  const cleaned = lists.map(l => l.filter(k => at.has(k))).filter(l => l.length > 0);
+  if (!cleaned.length) return null;
+  const picked = new Set(cleaned.flat());
+  const target = new Map();
+
+  for (const cluster of clustersOf(cleaned)) {
+    if (cluster.length < 2) continue;
+    if (sym && cluster.every(k => at.get(k).x < -0.25 && picked.has(mirrorKey(k)))) continue;
+    const center = new THREE.Vector3();
+    let nearZero = false;
+    cluster.forEach(k => {
+      const p = at.get(k);
+      if (Math.abs(p.x) <= 0.25) nearZero = true;
+      center.add(p);
+    });
+    center.divideScalar(cluster.length);
+    if (sym && nearZero) center.x = 0;
+    cluster.forEach(k => target.set(k, center.clone()));
+  }
+  if (!target.size) return null;
+  if (sym) {
+    [...target].forEach(([k, p]) => {
+      const mk = mirrorKey(k);
+      if (mk !== k && at.has(mk) && Math.abs(at.get(k).x) > 0.25) target.set(mk, new THREE.Vector3(-p.x, p.y, p.z));
+    });
+  }
+
+  const keptTris = [];
+  for (const tr of topo.tris) {
+    const verts = tr.keys.map((k, i) => (target.get(k) || tr.verts[i]).clone());
+    const keys = verts.map(vertexKey);
+    if (keys[0] === keys[1] || keys[1] === keys[2] || keys[2] === keys[0]) continue;
+    keptTris.push({ verts, q: tr.q });
+  }
+  if (!keptTris.length) return null;
+  const moved = new Map([...target].map(([k, p]) => [k, vertexKey(p)]));
+  return { geometry: buildGeometryFromTriangles(keptTris), moved };
+}
+
+/**
+ * Invierte las normales (cara visible) de las caras seleccionadas.
+ */
+export function reverseSelectedNormals(geometry, selectedGroupIds, symX = false) {
+  if (!selectedGroupIds || !selectedGroupIds.size) return null;
+  const topo = buildFaceGroups(geometry);
+  const effGroups = symX ? findMirrorGroupIndices(topo.groups, selectedGroupIds) : new Set(selectedGroupIds);
+  const triSet = new Set();
+  effGroups.forEach(gid => {
+    const g = topo.groups[gid];
+    if (g) g.tris.forEach(ti => triSet.add(ti));
+  });
+  if (!triSet.size) return null;
+  const nextTris = topo.tris.map(tr => {
+    const [a, b, c] = tr.verts;
+    if (triSet.has(tr.index)) return { verts: [a.clone(), c.clone(), b.clone()], q: tr.q };
+    return { verts: [a.clone(), b.clone(), c.clone()], q: tr.q };
+  });
+  return { geometry: buildGeometryFromTriangles(nextTris), selectedGroupIds: new Set(selectedGroupIds) };
+}
+
+/**
+ * Separa (Split) las caras seleccionadas en una malla nueva independiente.
+ */
+export function splitSelectedFaces(geometry, selectedGroupIds, symX = false) {
+  if (!selectedGroupIds || !selectedGroupIds.size) return null;
+  const topo = buildFaceGroups(geometry);
+  const effGroups = symX ? findMirrorGroupIndices(topo.groups, selectedGroupIds) : new Set(selectedGroupIds);
+  const triSet = new Set();
+  effGroups.forEach(gid => {
+    const g = topo.groups[gid];
+    if (g) g.tris.forEach(ti => triSet.add(ti));
+  });
+  const keptTris = [], splitTris = [];
+  for (const tr of topo.tris) {
+    const copy = { verts: tr.verts.map(v => v.clone()), q: tr.q };
+    if (triSet.has(tr.index)) splitTris.push(copy);
+    else keptTris.push(copy);
+  }
+  if (!keptTris.length || !splitTris.length) return null;
+  return {
+    keptGeometry: buildGeometryFromTriangles(keptTris),
+    splitGeometry: buildGeometryFromTriangles(splitTris)
+  };
 }

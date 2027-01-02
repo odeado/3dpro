@@ -180,15 +180,53 @@
     stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
   }
   #editDragBox { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 30; display: none; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: rgba(28,28,28,0.92); border: 1px solid #b87624; color: #ffd08a; font-size: 13px; white-space: nowrap; max-width: calc(100% - 16px); }
+  #editRow { gap: 4px !important; flex-wrap: nowrap !important; align-items: center; }
+  #editRow .context-btn { padding: 3px 7px; font-size: 11px; gap: 4px; min-height: 24px; white-space: nowrap; }
+  #editRow .context-btn svg { width: 13px; height: 13px; flex: none; }
   #editRow .context-btn.active { background: #ffb347 !important; border-color: #ffd08a !important; color: #1b1b1b !important; }
-  #editPickTabs { display: inline-flex; border: 1px solid #3c3c3c; border-radius: 5px; overflow: hidden; margin-right: 4px; }
-  #editPickTabs .context-btn { border: none; border-radius: 0; border-right: 1px solid #3c3c3c; padding: 4px 8px; background: #1e2024; }
+  #editRow .context-btn.active svg { color: #1b1b1b !important; }
+  #editRow .ed-ico-orange svg { color: #ffab40; }
+  #editRow .ed-ico-blue svg { color: #7cb7ff; }
+  #editRow .ed-ico-cyan svg { color: #5ce1ff; }
+  .edit-sep { width: 1px; height: 18px; background: #3b3e46; margin: 0 2px; flex: none; }
+  #editPickTabs { display: inline-flex; border: 1px solid #3c3c3c; border-radius: 5px; overflow: hidden; }
+  #editPickTabs .context-btn { border: none; border-radius: 0; border-right: 1px solid #3c3c3c; padding: 3px 7px; background: #1e2024; }
   #editPickTabs .context-btn:last-child { border-right: none; }
   #editPickTabs .context-btn.active { background: #0ea5c6 !important; border-color: #38d6f5 !important; color: #07161b !important; font-weight: 600; }
+  #editPickTabs .context-btn.active svg { color: #07161b !important; }
   #editDragBox .eje { display: inline-flex; gap: 3px; }
   #editDragBox .eje button { padding: 3px 7px; border-radius: 4px; border: 1px solid #555; background: #222; color: #ddd; font-size: 11px; cursor: pointer; }
   #editDragBox .eje button.on { background: #ffb347; border-color: #ffd08a; color: #1b1b1b; font-weight: 600; }
   #editDragBox input { width: 72px; font-size: 14px; padding: 4px 6px; border-radius: 4px; border: 1px solid #555; background: #1b1b1b; color: #fff; }
+
+  /* Cinema 4D-style Edit Mode Modeling Context Menu */
+  #editContextMenu {
+    position: fixed; z-index: 410; display: none; flex-direction: column;
+    min-width: 230px; max-height: min(76vh, 540px); overflow-y: auto;
+    background: #23252a; border: 1px solid #444852; border-radius: 7px;
+    padding: 4px; box-shadow: 0 12px 32px rgba(0,0,0,0.72);
+  }
+  #editContextMenu.open { display: flex; }
+  .ed-ctx-cat {
+    font-size: 9.5px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: #878d99; padding: 5px 8px 2px;
+  }
+  .ed-ctx-sep { height: 1px; background: #343740; margin: 3px 4px; }
+  .ed-ctx-item {
+    background: none; border: none; color: #e0e3ea; padding: 5px 8px;
+    font-size: 11.5px; text-align: left; cursor: pointer; border-radius: 4px;
+    display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  }
+  .ed-ctx-item:hover { background: var(--accent); color: #fff; }
+  .ed-ctx-item:hover svg, .ed-ctx-item:hover kbd { color: #fff !important; }
+  .ed-ctx-item.danger:hover { background: #b43c3c; color: #fff; }
+  .ed-ctx-item.disabled { opacity: 0.36; pointer-events: none; }
+  .ed-ctx-item svg { width: 14px; height: 14px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: #ffab40; }
+  .ed-ctx-item.ed-blue svg { color: #7cb7ff; }
+  .ed-ctx-item.ed-cyan svg { color: #5ce1ff; }
+  .ed-ctx-item.danger svg { color: #ff8585; }
+  .ed-ctx-item > span { flex: 1; }
+  .ed-ctx-item kbd { font-family: inherit; font-size: 10px; color: #8c92a0; background: rgba(0,0,0,0.22); border-radius: 3px; padding: 1px 4px; }
   .context-slider { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
   .context-slider input[type="range"] { width: 66px; cursor: pointer; accent-color: var(--accent); }
   .shape-num { width: 58px !important; padding: 3px 5px; background: #1b1b1b; border: 1px solid #3c3c3c; border-radius: 4px; }
@@ -1106,6 +1144,23 @@
     <symbol id="i-prop-mat" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16V4Z" fill="currentColor" stroke="none" opacity="0.35"/></symbol>
     <symbol id="i-prop-fx" viewBox="0 0 24 24"><path d="M12 3l2.2 6.3L20.5 11.5l-6.3 2.2L12 20l-2.2-6.3L3.5 11.5l6.3-2.2L12 3Z"/><path d="M19 3l.8 2.2L22 6l-2.2.8L19 9l-.8-2.2L16 6l2.2-.8L19 3Z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-prop-world" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5a12 12 0 0 1 0 17M12 3.5a12 12 0 0 0 0 17"/></symbol>
+    <!-- Edit Mode Modeling Icons (Cinema 4D / Blender style) -->
+    <symbol id="i-ed-point" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" opacity="0.35"/><circle cx="5" cy="5" r="2.2" fill="currentColor" stroke="none"/><circle cx="19" cy="5" r="2.2" fill="currentColor" stroke="none"/><circle cx="5" cy="19" r="2.2" fill="currentColor" stroke="none"/><circle cx="19" cy="19" r="2.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-ed-edge" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" opacity="0.3"/><path d="M5 19L19 5" stroke-width="2.4"/></symbol>
+    <symbol id="i-ed-face" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor" fill-opacity="0.28"/></symbol>
+    <symbol id="i-ed-extrude" viewBox="0 0 24 24"><path d="M4 13l8-4 8 4v6l-8 3-8-3z" opacity="0.45"/><path d="M8 9V4l4-2 4 2v5"/><path d="M8 4l4 2 4-2M12 2v4" opacity="0.9"/><path d="M12 10v-3" stroke-width="2"/></symbol>
+    <symbol id="i-ed-inset" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><rect x="8.5" y="8.5" width="7" height="7" rx="0.8" fill="currentColor" fill-opacity="0.3"/><path d="M4 4l4.5 4.5M20 4l-4.5 4.5M4 20l4.5-4.5M20 20l-4.5-4.5" opacity="0.65"/></symbol>
+    <symbol id="i-ed-bevel" viewBox="0 0 24 24"><path d="M4 19V8l5-4h11v15H4z"/><path d="M4 8l5 3v8M9 4v7l11 0" opacity="0.65"/><path d="M4 8l5-4 5 3-5 4z" fill="currentColor" fill-opacity="0.35" stroke="none"/></symbol>
+    <symbol id="i-ed-cut" viewBox="0 0 24 24"><path d="M4 7l8-3 8 3v10l-8 3-8-3z" opacity="0.5"/><path d="M4 12l8 3 8-3" stroke-width="2.2"/><path d="M12 15v5" stroke-dasharray="2 2" opacity="0.7"/></symbol>
+    <symbol id="i-ed-loop" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="8" ry="4.5" stroke-width="2.2"/><path d="M4 12c0-4 3.5-8 8-8s8 4 8 8-3.5 8-8 8-8-4-8-8z" opacity="0.35"/></symbol>
+    <symbol id="i-ed-bridge" viewBox="0 0 24 24"><path d="M3 18V7h4v11zM17 18V7h4v11z" fill="currentColor" fill-opacity="0.28"/><path d="M7 9c3.5-2.5 6.5-2.5 10 0M7 15c3.5-2 6.5-2 10 0" stroke-width="2"/></symbol>
+    <symbol id="i-ed-hole" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5" opacity="0.55"/><path d="M8 8h8v8H8z" fill="currentColor" fill-opacity="0.35"/><path d="M8 8l8 8M16 8l-8 8" stroke-dasharray="2 2"/></symbol>
+    <symbol id="i-ed-weld" viewBox="0 0 24 24"><circle cx="4.5" cy="6" r="1.8" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.8" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="2.6" fill="currentColor" stroke="none"/><path d="M7 7l9 4M7 17l9-4" stroke-width="2"/></symbol>
+    <symbol id="i-ed-split" viewBox="0 0 24 24"><path d="M3 7l7-3v14l-7 3z" opacity="0.65"/><path d="M14 4l7 3v14l-7-3z" fill="currentColor" fill-opacity="0.3"/></symbol>
+    <symbol id="i-ed-subdiv" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="6"/><path d="M12 4v16M4 12h16" opacity="0.8"/></symbol>
+    <symbol id="i-ed-brush" viewBox="0 0 24 24"><path d="M18.5 3.5l2 2L9 17l-4 1 1-4L18.5 3.5z"/><path d="M5 19c-1.5 1-2.5 1-3 .5 0-.8.2-1.8 1-3" opacity="0.7"/></symbol>
+    <symbol id="i-ed-normals" viewBox="0 0 24 24"><path d="M4 17l8-3 8 3-8 3z" fill="currentColor" fill-opacity="0.25"/><path d="M12 14V5M9 8l3-3 3 3" stroke-width="2"/></symbol>
+    <symbol id="i-ed-delete" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/></symbol>
   </svg>
 
   <!-- 1. Blender-style Top Header Bar -->
@@ -1315,26 +1370,30 @@
         </select>
       </div>
 
-      <div id="editRow" class="context-group" style="display:none; flex-wrap:wrap;">
+      <div id="editRow" class="context-group" style="display:none;">
         <div id="editPickTabs" role="group" aria-label="Modo de selección">
-          <button id="editModePointBtn" class="context-btn" data-pick="point" title="Puntos / Vértices (1)">● Puntos</button>
-          <button id="editModeEdgeBtn" class="context-btn" data-pick="edge" title="Bordes / Aristas (2)">╱ Bordes</button>
-          <button id="editModeFaceBtn" class="context-btn active" data-pick="face" title="Caras / Polígonos (3)">▢ Caras</button>
+          <button id="editModePointBtn" class="context-btn" data-pick="point" title="Puntos / Vértices (1)"><svg><use href="#i-ed-point"/></svg><span>Puntos</span></button>
+          <button id="editModeEdgeBtn" class="context-btn" data-pick="edge" title="Bordes / Aristas (2)"><svg><use href="#i-ed-edge"/></svg><span>Bordes</span></button>
+          <button id="editModeFaceBtn" class="context-btn active" data-pick="face" title="Caras / Polígonos (3)"><svg><use href="#i-ed-face"/></svg><span>Caras</span></button>
         </div>
-        <button id="editMoveBtn" class="context-btn" title="Mover selección (G)">Mover (G)</button>
-        <button id="editRotateBtn" class="context-btn" title="Rotar selección (R)">Rotar (R)</button>
-        <button id="editSizeBtn" class="context-btn" title="Escalar selección (S)">Escalar (S)</button>
-        <button id="editExtrudeBtn" class="context-btn" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Extruir caras seleccionadas (E)">Extruir (E)</button>
-        <button id="editInsetBtn" class="context-btn" title="Marco interior interactivo (I)">Inset (I)</button>
-        <button id="editCutBtn" class="context-btn" title="Cortar anillo / Loop Cut (Ctrl+R · Rueda = cantidad)">Cortar (Ctrl+R)</button>
-        <button id="editLoopBtn" class="context-btn" title="Seleccionar vuelta entera (Alt+Clic / L)">Vuelta (L)</button>
-        <button id="editPaintBtn" class="context-btn" title="Selección con brocha">Brocha</button>
-        <button id="editSubdivBtn" class="context-btn" style="background:#232e3f; border-color:#3f5e8a; color:#a9c8ff;" title="Aplicar subdivisión Catmull-Clark">Subdividir</button>
-        <button id="editDeleteFaceBtn" class="context-btn btn-danger" title="Borrar caras seleccionadas (Supr)">Borrar</button>
-        <label class="context-slider" style="margin-left:2px;"><input id="editSymX" type="checkbox" checked> Simetría X</label>
-        <label class="context-slider" title="Vista previa suavizada en vivo (Subsurf)"><input id="editSmooth" type="checkbox"> Ver suave</label>
-        <span id="editSelCount" style="color:#ffbe6b; font-size:11px;">0 caras</span>
-        <button id="editExitBtn" class="context-btn" title="Volver a Objeto (Tab)">Listo (Tab)</button>
+        <span class="edit-sep"></span>
+        <button id="editMoveBtn" class="context-btn ed-ico-blue" title="Mover selección (G)"><svg><use href="#i-move"/></svg></button>
+        <button id="editRotateBtn" class="context-btn ed-ico-blue" title="Rotar selección (R)"><svg><use href="#i-rotate"/></svg></button>
+        <button id="editSizeBtn" class="context-btn ed-ico-blue" title="Escalar selección (S)"><svg><use href="#i-scale"/></svg></button>
+        <span class="edit-sep"></span>
+        <button id="editExtrudeBtn" class="context-btn ed-ico-orange" style="background:#3a2b18; border-color:#b87624; color:#ffd08a;" title="Extruir caras seleccionadas (E)"><svg><use href="#i-ed-extrude"/></svg><span>Extruir</span></button>
+        <button id="editInsetBtn" class="context-btn ed-ico-orange" title="Inset / Extruir interior (I)"><svg><use href="#i-ed-inset"/></svg><span>Inset</span></button>
+        <button id="editBevelBtn" class="context-btn ed-ico-orange" title="Biselar caras seleccionadas (B)"><svg><use href="#i-ed-bevel"/></svg><span>Bisel</span></button>
+        <button id="editCutBtn" class="context-btn ed-ico-orange" title="Cortar anillo / Loop Cut (Ctrl+R · Rueda = cant.)"><svg><use href="#i-ed-cut"/></svg><span>Cortar</span></button>
+        <span class="edit-sep"></span>
+        <button id="editSubdivBtn" class="context-btn ed-ico-blue" title="Subdividir malla (Catmull-Clark)"><svg><use href="#i-ed-subdiv"/></svg></button>
+        <button id="editDeleteFaceBtn" class="context-btn btn-danger" title="Borrar caras seleccionadas (Supr)"><svg><use href="#i-ed-delete"/></svg></button>
+        <button id="editMoreMenuBtn" class="context-btn ed-ico-cyan" title="Todas las herramientas de edición (o Clic Derecho en el visor)"><span>Más ▾</span></button>
+        <span class="edit-sep"></span>
+        <label class="context-slider" title="Simetría en eje X"><input id="editSymX" type="checkbox" checked> Sim X</label>
+        <label class="context-slider" title="Vista previa suavizada en vivo (Subsurf)"><input id="editSmooth" type="checkbox"> Suave</label>
+        <span id="editSelCount" style="color:#ffbe6b; font-size:11px; white-space:nowrap;">0 caras</span>
+        <button id="editExitBtn" class="context-btn" style="background:#1e3424; border-color:#356b43; color:#8ee8a4;" title="Volver a Objeto (Tab)">✓ Listo</button>
       </div>
 
       <div id="rigRow" class="context-group" style="display:none; flex-wrap:wrap;">
@@ -2417,6 +2476,7 @@
 
   <!-- Outliner Context Menu -->
   <div id="outlinerContextMenu" role="menu"></div>
+  <div id="editContextMenu" role="menu"></div>
 
   <!-- 5. Bottom Status Bar -->
   <footer id="statusBar">
@@ -2557,7 +2617,7 @@
   </script>
   <script src="./vendor/cutting.js"></script>
   <script type="module" src="./vendor/Registro.js"></script>
-  <script type="module" src="./main.js?v=71"></script>
+  <script type="module" src="./main.js?v=73"></script>
   <script type="module" src="./vendor/MenuGroups.js"></script>
 </body>
 </html>

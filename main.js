@@ -58,7 +58,7 @@ import {
   buildEditSelectionBorderGeometry,
   buildCleanQuadWireGeometry
 } from './vendor/EditMode.js';
-import { vertexKey, edgeId, meshSurface, faceRing, edgeLoop, loopCut, loopCutMulti, loopCutPreviewLines, mirrorEdge, transformVertices, smoothQuads } from './vendor/EditTools.js';
+import { vertexKey, edgeId, meshSurface, faceRing, edgeLoop, loopCut, loopCutMulti, loopCutPreviewLines, mirrorEdge, transformVertices, smoothQuads, bevelSelectedFaces, closePolygonHole, bridgeSelectedFaces, weldSelectedVertices, reverseSelectedNormals, splitSelectedFaces } from './vendor/EditTools.js';
 import {
   MOVES, MY_MOVE, clipFrames, moveDuration, clonePose, computeWeights, deform, densify, distToBone, dragBone, emptyPose, fitHumanoid,
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
@@ -8992,9 +8992,11 @@ window.addEventListener('keydown', (e) => {
 
   if (e.key === 'Escape') {
     const menuOpen = (quickAddMenu && quickAddMenu.classList.contains('open')) ||
-      (outlinerContextMenu && outlinerContextMenu.classList.contains('open'));
+      (outlinerContextMenu && outlinerContextMenu.classList.contains('open')) ||
+      (editContextMenu && editContextMenu.classList.contains('open'));
     closeQuickAddMenu();
     closeOutlinerContextMenu();
+    if (typeof closeEditContextMenu === 'function') closeEditContextMenu();
     // Esc sube un nivel: de la pieza a su grupo, y del grupo a nada
     if (!menuOpen && selectedId != null && ['translate', 'rotate', 'scale'].includes(toolMode)) {
       const p = sceneObjects.get(selectedId).parentId;
@@ -9041,7 +9043,10 @@ window.addEventListener('keydown', (e) => {
     if (key === 's') { e.preventDefault(); editGizmoMode = 'scale'; syncEditGizmo(); if (editCount()) toggleEditArm('size'); return; }
     if (key === 'e') { e.preventDefault(); toggleEditArm('extrude'); return; }
     if (key === 'i') { e.preventDefault(); toggleEditArm('inset'); return; }
+    if (key === 'b') { e.preventDefault(); toggleEditArm('bevel'); return; }
     if (key === 'c' || key === 'k') { e.preventDefault(); toggleEditArm('cut'); return; }
+    if (key === 'w') { e.preventDefault(); runEditWeld(); return; }
+    if (key === 'h') { e.preventDefault(); runEditCloseHole(); return; }
     if (key === 'l') { e.preventDefault(); selectEditLoop(); return; }
     if (key === 'a' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleSelectAllEdit(); return; }
     if (key === 'f') { e.preventDefault(); focusCameraOnSelection(); return; }
@@ -14236,6 +14241,9 @@ const editMoveBtn = document.getElementById('editMoveBtn');
 const editRotateBtn = document.getElementById('editRotateBtn');
 const editSizeBtn = document.getElementById('editSizeBtn');
 const editInsetBtn = document.getElementById('editInsetBtn');
+const editBevelBtn = document.getElementById('editBevelBtn');
+const editMoreMenuBtn = document.getElementById('editMoreMenuBtn');
+const editContextMenu = document.getElementById('editContextMenu');
 const editModePointBtn = document.getElementById('editModePointBtn');
 const editModeEdgeBtn = document.getElementById('editModeEdgeBtn');
 const editModeFaceBtn = document.getElementById('editModeFaceBtn');
@@ -14544,6 +14552,7 @@ function enterEditMode(entry) {
 }
 
 function exitEditMode() {
+  if (typeof closeEditContextMenu === 'function') closeEditContextMenu();
   cancelEditDrag();
   editGizmoDrag = null;
   if (transform.object === editGizmoAnchor) transform.detach();
@@ -14614,6 +14623,7 @@ function runEditSubdiv() {
 const EDIT_OPS = {
   extrude: { name: 'Extruir', unit: 'mm', btn: editExtrudeBtn },
   inset: { name: 'Inset', unit: '%', btn: editInsetBtn },
+  bevel: { name: 'Biselar', unit: '%', btn: editBevelBtn },
   move: { name: 'Mover', unit: 'mm', btn: editMoveBtn },
   rotate: { name: 'Rotar', unit: '°', btn: editRotateBtn },
   size: { name: 'Tamaño', unit: '%', btn: editSizeBtn },
@@ -14666,7 +14676,7 @@ function armEditDrag(kind) {
 }
 function toggleEditArm(kind) {
   if (toolMode !== 'edit') return;
-  if (editPickKind !== 'face' && (kind === 'extrude' || kind === 'inset')) return;
+  if (editPickKind !== 'face' && (kind === 'extrude' || kind === 'inset' || kind === 'bevel')) return;
   if (editPickKind === 'point' && kind === 'cut') return;
   if (editArmed === kind) { armEditDrag(null); hideEditDragBox(); return; }
   armEditDrag(kind);
@@ -14879,7 +14889,7 @@ function startEditDrag(d) {
     entry, sym, side, pick: editPickKind, ids: new Set(ids), lists: editLists(ids, side),
     baseSel: new Set(set), base: entry.mesh.geometry, c2, right, up, pxPerMm, inverse, along, mmPerLocal, clear,
     camDirLocal: cam.getWorldDirection(new THREE.Vector3()).applyMatrix3(inverse).normalize(),
-    value: d.kind === 'size' ? 100 : d.kind === 'inset' ? 20 : 0, moveVec: new THREE.Vector3(), moveLength: 0, started: true
+    value: d.kind === 'size' ? 100 : (d.kind === 'inset' ? 20 : d.kind === 'bevel' ? 22 : 0), moveVec: new THREE.Vector3(), moveLength: 0, started: true
   });
   return true;
 }
@@ -14904,6 +14914,12 @@ function editOpResult(op, value) {
   if (op.kind === 'inset') {
     const ratio = Math.max(0.05, Math.min(0.85, value / 100));
     const res = insetSelectedFaces(op.base, op.ids, ratio, op.sym);
+    return res && { geometry: res.geometry, select: res.selectedGroupIds };
+  }
+  if (op.kind === 'bevel') {
+    const ratio = Math.max(0.05, Math.min(0.6, value / 100));
+    const depth = (ratio * 14) / op.mmPerLocal;
+    const res = bevelSelectedFaces(op.base, op.ids, ratio, depth, op.sym);
     return res && { geometry: res.geometry, select: res.selectedGroupIds };
   }
   let change;
@@ -14933,6 +14949,7 @@ function editOpResult(op, value) {
 function dragValue(d, x, y) {
   if (d.kind === 'cut') return cutValue(d, x, y);
   if (d.kind === 'inset') return Math.round(Math.max(5, Math.min(85, 20 + ((d.x - x) + (y - d.y)) * 0.35)));
+  if (d.kind === 'bevel') return Math.round(Math.max(5, Math.min(60, 22 + ((d.x - x) + (y - d.y)) * 0.28)));
   if (d.kind === 'rotate') return Math.round((x - d.x) * 0.6);
   if (d.kind === 'size') {
     const pull = (x - d.x) - (y - d.y); // derecha o arriba agranda
@@ -15261,7 +15278,7 @@ function setEditPickKind(kind) {
   if (editModePointBtn) editModePointBtn.classList.toggle('active', kind === 'point');
   if (editModeEdgeBtn) editModeEdgeBtn.classList.toggle('active', kind === 'edge');
   if (editModeFaceBtn) editModeFaceBtn.classList.toggle('active', kind === 'face');
-  for (const id of ['editExtrudeBtn', 'editInsetBtn', 'editDeleteFaceBtn']) {
+  for (const id of ['editExtrudeBtn', 'editInsetBtn', 'editBevelBtn', 'editDeleteFaceBtn']) {
     const el = document.getElementById(id);
     if (el) el.style.display = kind === 'face' ? '' : 'none';
   }
@@ -15269,6 +15286,168 @@ function setEditPickKind(kind) {
   if (editLoopBtn) editLoopBtn.style.display = kind === 'point' ? 'none' : '';
   refreshEditOverlays();
 }
+
+function runEditCloseHole() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry) return;
+  const res = closePolygonHole(entry.mesh.geometry, editSet(), editPickKind);
+  if (!res) { showToast('No hay huecos abiertos (o elige 3–4 puntos).', 'info'); return; }
+  applyEditResult({ geometry: res.geometry, selectedGroupIds: new Set() }, `Hueco cerrado (${res.filledCount})`);
+}
+
+function runEditBridge() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || editPickKind !== 'face' || editSelectedGroups.size < 2) {
+    showToast('Elige 2 caras separadas para crear un puente.', 'info');
+    return;
+  }
+  const res = bridgeSelectedFaces(entry.mesh.geometry, editSelectedGroups);
+  if (!res) { showToast('No se pudo crear puente: elige 2 islas con igual número de bordes.', 'info'); return; }
+  applyEditResult(res, 'Puente creado');
+}
+
+function runEditWeld() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || !editCount()) { showToast('Elige 2 o más puntos, bordes o caras para soldar.', 'info'); return; }
+  const ids = [...editSet()];
+  const lists = editLists(ids, 1);
+  const res = weldSelectedVertices(entry.mesh.geometry, lists, editSym());
+  if (!res) { showToast('No hay vértices suficientes para soldar.', 'info'); return; }
+  editPicked = new Set();
+  editSelectedGroups = new Set();
+  applyEditResult({ geometry: res.geometry, selectedGroupIds: new Set() }, 'Vértices soldados');
+}
+
+function runEditReverseNormals() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || editPickKind !== 'face' || !editSelectedGroups.size) {
+    showToast('Elige al menos una cara para invertir normales.', 'info');
+    return;
+  }
+  const res = reverseSelectedNormals(entry.mesh.geometry, editSelectedGroups, editSym());
+  if (!res) return;
+  applyEditResult(res, 'Normales invertidas');
+}
+
+function runEditSplit() {
+  if (toolMode !== 'edit' || editEntryId == null) return;
+  const entry = sceneObjects.get(editEntryId);
+  if (!entry || editPickKind !== 'face' || !editSelectedGroups.size) {
+    showToast('Elige al menos una cara para separar.', 'info');
+    return;
+  }
+  const res = splitSelectedFaces(entry.mesh.geometry, editSelectedGroups, editSym());
+  if (!res) { showToast('No puedes separar todas las caras del objeto.', 'info'); return; }
+  const srcMat = Array.isArray(entry.mesh.material) ? entry.mesh.material[0] : entry.mesh.material;
+  const newMat = srcMat ? srcMat.clone() : new THREE.MeshStandardMaterial({ color: DEFAULT_COLOR });
+  const newMesh = new THREE.Mesh(res.splitGeometry, newMat);
+  newMesh.castShadow = true;
+  newMesh.receiveShadow = true;
+  newMesh.position.copy(entry.mesh.position);
+  newMesh.rotation.copy(entry.mesh.rotation);
+  newMesh.scale.copy(entry.mesh.scale);
+  const pNode = parentNodeOf(entry.parentId);
+  pNode.add(newMesh);
+  const newId = objIdCounter++;
+  newMesh.userData.ownerId = newId;
+  sceneObjects.set(newId, {
+    id: newId, kind: entry.kind || 'cube', mesh: newMesh, pickMesh: newMesh,
+    visible: true, parentId: entry.parentId, sculpted: true,
+    name: `${getOutlinerDisplayName(entry)} (Separado)`, collapsed: false
+  });
+  editSelectedGroups = new Set();
+  applyEditResult({ geometry: res.keptGeometry, selectedGroupIds: new Set() }, 'Separado en pieza nueva');
+  renderLayerList();
+}
+
+function closeEditContextMenu() {
+  if (editContextMenu) editContextMenu.classList.remove('open');
+}
+
+function openEditContextMenu(x, y) {
+  if (!editContextMenu || toolMode !== 'edit') return;
+  const isFace = editPickKind === 'face';
+  const isEdge = editPickKind === 'edge';
+  const isPoint = editPickKind === 'point';
+  const cnt = editCount();
+
+  editContextMenu.innerHTML = '';
+  const addCat = (title) => {
+    const d = document.createElement('div');
+    d.className = 'ed-ctx-cat';
+    d.textContent = title;
+    editContextMenu.appendChild(d);
+  };
+  const addSep = () => {
+    const d = document.createElement('div');
+    d.className = 'ed-ctx-sep';
+    editContextMenu.appendChild(d);
+  };
+  const addItem = (iconId, label, kbd, onClick, opts = {}) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ed-ctx-item' + (opts.cls ? ' ' + opts.cls : '') + (opts.disabled ? ' disabled' : '');
+    btn.innerHTML = `<svg aria-hidden="true"><use href="#${iconId}"/></svg><span>${label}</span>${kbd ? `<kbd>${kbd}</kbd>` : ''}`;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeEditContextMenu();
+      onClick();
+    });
+    editContextMenu.appendChild(btn);
+  };
+
+  addCat('Selección');
+  addItem('i-ed-loop', 'Vuelta entera (Loop)', 'L', selectEditLoop, { cls: 'ed-cyan', disabled: isPoint });
+  addItem('i-ed-brush', 'Brocha de selección', '', () => toggleEditArm('paint'), { cls: 'ed-cyan' });
+  addItem('i-ed-face', 'Seleccionar todo / nada', 'A', toggleSelectAllEdit, { cls: 'ed-cyan' });
+
+  addSep();
+  addCat('Modelado');
+  addItem('i-ed-extrude', 'Extruir', 'E', () => toggleEditArm('extrude'), { disabled: !isFace });
+  addItem('i-ed-inset', 'Inset (Extruir interior)', 'I', () => toggleEditArm('inset'), { disabled: !isFace });
+  addItem('i-ed-bevel', 'Biselar (Bevel)', 'B', () => toggleEditArm('bevel'), { disabled: !isFace });
+  addItem('i-ed-cut', 'Cortar anillo (Loop Cut)', 'Ctrl+R', () => toggleEditArm('cut'), { disabled: isPoint });
+
+  addSep();
+  addCat('Unir y Cerrar');
+  addItem('i-ed-bridge', 'Puente (Bridge)', '', runEditBridge, { disabled: !isFace || cnt < 2 });
+  addItem('i-ed-hole', 'Cerrar hueco', 'H', runEditCloseHole);
+  addItem('i-ed-weld', 'Soldar al centro (Weld)', 'W', runEditWeld, { disabled: cnt === 0 });
+
+  addSep();
+  addCat('Malla');
+  addItem('i-ed-subdiv', 'Subdividir (Catmull-Clark)', '', runEditSubdiv, { cls: 'ed-blue' });
+  addItem('i-ed-split', 'Separar en pieza nueva (Split)', '', runEditSplit, { cls: 'ed-blue', disabled: !isFace || cnt === 0 });
+  addItem('i-ed-normals', 'Invertir normales', '', runEditReverseNormals, { cls: 'ed-blue', disabled: !isFace || cnt === 0 });
+  addItem('i-ed-delete', 'Borrar caras', 'Supr', runEditDelete, { cls: 'danger', disabled: !isFace || cnt === 0 });
+
+  editContextMenu.classList.add('open');
+  const rect = editContextMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  editContextMenu.style.left = Math.max(8, left) + 'px';
+  editContextMenu.style.top = Math.max(8, top) + 'px';
+}
+
+window.addEventListener('click', closeEditContextMenu);
+let editRightClickDown = null;
+wrap.addEventListener('pointerdown', (e) => {
+  if (toolMode === 'edit' && e.button === 2) editRightClickDown = { x: e.clientX, y: e.clientY };
+  else editRightClickDown = null;
+});
+wrap.addEventListener('contextmenu', (e) => {
+  if (toolMode !== 'edit') return;
+  if (editRightClickDown && Math.hypot(e.clientX - editRightClickDown.x, e.clientY - editRightClickDown.y) < 6) {
+    e.preventDefault();
+    e.stopPropagation();
+    openEditContextMenu(e.clientX, e.clientY);
+  }
+  editRightClickDown = null;
+});
 
 function toggleSelectAllEdit() {
   if (toolMode !== 'edit' || !editTopo) return;
@@ -15305,6 +15484,13 @@ if (editMoveBtn) editMoveBtn.addEventListener('click', () => { editGizmoMode = '
 if (editRotateBtn) editRotateBtn.addEventListener('click', () => { editGizmoMode = 'rotate'; toggleEditArm('rotate'); });
 if (editSizeBtn) editSizeBtn.addEventListener('click', () => { editGizmoMode = 'scale'; toggleEditArm('size'); });
 if (editInsetBtn) editInsetBtn.addEventListener('click', () => toggleEditArm('inset'));
+if (editBevelBtn) editBevelBtn.addEventListener('click', () => toggleEditArm('bevel'));
+if (editMoreMenuBtn) editMoreMenuBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (editContextMenu && editContextMenu.classList.contains('open')) { closeEditContextMenu(); return; }
+  const r = editMoreMenuBtn.getBoundingClientRect();
+  openEditContextMenu(r.left, r.bottom + 4);
+});
 if (editSubdivBtn) editSubdivBtn.addEventListener('click', runEditSubdiv);
 if (editDeleteFaceBtn) editDeleteFaceBtn.addEventListener('click', runEditDelete);
 if (editSymX) editSymX.addEventListener('change', refreshEditOverlays);

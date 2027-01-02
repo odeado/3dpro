@@ -264,8 +264,8 @@ export function createGather(ctx) {
     #gatherSection .gather-row select, #gatherSection .gather-row input[type=range] { flex:1; min-width:0; }
     #gatherSection .gather-row input[type=checkbox] { width:15px; height:15px; flex:none; accent-color:var(--accent); cursor:pointer; }
     #gatherSection select { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:4px; padding:3px 6px; height:26px; box-sizing:border-box; font-size:11px; }
-    #gatherSection button { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:5px; padding:6px 10px; min-height:28px; cursor:pointer; font-size:11.5px; font-weight:600; box-sizing:border-box; }
-    #gatherSection button:hover { background:#333740; }
+    #gatherSection button[data-a] { background:var(--bg-input); color:inherit; border:1px solid #3f3f3f; border-radius:5px; padding:6px 10px; min-height:28px; cursor:pointer; font-size:11.5px; font-weight:600; box-sizing:border-box; }
+    #gatherSection button[data-a]:hover { background:#333740; }
     #gatherSection button[data-a=play] { border-color:#3b82f6; background:#1c2d4a; color:#cfe2ff; }
     #gatherSection .gather-note { font-size:10.5px; color:#8e949f; line-height:1.35; }`;
   document.head.appendChild(style);
