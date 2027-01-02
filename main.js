@@ -400,8 +400,42 @@ editGizmoAnchor.userData.isEditorOverlay = true;
 scene.add(editGizmoAnchor);
 let editGizmoMode = 'translate';
 let editGizmoDrag = null;
+
+// --- Modo Eje Libre (L): mover solo el pivote/eje sin mover la pieza ---
+const pivotProxy = new THREE.Object3D();
+pivotProxy.userData.isEditorOverlay = true;
+pivotProxy.visible = false;
+const pivotMarker = new THREE.Mesh(
+  new THREE.OctahedronGeometry(3.2, 0),
+  new THREE.MeshBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true, opacity: 0.92 })
+);
+pivotMarker.userData.isEditorOverlay = true;
+pivotMarker.renderOrder = 50;
+pivotMarker.raycast = () => {};
+pivotProxy.add(pivotMarker);
+const pivotCrossGeo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([
+  -7, 0, 0, 7, 0, 0,  0, -7, 0, 0, 7, 0,  0, 0, -7, 0, 0, 7
+], 3));
+const pivotCross = new THREE.LineSegments(
+  pivotCrossGeo,
+  new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.95 })
+);
+pivotCross.userData.isEditorOverlay = true;
+pivotCross.renderOrder = 51;
+pivotCross.raycast = () => {};
+pivotProxy.add(pivotCross);
+scene.add(pivotProxy);
+let pivotEditMode = false;
+let pivotTargetId = null;
+
 transform.addEventListener('dragging-changed', (e) => {
   orbit.enabled = !e.value;
+  if (pivotEditMode) {
+    if (!e.value && pivotTargetId != null) {
+      movePivotToWorldPoint(pivotTargetId, pivotProxy.position.clone());
+    }
+    return;
+  }
   if (toolMode === 'edit') {
     if (e.value) onEditGizmoStart();
     else onEditGizmoEnd();
@@ -2530,6 +2564,7 @@ function updateTransformInputs() {
 });
 
 transform.addEventListener('objectChange', () => {
+  if (pivotEditMode) return;
   if (toolMode === 'rig') { onRigGizmoChange(); return; }
   if (toolMode === 'edit') { onEditGizmoChange(); return; }
   if (snapEnabled && selectedId != null) {
@@ -3377,6 +3412,12 @@ function applyLoftFromEntries(splineEntries) {
 }
 
 function syncTransformGizmo(entry) {
+  if (pivotEditMode && entry && entry.id === pivotTargetId) {
+    pivotProxy.visible = true;
+    transform.setMode('translate');
+    if (transform.object !== pivotProxy) transform.attach(pivotProxy);
+    return;
+  }
   // En modo Curva, Edicion de caras, Huesos, Esculpir o Pelo el gizmo clasico
   // del objeto entero no debe superponerse con los controles propios del modo.
   if (entry && !isLocked(entry) && stickerMoveId !== entry.id &&
@@ -3471,6 +3512,7 @@ if (xrayInput) {
 function selectObject(id) {
   const gen = id != null ? generatorOfCopy(id) : null;
   if (gen != null) id = gen; // una copia no se edita suelta: se elige su Clonador/Simetria
+  if (pivotEditMode && id !== pivotTargetId) setPivotEditMode(false, false);
   if (id == null || !multiSelectedIds.has(id)) multiSelectedIds.clear();
   selectedId = id;
   const entry = id != null ? sceneObjects.get(id) : null;
@@ -3729,6 +3771,7 @@ function selectObject(id) {
       }
     }
     updateGenPanel(entry);
+    if (typeof refreshAimConstraintUI === 'function') refreshAimConstraintUI(entry);
     if (loftPropsRow) {
       const isSpline = entry.kind === 'spline';
       loftPropsRow.style.display = isSpline ? 'block' : 'none';
@@ -4513,6 +4556,242 @@ function setPivot(id, alignX, alignY, alignZ) {
 
 const pivotBaseBtn = document.getElementById('pivotBaseBtn');
 const pivotCenterBtn = document.getElementById('pivotCenterBtn');
+const pivotFreeBtn = document.getElementById('pivotFreeBtn');
+const topAxisModeBtn = document.getElementById('topAxisModeBtn');
+const aimTargetSelect = document.getElementById('aimTargetSelect');
+const aimPairBtn = document.getElementById('aimPairBtn');
+const aimClearBtn = document.getElementById('aimClearBtn');
+
+function movePivotToWorldPoint(id, targetWorldPos) {
+  if (id == null || !targetWorldPos) return false;
+  const entry = sceneObjects.get(id);
+  if (!entry || !entry.mesh) return false;
+  if (isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return false; }
+  if (entry.symmetrySourceId != null) {
+    showToast('El eje de una Simetría es su plano de espejo.', 'info');
+    return false;
+  }
+  entry.mesh.updateWorldMatrix(true, false);
+  const localOffset = entry.mesh.worldToLocal(targetWorldPos.clone());
+  if (localOffset.lengthSq() < 1e-8) return false;
+
+  const kids = Array.from(sceneObjects.values()).filter(c => c.parentId === id);
+  const src = entry.clonerMode != null ? sceneObjects.get(entry.clonerSourceId) : null;
+  const before = src ? src.mesh.position.clone() : null;
+  kids.forEach(c => scene.attach(c.mesh));
+
+  if (entry.kind !== 'null' && entry.mesh.geometry) {
+    const geo = entry.mesh.geometry;
+    geo.translate(-localOffset.x, -localOffset.y, -localOffset.z);
+    if (geo.attributes.position) geo.attributes.position.needsUpdate = true;
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    geo.computeVertexNormals();
+    entry.sculpted = true;
+    if (entry.splinePoints) {
+      entry.splinePoints.forEach(p => p.sub(localOffset));
+    }
+  } else if (entry.kind !== 'null' && entry.mesh.children && entry.mesh.children.length > 0) {
+    const kidMeshes = new Set(kids.map(c => c.mesh));
+    entry.mesh.children.forEach(ch => {
+      if (!kidMeshes.has(ch) && !ch.userData?.isEditorOverlay) {
+        ch.position.sub(localOffset);
+      }
+    });
+  }
+
+  const nextLocalPos = entry.mesh.parent
+    ? entry.mesh.parent.worldToLocal(targetWorldPos.clone())
+    : targetWorldPos.clone();
+  entry.mesh.position.copy(nextLocalPos);
+  entry.mesh.updateWorldMatrix(true, false);
+
+  kids.forEach(c => {
+    entry.mesh.attach(c.mesh);
+    c.parentId = id;
+  });
+  if (src && entry.clonerOriginLocal && before) {
+    const o = entry.clonerOriginLocal, now = src.mesh.position;
+    entry.clonerOriginLocal = { x: o.x + now.x - before.x, y: o.y + now.y - before.y, z: o.z + now.z - before.z };
+    entry._lastSrcPos = null;
+  }
+
+  updateHandles(id);
+  updateTransformInputs();
+  refreshDependentCloners(id);
+  pushHistory();
+  return true;
+}
+
+function setPivotEditMode(on, resync = true) {
+  if (on) {
+    if (selectedId == null) { showToast('Elegí una pieza primero.', 'info'); return false; }
+    const entry = sceneObjects.get(selectedId);
+    if (!entry || isLocked(entry)) { showToast('Está bloqueado: desbloquealo con el candado.', 'info'); return false; }
+    if (entry.symmetrySourceId != null) {
+      showToast('El eje de una Simetría es su plano de espejo.', 'info');
+      return false;
+    }
+    if (!['translate', 'rotate', 'scale'].includes(toolMode)) setMode('translate');
+    pivotEditMode = true;
+    pivotTargetId = entry.id;
+    entry.mesh.updateWorldMatrix(true, false);
+    pivotProxy.position.copy(entry.mesh.getWorldPosition(new THREE.Vector3()));
+    pivotProxy.quaternion.copy(entry.mesh.getWorldQuaternion(new THREE.Quaternion()));
+    pivotProxy.scale.set(1, 1, 1);
+    pivotProxy.visible = true;
+    transform.setMode('translate');
+    transform.attach(pivotProxy);
+    if (topAxisModeBtn) topAxisModeBtn.classList.add('active');
+    if (pivotFreeBtn) pivotFreeBtn.classList.add('active');
+    showToast('Modo Eje activo: arrastrá las flechas al perno/bisagra y soltá. Pulsá L para terminar.', 'info');
+    return true;
+  }
+  pivotEditMode = false;
+  pivotTargetId = null;
+  pivotProxy.visible = false;
+  if (topAxisModeBtn) topAxisModeBtn.classList.remove('active');
+  if (pivotFreeBtn) pivotFreeBtn.classList.remove('active');
+  if (transform.object === pivotProxy) transform.detach();
+  if (resync && selectedId != null) {
+    const cur = sceneObjects.get(selectedId);
+    if (cur) syncTransformGizmo(cur);
+  }
+  return false;
+}
+
+if (topAxisModeBtn) topAxisModeBtn.addEventListener('click', () => setPivotEditMode(!pivotEditMode));
+if (pivotFreeBtn) pivotFreeBtn.addEventListener('click', () => setPivotEditMode(!pivotEditMode));
+
+// --- Restricción en vivo: Apuntar a / Pistón hidráulico (Cilindro ↔ Vástago) ---
+const _aimPA = new THREE.Vector3();
+const _aimPB = new THREE.Vector3();
+const _aimDir = new THREE.Vector3();
+const _aimCur = new THREE.Vector3();
+const _aimQ = new THREE.Quaternion();
+const _aimPQ = new THREE.Quaternion();
+const _aimSwing = new THREE.Quaternion();
+
+function setAimConstraint(entry, targetId) {
+  if (!entry) return false;
+  if (!targetId || targetId === entry.id) {
+    entry.aimTargetId = null;
+    entry.aimLocalAxis = null;
+    return true;
+  }
+  const target = sceneObjects.get(targetId);
+  if (!target || !target.mesh) return false;
+  scene.updateMatrixWorld(true);
+  const pA = entry.mesh.getWorldPosition(_aimPA);
+  const pB = target.mesh.getWorldPosition(_aimPB);
+  const dirW = _aimDir.subVectors(pB, pA);
+  if (dirW.lengthSq() < 1e-6) {
+    showToast('Las dos piezas tienen el eje en el mismo punto: separá sus ejes primero.', 'info');
+    return false;
+  }
+  dirW.normalize();
+  const invWorldQ = entry.mesh.getWorldQuaternion(_aimQ).invert();
+  const localDir = dirW.clone().applyQuaternion(invWorldQ).normalize();
+  entry.aimTargetId = targetId;
+  entry.aimLocalAxis = [localDir.x, localDir.y, localDir.z];
+  return true;
+}
+
+function solveAimConstraints() {
+  let any = false;
+  for (const e of sceneObjects.values()) {
+    if (e.aimTargetId != null && e.aimLocalAxis) { any = true; break; }
+  }
+  if (!any) return;
+  for (let pass = 0; pass < 2; pass++) {
+    scene.updateMatrixWorld(true);
+    sceneObjects.forEach(e => {
+      if (e.aimTargetId == null || !e.aimLocalAxis || !e.mesh) return;
+      if (pivotEditMode && e.id === pivotTargetId) return;
+      const target = sceneObjects.get(e.aimTargetId);
+      if (!target || !target.mesh) return;
+      const pA = e.mesh.getWorldPosition(_aimPA);
+      const pB = target.mesh.getWorldPosition(_aimPB);
+      const dirW = _aimDir.subVectors(pB, pA);
+      if (dirW.lengthSq() < 1e-6) return;
+      dirW.normalize();
+      const curWorldQ = e.mesh.getWorldQuaternion(_aimQ);
+      const curAimW = _aimCur.fromArray(e.aimLocalAxis).applyQuaternion(curWorldQ).normalize();
+      if (curAimW.dot(dirW) >= 0.999999) return;
+      _aimSwing.setFromUnitVectors(curAimW, dirW);
+      const nextWorldQ = _aimSwing.multiply(curWorldQ).normalize();
+      const parentQ = e.mesh.parent ? e.mesh.parent.getWorldQuaternion(_aimPQ) : _aimPQ.identity();
+      e.mesh.quaternion.copy(parentQ.invert().multiply(nextWorldQ).normalize());
+      e.mesh.updateMatrixWorld(true);
+      if (selectedId === e.id && !transform.dragging) updateTransformInputs();
+    });
+  }
+}
+
+function refreshAimConstraintUI(entry) {
+  if (!aimTargetSelect) return;
+  aimTargetSelect.innerHTML = '<option value="">Ninguno</option>';
+  if (!entry) return;
+  sceneObjects.forEach(cand => {
+    if (cand.id === entry.id || !cand.mesh) return;
+    if (isLightKind(cand.kind) || cand.kind === 'camera' || cand.kind === 'hair') return;
+    const opt = document.createElement('option');
+    opt.value = String(cand.id);
+    opt.textContent = getOutlinerDisplayName(cand);
+    aimTargetSelect.appendChild(opt);
+  });
+  aimTargetSelect.value = entry.aimTargetId != null ? String(entry.aimTargetId) : '';
+}
+
+if (aimTargetSelect) {
+  aimTargetSelect.addEventListener('change', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry) return;
+    const tid = aimTargetSelect.value ? parseInt(aimTargetSelect.value, 10) : null;
+    if (setAimConstraint(entry, tid)) {
+      solveAimConstraints();
+      pushHistory();
+      if (tid) showToast(`🎯 "${getOutlinerDisplayName(entry)}" ahora apunta a "${getOutlinerDisplayName(sceneObjects.get(tid))}".`, 'success');
+    } else {
+      refreshAimConstraintUI(entry);
+    }
+  });
+}
+if (aimPairBtn) {
+  aimPairBtn.addEventListener('click', () => {
+    if (selectedId == null) { showToast('Elegí una pieza primero.', 'info'); return; }
+    const entry = sceneObjects.get(selectedId);
+    const tid = aimTargetSelect && aimTargetSelect.value ? parseInt(aimTargetSelect.value, 10) : null;
+    if (!entry || !tid) { showToast('Elegí primero la segunda pieza del pistón en el desplegable.', 'info'); return; }
+    const target = sceneObjects.get(tid);
+    if (!target) return;
+    const ok1 = setAimConstraint(entry, tid);
+    const ok2 = ok1 && setAimConstraint(target, entry.id);
+    if (ok1 && ok2) {
+      solveAimConstraints();
+      refreshAimConstraintUI(entry);
+      pushHistory();
+      showToast('🔗 Pistón conectado (ida y vuelta): al mover o girar el brazo, ambos tubos se deslizan juntos.', 'success');
+    }
+  });
+}
+if (aimClearBtn) {
+  aimClearBtn.addEventListener('click', () => {
+    if (selectedId == null) return;
+    const entry = sceneObjects.get(selectedId);
+    if (!entry) return;
+    const prevTid = entry.aimTargetId;
+    setAimConstraint(entry, null);
+    if (prevTid != null) {
+      const other = sceneObjects.get(prevTid);
+      if (other && other.aimTargetId === entry.id) setAimConstraint(other, null);
+    }
+    refreshAimConstraintUI(entry);
+    pushHistory();
+    showToast('Restricción de apuntado quitada.', 'info');
+  });
+}
 const pivotTopBtn = document.getElementById('pivotTopBtn');
 const pivotLeftBtn = document.getElementById('pivotLeftBtn');
 const pivotRightBtn = document.getElementById('pivotRightBtn');
@@ -5396,7 +5675,7 @@ function hideHudBadge(key) {
 }
 
 transform.addEventListener('dragging-changed', (e) => {
-  if (toolMode === 'rig' || toolMode === 'edit') return; // el gizmo esta moviendo un hueso o sub-elementos
+  if (toolMode === 'rig' || toolMode === 'edit' || pivotEditMode) return; // el gizmo esta moviendo un hueso, sub-elementos o el eje
   orbit.enabled = !e.value;
   if (e.value) {
     if (altKeyHeld && selectedId != null && toolMode === 'translate') {
@@ -5428,7 +5707,7 @@ transform.addEventListener('dragging-changed', (e) => {
 
 // Medición de separación en vivo durante el desplazamiento (Regla estilo Moblo 3D)
 transform.addEventListener('objectChange', () => {
-  if (selectedId == null || toolMode === 'rig' || toolMode === 'edit') return;
+  if (selectedId == null || toolMode === 'rig' || toolMode === 'edit' || pivotEditMode) return;
   const entry = sceneObjects.get(selectedId);
   if (!entry) return;
 
@@ -8116,6 +8395,8 @@ function snapshotEntry(e) {
       sim: e.sim ? JSON.parse(JSON.stringify(calm && calm.path ? { ...e.sim, path: calm.path } : e.sim)) : null,
       tour: e.tour ? { ...e.tour } : null,
       cam: e.cam ? { ...e.cam } : null,
+      aimTargetId: e.aimTargetId != null ? e.aimTargetId : null,
+      aimLocalAxis: Array.isArray(e.aimLocalAxis) ? [...e.aimLocalAxis] : null,
       xray: e.xray != null ? e.xray : null,
       id: e.id, kind: e.kind, visible: e.visible, parentId: e.parentId != null ? e.parentId : null,
       name: e.name || null, collapsed: !!e.collapsed, isHairGroup: !!e.isHairGroup,
@@ -8431,6 +8712,8 @@ function buildEntryFromSnapshot(s) {
     clonerObjDist: s.clonerObjDist || 'vertices',
     clonerObjAlign: s.clonerObjAlign !== false,
     clonerObjOffset: s.clonerObjOffset != null ? s.clonerObjOffset : 0,
+    aimTargetId: s.aimTargetId != null ? s.aimTargetId : null,
+    aimLocalAxis: Array.isArray(s.aimLocalAxis) ? [...s.aimLocalAxis] : null,
     splinePreset: s.splinePreset || null,
     splineParams: s.splineParams ? { ...s.splineParams } : undefined,
     primParams: s.primParams ? { ...s.primParams } : undefined,
@@ -9013,6 +9296,7 @@ window.addEventListener('keydown', (e) => {
     closeQuickAddMenu();
     closeOutlinerContextMenu();
     if (typeof closeEditContextMenu === 'function') closeEditContextMenu();
+    if (!menuOpen && pivotEditMode) { setPivotEditMode(false); return; }
     // Esc sube un nivel: de la pieza a su grupo, y del grupo a nada
     if (!menuOpen && selectedId != null && ['translate', 'rotate', 'scale'].includes(toolMode)) {
       const p = sceneObjects.get(selectedId).parentId;
@@ -9076,6 +9360,7 @@ window.addEventListener('keydown', (e) => {
   if (key === 'g') { e.preventDefault(); setMode('translate'); }
   else if (key === 'r') { e.preventDefault(); setMode('rotate'); }
   else if (key === 's') { e.preventDefault(); setMode('scale'); }
+  else if (key === 'l' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); setPivotEditMode(!pivotEditMode); }
   else if (e.key === 'Tab') {
     e.preventDefault();
     setMode(toolMode === 'edit' ? lastObjectTransformMode : 'edit');
@@ -15524,6 +15809,7 @@ function syncCanvasTop() {
 
 function setMode(mode) {
   const prevMode = toolMode;
+  if (pivotEditMode && !['translate', 'rotate', 'scale'].includes(mode)) setPivotEditMode(false, false);
   const exitPen = document.getElementById('splineExitBtn');
   if (exitPen) exitPen.style.display = mode === 'spline' ? '' : 'none';
   if (mode !== 'translate') fur?.stopPainting();
@@ -16625,6 +16911,7 @@ function animate() {
   orbit.update();
   tickRig();
   animation?.tick();
+  solveAimConstraints();
   previewQuality();
   if (sculptDragging) sculptStep();
   if (hairDragging && pendingHairPoint) {
@@ -18308,7 +18595,7 @@ if (lockToggleBtn) {
 }
 
 transform.addEventListener('mouseDown', () => {
-  if (toolMode === 'edit') return;
+  if (toolMode === 'edit' || pivotEditMode) return;
   if (selectedId == null) return;
   const entry = sceneObjects.get(selectedId);
   if (entry && entry.locked) { transform.detach(); }
