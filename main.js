@@ -131,6 +131,8 @@ const propsOpacity = document.getElementById('propsOpacity');
 const propsWireframe = document.getElementById('propsWireframe');
 const alignOriginBtn = document.getElementById('alignOriginBtn');
 const alignGroundBtn = document.getElementById('alignGroundBtn');
+const topCenterBtn = document.getElementById('topCenterBtn');
+const topGroundBtn = document.getElementById('topGroundBtn');
 const focusCamBtn = document.getElementById('focusCamBtn');
 const exportObjBtn = document.getElementById('exportObjBtn');
 const exportFbxBtn = document.getElementById('exportFbxBtn');
@@ -4394,6 +4396,7 @@ alignOriginBtn.addEventListener('click', () => {
   if (!entry || isLocked(entry)) return;
   entry.mesh.position.x = 0;
   entry.mesh.position.z = 0;
+  updateTransformInputs();
   updateHandles(selectedId); // los tiradores de Escalar quedan pegados a las caras -- si no se refrescan, se quedan flotando en el lugar viejo
   pushHistory();
 });
@@ -4409,6 +4412,19 @@ alignGroundBtn.addEventListener('click', () => {
   updateHandles(selectedId);
   pushHistory();
 });
+
+if (topCenterBtn) {
+  topCenterBtn.addEventListener('click', () => {
+    if (selectedId == null) { showToast('Elegí una pieza primero.', 'info'); return; }
+    alignOriginBtn.click();
+  });
+}
+if (topGroundBtn) {
+  topGroundBtn.addEventListener('click', () => {
+    if (selectedId == null) { showToast('Elegí una pieza primero.', 'info'); return; }
+    alignGroundBtn.click();
+  });
+}
 
 focusCamBtn.addEventListener('click', focusCameraOnSelection);
 

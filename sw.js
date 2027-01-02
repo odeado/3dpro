@@ -1,9 +1,9 @@
 // Service worker: red primero con revalidación para HTML/JS (evita que quede
 // mezclada una versión vieja en caché de navegador tras un push a GitHub Pages)
 // y respaldo offline seguro (nunca guarda respuestas 404/error en caché).
-const CACHE_NAME = 'editor3d-v210';
+const CACHE_NAME = 'editor3d-v211';
 const ASSETS = [
-  './', './main.js', './main.js?v=74',
+  './', './main.js', './main.js?v=75',
   './vendor/three.module.js', './vendor/three.core.js',
   './vendor/FBXExporter.js', './vendor/GLBExporter.js', './vendor/CSG.js', './vendor/Solid.js', './vendor/manifold/manifold.js', './vendor/manifold/manifold.wasm', './vendor/Generators.js', './vendor/PolygonClipping.js',
   './vendor/MaterialFX.js', './vendor/NeonTunnelDemo.js', './vendor/SceneAtmosphereFX.js', './vendor/Looks.js', './vendor/LightBounce.js', './vendor/Layers.js', './vendor/RealRender.js', './vendor/CleanRender.js', './vendor/BlenderLink.js', './vendor/PathTracer.bundle.js', './vendor/SplinePresets.js', './vendor/SmoothNav.js', './vendor/PartFX.js', './vendor/VolumeLight.js', './vendor/Hologram.js', './vendor/Particles.js', './vendor/Softbody.js', './vendor/Drop.js', './vendor/flares.js', './vendor/flares-presets.js', './vendor/VideoOut.js', './vendor/Fur.js', './vendor/Gather.js', './vendor/three-addons/Reflector.js', './vendor/Walk.js', './vendor/SplinePath.js', './vendor/PenGuides.js', './vendor/WallSweep.js', './vendor/Openings.js', './vendor/EditMode.js', './vendor/EditTools.js', './vendor/RigMode.js', './vendor/Sculpt.js', './vendor/Trim.js', './vendor/Paint.js', './vendor/Remesh.js',
