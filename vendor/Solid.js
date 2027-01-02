@@ -10,6 +10,9 @@ let lib = null;
 export const solidReady = Module().then(m => { m.setup(); lib = m; return true; })
   .catch(err => { console.warn('No cargó Manifold:', err); return false; });
 
+// La libreria ya cargada (la usa tambien Recortar), o null.
+export const solidModule = () => lib;
+
 // Vertices en coordenadas del mundo, soldando los que estan en el mismo lugar.
 function weld(mesh) {
   const pos = mesh.geometry.attributes.position, uv = mesh.geometry.attributes.uv, index = mesh.geometry.index;

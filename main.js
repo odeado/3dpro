@@ -11,6 +11,7 @@ import { initPartFX, addPackFlare } from './vendor/PartFX.js';
 import { createSoftbody } from './vendor/Softbody.js';
 import { initVideoOut } from './vendor/VideoOut.js';
 import { createFur, buildLockGeometry } from './vendor/Fur.js';
+import { createGather } from './vendor/Gather.js';
 import { createWalk } from './vendor/Walk.js';
 import { TransformControls } from './vendor/three-addons/TransformControls.js';
 import { FontLoader } from './vendor/three-addons/loaders/FontLoader.js';
@@ -63,6 +64,7 @@ import {
   handlePoint, isHuman, fileWeights, topWeights, isRestPose, mirrorKey, movePose, nearestBone, skinMatrices, solve
 } from './vendor/RigMode.js';
 import { SculptMesh } from './vendor/Sculpt.js';
+import { initTrim } from './vendor/Trim.js';
 import { createPaint } from './vendor/Paint.js';
 import { GEN_LABELS, isGenOp, isMaskOp, genName, genBadge, genSymbol, genParams, computeGenerator, createGenPanel, maskCanvas, coarseParams } from './vendor/Generators.js';
 import { remesh, surfaceOf, initRemesh } from './vendor/Remesh.js';
@@ -385,6 +387,7 @@ transform.addEventListener('dragging-changed', (e) => {
 const DEFAULT_COLOR = 0xe0762f;
 
 const sceneObjects = new Map(); // id -> { id, kind, mesh, visible }
+let gather = null; // formar con particulas (vendor/Gather.js)
 let partFX = null; // efectos por pieza y de ambiente (vendor/PartFX.js)
 let softbody = null; // tela y cuerda que caen (vendor/Softbody.js)
 let fur = null; // pelaje de peluche (vendor/Fur.js)
@@ -5599,6 +5602,28 @@ function circularSlotPosition(center, axis, radius, angle) {
   return pos;
 }
 
+// Gira cada copia del anillo como un cuerpo entero alrededor del eje, en el
+// mismo sentido en que avanza por el circulo. Antes se sumaba el angulo a
+// rotation.x/y/z (Euler): con un perno acostado las copias se torcian, y en
+// el eje Y ademas giraban al reves.
+function orientRingCopy(clonerEntry, src, copy) {
+  const axis = clonerEntry.clonerRotAxis || clonerEntry.clonerAxis || 'y';
+  const index = copy.clonerCloneIndex;
+  copy.mesh.quaternion.copy(src.mesh.quaternion);
+  if (clonerEntry.rotCopies !== false) {
+    const a = (Math.PI * 2 * (index + 1)) / ((copy.clonerCloneTotal || 0) + 1);
+    const dir = new THREE.Vector3(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0);
+    // circularSlotPosition avanza de X hacia Z, que en el eje Y es girar en negativo
+    copy.mesh.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(dir, axis === 'y' ? -a : a));
+  }
+  const amt = (clonerEntry.randomRot || 0) * Math.PI / 180;
+  if (amt) {
+    copy.mesh.rotation.x += clonerRandomJitter(clonerEntry.randomSeed, index, 3) * amt;
+    copy.mesh.rotation.y += clonerRandomJitter(clonerEntry.randomSeed, index, 4) * amt;
+    copy.mesh.rotation.z += clonerRandomJitter(clonerEntry.randomSeed, index, 5) * amt;
+  }
+}
+
 // --- Efector Aleatorio del Clonador ---
 // Pedido de Andres despues de ver el "Random Effector" del proyecto de
 // referencia Cinema 4D Web: variacion aleatoria de posicion/rotacion/
@@ -5831,7 +5856,6 @@ function rebuildClonerCopies(clonerEntry) {
     // antes estaban forzados a ser el mismo eje. Un diseño guardado ANTES
     // de que existiera este campo (`clonerRotAxis`) sigue usando el eje del
     // circulo como hacia siempre (mismo resultado que antes, sin sorpresas).
-    const rotAxis = clonerEntry.clonerRotAxis || axis;
     // Auto-reparacion para clonadores circulares guardados ANTES de que
     // existiera `circleCenter` (diseños viejos): se toma la posicion actual
     // del original como centro esta primera vez y se guarda, para que de
@@ -5857,18 +5881,9 @@ function rebuildClonerCopies(clonerEntry) {
       const newId = cloneEntryAt(src, pos);
       const e = sceneObjects.get(newId);
       if (e) {
-        if (clonerEntry.rotCopies !== false) {
-          if (rotAxis === 'x') e.mesh.rotation.x = src.mesh.rotation.x + a;
-          else if (rotAxis === 'z') e.mesh.rotation.z = src.mesh.rotation.z + a;
-          else e.mesh.rotation.y = src.mesh.rotation.y + a;
-        }
         e.clonerCloneIndex = rndIdx;
         e.clonerCloneTotal = count; // para la Escala Progresiva -- ver clonerChildScaleFactor
-        if (rndRotAmt) {
-          e.mesh.rotation.x += clonerRandomJitter(rndSeed, rndIdx, 3) * rndRotAmt;
-          e.mesh.rotation.y += clonerRandomJitter(rndSeed, rndIdx, 4) * rndRotAmt;
-          e.mesh.rotation.z += clonerRandomJitter(rndSeed, rndIdx, 5) * rndRotAmt;
-        }
+        orientRingCopy(clonerEntry, src, e);
         if (rndScaleAmt) e.mesh.scale.multiplyScalar(clonerChildScaleFactor(clonerEntry, e));
         clonerEntry.mesh.attach(e.mesh);
         e.parentId = clonerEntry.id;
@@ -6088,7 +6103,11 @@ function syncClonerChildrenLive(clonerEntry) {
         const c = sceneObjects.get(cid);
         if (!c) return;
         c.mesh.position.x += dx; c.mesh.position.y += dy; c.mesh.position.z += dz;
-        c.mesh.rotation.x += drx; c.mesh.rotation.y += dry; c.mesh.rotation.z += drz;
+        if (clonerEntry.clonerMode === 'circular') {
+          if (drx || dry || drz) orientRingCopy(clonerEntry, src, c);
+        } else {
+          c.mesh.rotation.x += drx; c.mesh.rotation.y += dry; c.mesh.rotation.z += drz;
+        }
       });
       // El punto de partida del Clonador se corre igual, para que rearmar
       // las copias no devuelva la original a donde estaba antes.
@@ -12784,6 +12803,12 @@ wrap.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && !eraser && !side) return; // rueda o boton del medio: mover la vista
   if (sculptOrbit) return; // Girar encendido: la vista se mueve
   const entry = sceneObjects.get(selectedId);
+  // Recortar: la linea puede empezar fuera de la figura.
+  if (brushType === 'cut' && !side && !eraser && !e.shiftKey) {
+    if (trimDrawing()) { if (e.pointerType === 'touch') trimTool.cancel(); return; } // dos dedos: zoom
+    if (sculptable(entry)) trimTool.start(e, entry);
+    return;
+  }
   if (!sculptable(entry)) return; // un Nulo no tiene superficie para esculpir
   const hit = sculptRayHit(entry, e.clientX, e.clientY);
   if (!hit) return; // el toque no cayo sobre la figura seleccionada -- que orbite el fondo como siempre
@@ -12871,6 +12896,35 @@ function endSculptStroke(e) {
 }
 window.addEventListener('pointerup', endSculptStroke);
 window.addEventListener('pointercancel', endSculptStroke); // la tablet puede cortar el toque sin avisar con pointerup
+
+// Recortar (vendor/Trim.js): una linea y se va la parte mas chica.
+const trimTool = initTrim({
+  wrap,
+  view: (x, y) => getPointerRayContext(x, y),
+  entry: () => (selectedId != null ? sceneObjects.get(selectedId) : null),
+  blocked(entry) {
+    if (entry.boolOp || isBoolOperand(entry)) return 'Las piezas de un Booleano no se recortan.';
+    if (isLocked(entry)) return 'Está bloqueada: desbloquéala con el candado.';
+    if (entry.rig) return 'Tiene huesos: recórtala antes de ponerle el esqueleto.';
+    if (isCustomGeomKind(entry.kind) || Array.isArray(entry.mesh.material)) return 'Primero usa Más ▾ > Unir o rehacer malla, y luego recorta.';
+    return null;
+  },
+  mirror: () => symmetryXInput.checked,
+  apply(entry, geometry, replace) {
+    entry.mesh.geometry.dispose();
+    entry.mesh.geometry = geometry;
+    if (entry.pickMesh !== entry.mesh && entry.pickMesh.geometry) entry.pickMesh.geometry = geometry;
+    entry.sculpted = true;
+    entry.corners = null;
+    syncSymmetryMirrorsFor(entry.id);
+    selectObject(entry.id);
+    if (replace && historyIndex > 0) historyIndex--; // cambiar de lado no suma otro paso
+    pushHistory();
+  },
+  lock(on) { sculptDragging = on; orbit.enabled = !on; },
+  toast: showToast
+});
+function trimDrawing() { return !!trimTool.drawing; }
 
 // Menu "Mas": lo que no hace falta tener siempre a la vista.
 function closeSculptMore() { sculptMore.classList.remove('open'); }
@@ -13023,6 +13077,7 @@ function updateBrushCursor() {
   orbit.mouseButtons.MIDDLE = !sculpting ? THREE.MOUSE.DOLLY : orbit.enableRotate ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
   wrap.classList.toggle('sculpting', sculpting);
   if (!sculpting) setSculptOrbit(false);
+  trimTool.check(sculpting && brushType === 'cut');
   if (!sculpting) { brushSvg.style.display = 'none'; brushHover = null; brushSpot = null; return; }
   const chosen = selectedId != null ? sceneObjects.get(selectedId) : null;
   const entry = chosen && chosen.kind !== 'null' && chosen.mesh.geometry && chosen.visible && !isAncestorHidden(chosen) ? chosen : null;
@@ -13042,6 +13097,7 @@ function updateBrushCursor() {
   if (!at && entry) restBrushSpot(entry, view);
 
   const size = parseFloat(brushSizeInput.value);
+  if (brushType === 'cut') { brushSvg.style.display = 'none'; return; }
   const onFigure = entry && brushSpot && brushSpot.id === entry.id && (!at || brushOnFigure);
   if (!onFigure && !at) { brushSvg.style.display = 'none'; return; }
 
@@ -15507,6 +15563,7 @@ function animate() {
   partFX.tick();
   partFX.applySpin(!!(tourCam || walkCam));
   fur.sync();
+  gather?.apply();
   if (typeof neonTunnel !== 'undefined' && neonTunnel) neonTunnel.tick();
   if (typeof infiniteLoop !== 'undefined' && infiniteLoop) infiniteLoop.tick();
   tickAllLightning(sceneObjects, performance.now() * 0.001);
@@ -15515,7 +15572,7 @@ function animate() {
   const moving = !tourCam && !transform.dragging && nav.moving(activeCamera, fourViewMode + ' ' + maximizedQuadrant + ' ' + !!walkCam);
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = !moving;
-  if (!tourCam && !walkCam && !preview.on) pickPaint?.show();
+  if (!tourCam && !walkCam && !preview.on && !gather?.playing) pickPaint?.show();
   const unseen = preview.on ? [transformHelper, handleGroup].filter(o => o.visible) : [];
   unseen.forEach(o => { o.visible = false; });
   if (tourCam || walkCam) {
@@ -15531,6 +15588,7 @@ function animate() {
   renderer.shadowMap.autoUpdate = true; // los demas dibujos (fotos, export) como siempre
   pickPaint?.hide(); // solo se ve en el visor: nunca en videos ni exportados
   unseen.forEach(o => { o.visible = true; });
+  gather?.restore();
   partFX.restoreSpin();
   assembly.restore();
   restoreXray();
@@ -16265,6 +16323,26 @@ document.getElementById('hairPlushBtn')?.addEventListener('click', () => {
   section.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
 
+// Formar con particulas (vendor/Gather.js): lo elegido (o todo) armado por puntos
+gather = createGather({
+  scene,
+  panelAfter: document.getElementById('matSection'),
+  toast: showToast,
+  targets() {
+    const ids = selectionIds();
+    const all = ids.length ? new Set(ids.flatMap(id => getSubtreeIds(id))) : sceneObjects.keys();
+    return Array.from(all, id => sceneObjects.get(id)).filter(e => e && e.mesh.isMesh && e.mesh.geometry && e.mesh.material &&
+      !['null', 'hair', 'spline', 'decal'].includes(e.kind) && !isLightKind(e.kind) && e.visible && !isAncestorHidden(e) && !isBoolOperand(e))
+      .map(e => e.mesh);
+  },
+  marks: () => [transformHelper, handleGroup],
+  saveVideo({ seconds }) {
+    selectMany([]);
+    const view = perspCam.clone();
+    saveVideo({ seconds, newCamera: () => view, cameraAt() {} });
+  }
+});
+
 // Unir en una sola (vendor/Remesh.js). Entran las piezas elegidas y lo que
 // tengan adentro (grupos, Simetrias, Clonadores); no entran las escondidas.
 function remeshPieces() {
@@ -16358,6 +16436,7 @@ const videoOut = initVideoOut({
   },
   end() {
     animation?.videoEnd();
+    gather?.videoEnd();
     videoHidden.forEach(o => { o.visible = true; });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(wrap.clientWidth, wrap.clientHeight);
@@ -16380,7 +16459,10 @@ function saveVideo({ seconds, size = partFX.videoSize(), newCamera, cameraAt }) 
       partFX.tick({ t, dt });
       partFX.applySpin(true);
       fur.sync(dt);
+      gather?.videoFrame(t);
+      gather?.apply();
       partFX.draw(camera);
+      gather?.restore();
       partFX.restoreSpin();
       assembly.restore();
     }
@@ -17760,6 +17842,7 @@ if (partsListCopyBtn) {
 // de Playwright de esta ronda y las anteriores.
 window.__dbg = {
   get partFX() { return partFX; },
+  get gather() { return gather; },
   sceneObjects,
   THREE,
   get selectedId() { return selectedId; },
